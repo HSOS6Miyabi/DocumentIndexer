@@ -89,8 +89,10 @@ class ReleaseTests(unittest.TestCase):
         binary = self.root / "binary"
         binary.write_bytes(b"native executable")
         result = subprocess.CompletedProcess([], 0, "document-indexer 0.1.1\n", "")
+        native = package_release.native_platform()
+        targets = (native,) if native.startswith("windows-") else package_release.PLATFORMS
         with patch("package_release.subprocess.run", return_value=result) as run:
-            for target in package_release.PLATFORMS:
+            for target in targets:
                 archive = package_release.package_release(self.root, binary, target, self.root / "packages")
                 if target.startswith("windows-"):
                     with zipfile.ZipFile(archive) as source:
@@ -102,7 +104,7 @@ class ReleaseTests(unittest.TestCase):
                         self.assertTrue(source.getmember("document-indexer").mode & 0o100)
                 self.assertIn("README.md", names)
                 self.assertIn("docs/releases/v0.1.1.md", names)
-            self.assertEqual(run.call_count, 3)
+            self.assertEqual(run.call_count, len(targets))
             for call in run.call_args_list:
                 self.assertEqual(call.args[0][1:], ["--version"])
 
@@ -112,7 +114,7 @@ class ReleaseTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, "document-indexer 0.0.1\n", "")
         with patch("package_release.subprocess.run", return_value=result):
             with self.assertRaisesRegex(RuntimeError, "Expected"):
-                package_release.package_release(self.root, binary, "linux-x64", self.root / "packages")
+                package_release.package_release(self.root, binary, package_release.native_platform(), self.root / "packages")
         self.assertEqual(list((self.root / "packages").iterdir()), [])
 
     def test_checksums_cover_exactly_three_archives(self):
