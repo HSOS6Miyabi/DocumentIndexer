@@ -1043,6 +1043,51 @@ test('current directory search replaces another library scope and applies to eve
   expect(state.search().directory).toBeNull();
 });
 
+test('clearing filters from empty search results also clears the directory scope', async ({
+  page,
+}) => {
+  const state = await directorySetup(page);
+  let emptyRequest: Record<string, unknown> = {};
+  await page.route(
+    '**/api/search',
+    (route) => {
+      emptyRequest = route.request().postDataJSON();
+      return route.fulfill({
+        json: { results: [], mode: emptyRequest.mode, took_ms: 8, warnings: [] },
+      });
+    },
+    { times: 1 },
+  );
+  await openProjectDirectory(page);
+  await page.getByRole('button', { name: '在此目录搜索', exact: true }).click();
+  await page.getByRole('checkbox', { name: '包含子目录', exact: true }).check();
+  await page.getByRole('textbox', { name: '文件类型筛选' }).fill('pdf');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('其他资料');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(
+    page.getByRole('heading', { name: '暂时没有找到相关内容', exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole('region', { name: '目录检索范围' })).toContainText('研究资料 / 项目');
+  expect(emptyRequest).toMatchObject({
+    root_ids: ['root1'],
+    directory: { root_id: 'root1', path: '项目', recursive: true },
+    extensions: ['pdf'],
+  });
+  await page.getByRole('button', { name: '清除筛选', exact: true }).click();
+  await expect(page.getByRole('region', { name: '目录检索范围' })).toHaveCount(0);
+  await expect(page.getByLabel('资料库筛选')).toHaveValue('');
+  await expect(page.getByRole('textbox', { name: '文件类型筛选' })).toHaveValue('');
+  await expect(page.getByRole('textbox', { name: '搜索内容' })).toHaveValue('其他资料');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(page.getByRole('heading', { name: hit.title })).toBeVisible();
+  expect(state.search()).toMatchObject({
+    query: '其他资料',
+    root_ids: [],
+    directory: null,
+    extensions: [],
+  });
+});
+
 test('directory conversations retain their scope in history and clear it only on request', async ({
   page,
 }, info) => {

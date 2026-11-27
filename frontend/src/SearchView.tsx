@@ -284,6 +284,7 @@ export default function SearchView({
                     onClick={() => {
                       setRootId('');
                       setExtensions('');
+                      onDirectoryChange(null);
                     }}
                   >
                     清除筛选
