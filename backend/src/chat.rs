@@ -41,14 +41,30 @@ type EventSender = mpsc::Sender<std::result::Result<Event, Infallible>>;
 struct ActiveChat {
     state: Arc<AppState>,
     id: String,
+    finished: bool,
+}
+impl ActiveChat {
+    fn finish(mut self, answer: &Message) -> anyhow::Result<()> {
+        let mut active = self
+            .state
+            .active_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let result = self.state.conversations.append(&self.id, answer);
+        active.remove(&self.id);
+        self.finished = true;
+        result
+    }
 }
 impl Drop for ActiveChat {
     fn drop(&mut self) {
-        self.state
-            .active_chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
+        if !self.finished {
+            self.state
+                .active_chats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+        }
     }
 }
 
@@ -143,7 +159,6 @@ pub async fn chat(
     .await?;
     let (sender, receiver) = mpsc::channel(64);
     tokio::spawn(async move {
-        let _guard = guard;
         let mut answer = Message {
             id: uuid::Uuid::new_v4().to_string(),
             role: "assistant".into(),
@@ -255,10 +270,8 @@ pub async fn chat(
                 }
             }
         }
-        let state_for_store = state.clone();
-        let id = conversation.id.clone();
         let saved_answer = answer.clone();
-        match blocking(move || state_for_store.conversations.append(&id, &saved_answer)).await {
+        match blocking(move || guard.finish(&saved_answer)).await {
             Ok(()) => {
                 send(&sender, "done", json!({"message":answer})).await;
             }
@@ -290,6 +303,7 @@ fn register_chat(state: &Arc<AppState>, id: &str) -> ApiResult<ActiveChat> {
     Ok(ActiveChat {
         state: state.clone(),
         id: id.into(),
+        finished: false,
     })
 }
 

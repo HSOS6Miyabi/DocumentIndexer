@@ -652,14 +652,6 @@ async fn chat_stream_history_model_selection_and_abort_are_persisted() {
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    let started = Instant::now();
-    while models.requests.active_slow.load(Ordering::SeqCst) != 0 {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "上游生成请求未取消"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     let deletion = app
         .client
         .delete(format!("{}/api/conversations/{slow_id}", app.url))
@@ -674,6 +666,106 @@ async fn chat_stream_history_model_selection_and_abort_are_persisted() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::NOT_FOUND);
+    let started = Instant::now();
+    while models.requests.active_slow.load(Ordering::SeqCst) != 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "上游生成请求未取消"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_answer_releases_the_conversation_before_stream_cleanup() {
+    let models = MockModels::start().await;
+    let app = Application::start().await;
+    app.configure(&models).await;
+    let conversation = app
+        .post("/api/conversations", json!({"title":"连续生成"}))
+        .await;
+    let id = conversation["id"].as_str().unwrap();
+    let response = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"conversation_id":id,"message":"检索资料","mode":"keyword"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut completed_stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), completed_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        bytes.extend_from_slice(&chunk);
+        if let Ok(text) = std::str::from_utf8(&bytes)
+            && let Some(end) = text.rfind("\n\n")
+            && sse_events(&text[..end + 2])
+                .iter()
+                .any(|(name, _)| name == "done")
+        {
+            break;
+        }
+    }
+    let response = app.client.post(format!("{}/api/chat", app.url))
+        .json(&json!({"conversation_id":id,"message":"继续说明","model_id":"llm-slow","mode":"keyword"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut active_stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), active_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        bytes.extend_from_slice(&chunk);
+        if String::from_utf8_lossy(&bytes).contains("partial answer") {
+            break;
+        }
+    }
+    drop(completed_stream);
+    let overlapping = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"conversation_id":id,"message":"再次生成","mode":"keyword"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overlapping.status(), StatusCode::CONFLICT);
+    let deletion = app
+        .client
+        .delete(format!("{}/api/conversations/{id}", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deletion.status(), StatusCode::CONFLICT);
+    drop(active_stream);
+    let started = Instant::now();
+    loop {
+        let conversation = app.get(&format!("/api/conversations/{id}")).await;
+        if conversation["messages"].as_array().unwrap().len() == 4 {
+            assert_eq!(conversation["messages"][3]["content"], "partial answer");
+            assert_eq!(conversation["messages"][3]["interrupted"], true);
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "中断回答未保存：{conversation}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deletion = app
+        .client
+        .delete(format!("{}/api/conversations/{id}", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deletion.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
