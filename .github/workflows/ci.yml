@@ -1,0 +1,95 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Install browser for application test
+        if: runner.os == 'Linux'
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Test packaged application
+        if: runner.os == 'Linux'
+        run: npm run test:live
+        working-directory: frontend
+      - name: Package executable
+        shell: bash
+        run: |
+          mkdir -p package
+          cp target/release/document-indexer${{ runner.os == 'Windows' && '.exe' || '' }} package/
+          cp README.md package/
+          cp -r docs package/
+          mkdir -p artifact
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp -r package/. artifact/
+          else
+            tar -czf artifact/document-indexer-${{ runner.os }}-${{ runner.arch }}.tar.gz -C package .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: document-indexer-${{ runner.os }}-${{ runner.arch }}
+          path: artifact/
+          if-no-files-found: error
+
+  browser:
+    name: Browser / Chromium
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: npm test
+        working-directory: frontend
+      - run: npm run test:e2e
+        working-directory: frontend
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-test-report
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+          if-no-files-found: ignore

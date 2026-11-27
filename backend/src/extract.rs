@@ -1,0 +1,486 @@
+use anyhow::{Context, Result, bail};
+use calamine::Reader;
+use quick_xml::{Reader as XmlReader, events::Event};
+use std::{
+    io::{Cursor, Read},
+    path::Path,
+};
+
+pub const MAX_EXTRACTED_BYTES: usize = 32 * 1024 * 1024;
+
+pub fn supported_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "txt"
+            | "md"
+            | "markdown"
+            | "rst"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "log"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "rs"
+            | "py"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "c"
+            | "cpp"
+            | "cc"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "java"
+            | "go"
+            | "swift"
+            | "kt"
+            | "kts"
+            | "rb"
+            | "php"
+            | "sh"
+            | "bash"
+            | "ps1"
+            | "sql"
+            | "css"
+            | "scss"
+            | "less"
+            | "vue"
+            | "svelte"
+            | "tex"
+            | "bib"
+            | "r"
+            | "rmd"
+            | "pdf"
+            | "docx"
+            | "pptx"
+            | "xlsx"
+            | "xls"
+            | "xlsb"
+            | "ods"
+            | "odt"
+            | "odp"
+            | "epub"
+            | ""
+    )
+}
+
+pub fn extract(path: &Path, bytes: &[u8]) -> Result<String> {
+    let ext = path
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let text = match ext.as_str() {
+        "pdf" => {
+            let pages =
+                pdf_extract::extract_text_from_mem_by_pages(bytes).context("无法提取 PDF 文本")?;
+            let mut text = String::new();
+            for (index, page) in pages.into_iter().enumerate() {
+                if page.trim().is_empty() {
+                    continue;
+                }
+                text.push_str(&format!("\n[Page {}]\n", index + 1));
+                text.push_str(&page);
+                ensure_size(&text)?;
+            }
+            text
+        }
+        "docx" | "pptx" | "odt" | "odp" | "epub" => extract_archive(bytes, &ext)?,
+        "xlsx" | "xls" | "xlsb" | "ods" => extract_workbook(bytes)?,
+        "html" | "htm" | "xhtml" => html_text(&decode_text(bytes)?),
+        _ if supported_extension(&ext) => decode_text(bytes)?,
+        _ => bail!("不支持此文件格式: {ext}"),
+    };
+    ensure_size(&text)?;
+    Ok(text
+        .replace('\0', "")
+        .replace("\r\n", "\n")
+        .trim()
+        .to_owned())
+}
+
+fn ensure_size(text: &str) -> Result<()> {
+    if text.len() > MAX_EXTRACTED_BYTES {
+        bail!("提取的文本超过 32 MiB 限制");
+    }
+    Ok(())
+}
+
+fn decode_text(bytes: &[u8]) -> Result<String> {
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        return Ok(encoding_rs::UTF_16LE.decode(&bytes[2..]).0.into_owned());
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        return Ok(encoding_rs::UTF_16BE.decode(&bytes[2..]).0.into_owned());
+    }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    if bytes.contains(&0) {
+        bail!("文件含有二进制数据");
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Ok(s.to_owned());
+    }
+    let (text, _, errors) = encoding_rs::GB18030.decode(bytes);
+    if errors {
+        bail!("无法识别文本编码；请使用 UTF-8、UTF-16 或 GB18030");
+    }
+    Ok(text.into_owned())
+}
+
+fn extract_archive(bytes: &[u8], kind: &str) -> Result<String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("无法读取文档容器")?;
+    let mut names: Vec<String> = archive
+        .file_names()
+        .filter(|name| match kind {
+            "docx" => {
+                *name == "word/document.xml"
+                    || name.starts_with("word/header") && name.ends_with(".xml")
+                    || name.starts_with("word/footer") && name.ends_with(".xml")
+            }
+            "pptx" => {
+                name.starts_with("ppt/slides/slide")
+                    && name.ends_with(".xml")
+                    && !name.contains("/_rels/")
+            }
+            "odt" | "odp" => *name == "content.xml",
+            "epub" => name.ends_with(".html") || name.ends_with(".xhtml") || name.ends_with(".htm"),
+            _ => false,
+        })
+        .map(str::to_owned)
+        .collect();
+    names.sort_by_key(|name| {
+        let digits: String = name.chars().filter(char::is_ascii_digit).collect();
+        (digits.parse::<u32>().unwrap_or(0), name.clone())
+    });
+    let mut total = 0u64;
+    let mut text = String::new();
+    for name in names {
+        let file = archive.by_name(&name)?;
+        total = total.saturating_add(file.size());
+        if total > MAX_EXTRACTED_BYTES as u64 {
+            bail!("文档解压后的文本数据超过 32 MiB 限制");
+        }
+        let mut xml = String::new();
+        file.take(MAX_EXTRACTED_BYTES as u64 + 1)
+            .read_to_string(&mut xml)?;
+        ensure_size(&xml)?;
+        if kind == "pptx" {
+            text.push_str(&format!("\n[{}]\n", name.trim_start_matches("ppt/slides/")));
+        }
+        text.push_str(&if kind == "epub" {
+            html_text(&xml)
+        } else {
+            xml_text(&xml)?
+        });
+        text.push('\n');
+        ensure_size(&text)?;
+    }
+    Ok(text)
+}
+
+fn xml_text(xml: &str) -> Result<String> {
+    let mut reader = XmlReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut text = String::new();
+    loop {
+        match reader.read_event()? {
+            Event::Text(t) => text.push_str(&quick_xml::escape::unescape(&t.decode()?)?),
+            Event::GeneralRef(reference) => {
+                if let Some(ch) = reference.resolve_char_ref()? {
+                    text.push(ch);
+                } else {
+                    let entity = format!("&{};", reference.decode()?);
+                    text.push_str(&quick_xml::escape::unescape(&entity)?);
+                }
+            }
+            Event::CData(t) => text.push_str(&t.decode()?),
+            Event::End(t) => {
+                let local = t.local_name();
+                if matches!(
+                    local.as_ref(),
+                    b"p" | b"h" | b"tr" | b"table-row" | b"section" | b"page"
+                ) {
+                    text.push('\n');
+                } else if matches!(local.as_ref(), b"tc" | b"table-cell") {
+                    text.push('\t');
+                }
+            }
+            Event::Empty(t) => {
+                if matches!(t.local_name().as_ref(), b"br" | b"line-break") {
+                    text.push('\n');
+                }
+                if matches!(t.local_name().as_ref(), b"tab" | b"s") {
+                    text.push(' ');
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        ensure_size(&text)?;
+    }
+    Ok(text)
+}
+
+fn extract_workbook(bytes: &[u8]) -> Result<String> {
+    let mut workbook =
+        calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).context("无法解析电子表格")?;
+    let mut output = String::new();
+    for name in workbook.sheet_names().to_vec() {
+        let range = workbook.worksheet_range(&name)?;
+        output.push_str(&format!("\n[Sheet: {name}]\n"));
+        for row in range.rows() {
+            output.push_str(
+                &row.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            );
+            output.push('\n');
+            ensure_size(&output)?;
+        }
+    }
+    Ok(output)
+}
+
+fn html_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    let mut hidden: Option<String> = None;
+    while !rest.is_empty() {
+        if let Some(at) = rest.find('<') {
+            if hidden.is_none() {
+                out.push_str(&decode_entities(&rest[..at]));
+            }
+            rest = &rest[at..];
+            if rest.starts_with("<!--") {
+                if let Some(end) = rest.find("-->") {
+                    rest = &rest[end + 3..];
+                    continue;
+                }
+                break;
+            }
+            let Some(end) = rest.find('>') else {
+                break;
+            };
+            let tag = rest[1..end].trim().to_ascii_lowercase();
+            let name = tag
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/');
+            if matches!(name, "script" | "style" | "noscript") {
+                hidden = Some(name.into());
+            } else if hidden
+                .as_deref()
+                .is_some_and(|name| tag.starts_with(&format!("/{name}")))
+            {
+                hidden = None;
+            } else if hidden.is_none()
+                && matches!(
+                    name,
+                    "br" | "hr"
+                        | "/p"
+                        | "/div"
+                        | "/li"
+                        | "/tr"
+                        | "/h1"
+                        | "/h2"
+                        | "/h3"
+                        | "/h4"
+                        | "/section"
+                        | "/article"
+                )
+            {
+                out.push('\n');
+            }
+            rest = &rest[end + 1..];
+        } else {
+            if hidden.is_none() {
+                out.push_str(&decode_entities(rest));
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        result.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest.find(';').filter(|x| *x <= 16) else {
+            result.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "#39" => Some('\''),
+            "nbsp" => Some(' '),
+            "ndash" => Some('–'),
+            "mdash" => Some('—'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|v| u32::from_str_radix(v, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|v| v.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        if let Some(c) = decoded {
+            result.push(c);
+        } else {
+            result.push_str(&rest[..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    result.push_str(rest);
+    result
+}
+
+pub fn chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let size = size.clamp(32, 32_000);
+    let overlap = overlap.min(size.saturating_sub(1));
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let limit = (start + size).min(chars.len());
+        let mut end = limit;
+        if limit < chars.len() {
+            let lower = start + (size / 2).max(overlap + 1);
+            if lower < limit
+                && let Some(boundary) = (lower..limit)
+                    .rev()
+                    .find(|&i| matches!(chars[i], '\n' | '。' | '！' | '？' | '.' | '!' | '?'))
+            {
+                end = boundary + 1;
+            }
+        }
+        let chunk: String = chars[start..end].iter().collect();
+        if !chunk.trim().is_empty() {
+            chunks.push(chunk.trim().to_owned());
+        }
+        if end == chars.len() {
+            break;
+        }
+        start = end.saturating_sub(overlap).max(start + 1);
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn unicode_chunks_cover_content() {
+        let text = "中文分词与全文索引。🦀Rust programming language。".repeat(80);
+        let chunks = chunk_text(&text, 64, 12);
+        assert!(chunks.len() > 10);
+        assert!(chunks.iter().all(|s| s.chars().count() <= 64));
+        assert!(chunks.last().unwrap().ends_with("language。"));
+        assert_eq!(chunk_text("", 100, 10), Vec::<String>::new());
+    }
+
+    #[test]
+    fn html_excludes_scripts_and_decodes_entities() {
+        let text = html_text(
+            "<h1>检索 &amp; 引用</h1><script>password=123</script><style>.x{}</style><p>正文&#x4e2d;文&nbsp;A</p>",
+        );
+        assert!(text.contains("检索 & 引用"));
+        assert!(text.contains("正文中文 A"));
+        assert!(!text.contains("password"));
+        assert!(!text.contains(".x"));
+    }
+
+    #[test]
+    fn docx_paragraphs_and_encoding() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all("<w:document xmlns:w=\"urn:w\"><w:p><w:r><w:t>中文文档</w:t></w:r></w:p><w:p><w:r><w:t>第二段</w:t></w:r></w:p></w:document>".as_bytes()).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert_eq!(
+            extract(Path::new("文档.docx"), &bytes).unwrap(),
+            "中文文档\n第二段"
+        );
+        let encoded = encoding_rs::GBK.encode("中文编码").0.into_owned();
+        assert_eq!(decode_text(&encoded).unwrap(), "中文编码");
+        assert!(decode_text(&[0, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn office_documents_preserve_entities_and_order() -> Result<()> {
+        let doc = extract(
+            Path::new("sample.docx"),
+            include_bytes!("../test-data/sample.docx"),
+        )?;
+        assert!(doc.contains("中文文档 & RAG"));
+        assert!(doc.contains("<内容>"));
+        assert!(doc.find("第一段").unwrap() < doc.find("第二段").unwrap());
+        let book = extract(
+            Path::new("sample.xlsx"),
+            include_bytes!("../test-data/sample.xlsx"),
+        )?;
+        assert!(book.contains("[Sheet: 中文工作表]"));
+        assert!(book.contains("研究 & 开发\t42"));
+        assert!(book.find("中文工作表").unwrap() < book.find("第二张表").unwrap());
+        let slides = extract(
+            Path::new("sample.pptx"),
+            include_bytes!("../test-data/sample.pptx"),
+        )?;
+        assert!(slides.contains("中文 & 检索"));
+        assert!(slides.find("第一张").unwrap() < slides.find("第二张").unwrap());
+        assert_eq!(
+            xml_text("<p>A &amp; B &lt; C &#x4e2d;&#25991;</p>")?,
+            "A & B < C 中文\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_pages_and_image_only_documents() -> Result<()> {
+        let pdf = extract(
+            Path::new("sample.pdf"),
+            include_bytes!("../test-data/sample.pdf"),
+        )?;
+        assert!(pdf.contains("DocumentIndexer PDF extraction"));
+        assert!(pdf.contains("[Page 1]"));
+        assert!(pdf.contains("[Page 3]"));
+        assert!(!pdf.contains("[Page 2]"));
+        assert!(
+            extract(
+                Path::new("image-only.pdf"),
+                include_bytes!("../test-data/image-only.pdf")
+            )?
+            .is_empty()
+        );
+        Ok(())
+    }
+}

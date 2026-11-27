@@ -1,0 +1,16 @@
+/target/
+/frontend/node_modules/
+/frontend/dist/
+/frontend/test-results/
+/frontend/playwright-report/
+/.documentindexer/
+/data/
+/.env
+/.env.*
+!/.env.example
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+Thumbs.db

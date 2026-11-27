@@ -1,0 +1,1663 @@
+use crate::{extract, types::*};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+use tantivy::{
+    Index, IndexReader, IndexWriter, TantivyDocument, Term,
+    collector::TopDocs,
+    doc,
+    query::{BooleanQuery, Occur, Query, QueryParser, TermQuery},
+    schema::{
+        Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
+    },
+    tokenizer::{LowerCaser, TextAnalyzer},
+};
+use usearch::{Index as VectorIndex, IndexOptions, MetricKind, ScalarKind};
+use walkdir::{DirEntry, WalkDir};
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    mutex.lock().map_err(|_| anyhow!("索引状态锁不可用"))
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339()
+}
+fn stable_id(value: &str) -> String {
+    blake3::hash(value.as_bytes()).to_hex().to_string()
+}
+
+struct TextIndex {
+    index: Index,
+    writer: IndexWriter,
+    reader: IndexReader,
+    document_id: Field,
+    chunk_id: Field,
+    root_id: Field,
+    extension: Field,
+    title: Field,
+    path: Field,
+    text: Field,
+}
+
+impl TextIndex {
+    fn open(directory: &Path) -> Result<Self> {
+        fs::create_dir_all(directory)?;
+        let mut schema = Schema::builder();
+        let document_id = schema.add_text_field("document_id", STRING);
+        let chunk_id = schema.add_text_field("chunk_id", STRING | STORED);
+        let root_id = schema.add_text_field("root_id", STRING);
+        let extension = schema.add_text_field("extension", STRING);
+        let options = TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer("chinese")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+        );
+        let title = schema.add_text_field("title", options.clone());
+        let path = schema.add_text_field("path", options.clone());
+        let text = schema.add_text_field("text", options);
+        let schema = schema.build();
+        let index = if directory.join("meta.json").exists() {
+            let index = Index::open_in_dir(directory)?;
+            if index.schema() != schema {
+                bail!("全文索引格式不兼容");
+            }
+            index
+        } else {
+            Index::create_in_dir(directory, schema)?
+        };
+        index.tokenizers().register(
+            "chinese",
+            TextAnalyzer::builder(tantivy_jieba::JiebaTokenizer::with_search_mode(true))
+                .filter(LowerCaser)
+                .build(),
+        );
+        let reader = index.reader()?;
+        let writer = index.writer_with_num_threads(2, 32_000_000)?;
+        Ok(Self {
+            index,
+            reader,
+            writer,
+            document_id,
+            chunk_id,
+            root_id,
+            extension,
+            title,
+            path,
+            text,
+        })
+    }
+
+    fn add(&mut self, hit: &SearchHit) -> Result<()> {
+        self.writer.add_document(tantivy::doc!(
+            self.document_id => hit.document_id.clone(), self.chunk_id => hit.chunk_id.clone(),
+            self.root_id => hit.root_id.clone(), self.extension => hit.extension.clone(),
+            self.title => hit.title.clone(), self.path => hit.path.clone(), self.text => hit.text.clone(),
+        ))?;
+        Ok(())
+    }
+
+    fn delete_document(&mut self, id: &str) {
+        self.writer
+            .delete_term(Term::from_field_text(self.document_id, id));
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        self.writer.commit()?;
+        self.reader.reload()?;
+        Ok(())
+    }
+}
+
+struct VectorCache {
+    index: VectorIndex,
+    dimensions: usize,
+}
+
+struct IndexingGuard<'a>(&'a AtomicBool);
+
+impl Drop for IndexingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub struct Engine {
+    data_dir: PathBuf,
+    db: Mutex<Connection>,
+    text: Mutex<TextIndex>,
+    vectors: Mutex<HashMap<String, VectorCache>>,
+    mutation: Mutex<()>,
+    text_dirty: AtomicBool,
+    pub(crate) indexing: AtomicBool,
+    pub(crate) watcher_running: AtomicBool,
+    pub(crate) queue_depth: AtomicUsize,
+    last_error: Mutex<Option<String>>,
+}
+
+impl Engine {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let data_dir = fs::canonicalize(data_dir)?;
+        let db = Connection::open(data_dir.join("document-indexer.sqlite"))?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT OR IGNORE INTO meta(key,value) VALUES('generation','0');
+            CREATE TABLE IF NOT EXISTS roots (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+                watch INTEGER NOT NULL, status TEXT NOT NULL, last_scan TEXT, error TEXT);
+            CREATE TABLE IF NOT EXISTS documents (
+                id TEXT PRIMARY KEY, root_id TEXT NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                title TEXT NOT NULL, path TEXT NOT NULL, extension TEXT NOT NULL, modified_at TEXT NOT NULL,
+                content TEXT NOT NULL, content_hash TEXT NOT NULL, chunk_spec TEXT NOT NULL,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(root_id,path));
+            CREATE INDEX IF NOT EXISTS documents_root ON documents(root_id);
+            CREATE TABLE IF NOT EXISTS chunks (
+                pk INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                chunk_index INTEGER NOT NULL, text TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS chunks_document ON chunks(document_id);
+            CREATE TABLE IF NOT EXISTS vector_namespaces (namespace TEXT PRIMARY KEY, dimensions INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS embeddings (
+                namespace TEXT NOT NULL REFERENCES vector_namespaces(namespace) ON DELETE CASCADE,
+                chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE, vector BLOB NOT NULL,
+                PRIMARY KEY(namespace,chunk_id));
+            CREATE INDEX IF NOT EXISTS embeddings_chunk ON embeddings(chunk_id);
+            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, data TEXT NOT NULL, started_at TEXT NOT NULL);")?;
+        db.execute(
+            "UPDATE roots SET status='pending',error=NULL WHERE status='indexing'",
+            [],
+        )?;
+        let generation: String =
+            db.query_row("SELECT value FROM meta WHERE key='generation'", [], |r| {
+                r.get(0)
+            })?;
+        let marker = fs::read_to_string(data_dir.join("text-generation")).unwrap_or_default();
+        let index_exists = data_dir.join("text-index/meta.json").exists();
+        let engine = Self {
+            text: Mutex::new(TextIndex::open(&data_dir.join("text-index"))?),
+            data_dir,
+            db: Mutex::new(db),
+            vectors: Mutex::new(HashMap::new()),
+            mutation: Mutex::new(()),
+            text_dirty: AtomicBool::new(marker != generation || !index_exists),
+            indexing: AtomicBool::new(false),
+            watcher_running: AtomicBool::new(false),
+            queue_depth: AtomicUsize::new(0),
+            last_error: Mutex::new(None),
+        };
+        engine.ensure_text()?;
+        Ok(engine)
+    }
+
+    pub fn list_roots(&self) -> Result<Vec<SourceRoot>> {
+        let db = lock(&self.db)?;
+        let mut stmt = db.prepare("SELECT r.id,r.name,r.path,r.watch,r.status,r.last_scan,
+            (SELECT COUNT(*) FROM documents d WHERE d.root_id=r.id),r.error FROM roots r ORDER BY r.name,r.path")?;
+        let roots = stmt
+            .query_map([], |r| {
+                Ok(SourceRoot {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                    watch: r.get(3)?,
+                    status: r.get(4)?,
+                    last_scan: r.get(5)?,
+                    file_count: r.get::<_, i64>(6)? as usize,
+                    error: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(roots)
+    }
+
+    pub fn add_root(&self, path: &str, name: Option<&str>, watch: bool) -> Result<SourceRoot> {
+        let _mutation = lock(&self.mutation)?;
+        let path = fs::canonicalize(path).context("无法访问所选目录")?;
+        if !path.is_dir() {
+            bail!("请选择文件夹");
+        }
+        if path.starts_with(&self.data_dir) {
+            bail!("不能索引应用数据目录");
+        }
+        let path_string = path
+            .to_str()
+            .context("目录路径需要使用有效的 Unicode 字符")?
+            .to_owned();
+        let id = stable_id(&path_string);
+        let fallback_name = path
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or(&path_string);
+        let name = name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_name)
+            .trim();
+        let db = lock(&self.db)?;
+        db.execute(
+            "INSERT INTO roots(id,name,path,watch,status) VALUES(?1,?2,?3,?4,'pending')
+            ON CONFLICT(path) DO UPDATE SET name=excluded.name,watch=excluded.watch",
+            params![id, name, path_string, watch],
+        )?;
+        drop(db);
+        self.list_roots()?
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| anyhow!("目录未保存"))
+    }
+
+    pub fn remove_root(&self, id: &str) -> Result<()> {
+        let _mutation = lock(&self.mutation)?;
+        let mut db = lock(&self.db)?;
+        let tx = db.transaction()?;
+        let ids: Vec<String> = tx
+            .prepare("SELECT id FROM documents WHERE root_id=?1")?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.text_dirty.store(true, Ordering::Release);
+        tx.execute("DELETE FROM roots WHERE id=?1", [id])?;
+        tx.execute(
+            "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='generation'",
+            [],
+        )?;
+        tx.commit()?;
+        drop(db);
+        lock(&self.vectors)?.clear();
+        let mut text = lock(&self.text)?;
+        for id in ids {
+            text.delete_document(&id);
+        }
+        text.commit()?;
+        drop(text);
+        self.mark_text_current()
+    }
+
+    pub fn set_root_watch(&self, id: &str, watch: bool) -> Result<()> {
+        let changed =
+            lock(&self.db)?.execute("UPDATE roots SET watch=?2 WHERE id=?1", params![id, watch])?;
+        if changed == 0 {
+            bail!("索引目录不存在");
+        }
+        Ok(())
+    }
+
+    pub fn get_document(&self, id: &str) -> Result<Option<Document>> {
+        Ok(lock(&self.db)?.query_row("SELECT id,root_id,title,path,extension,modified_at,content FROM documents WHERE id=?1", [id], |r| Ok(Document {
+            id:r.get(0)?,root_id:r.get(1)?,title:r.get(2)?,path:display_path(&r.get::<_,String>(3)?),extension:r.get(4)?,modified_at:r.get(5)?,content:r.get(6)?,
+        })).optional()?)
+    }
+
+    pub fn get_document_page(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<DocumentPage>> {
+        if limit == 0 {
+            bail!("分页长度必须大于 0");
+        }
+        let start = i64::try_from(offset).unwrap_or(i64::MAX).saturating_add(1);
+        let length = i64::try_from(limit).context("分页长度超出支持范围")?;
+        Ok(lock(&self.db)?.query_row(
+            "SELECT id,root_id,title,path,extension,modified_at,substr(content,?2,?3),length(content) FROM documents WHERE id=?1",
+            params![id,start,length],
+            |row| {
+                let total_characters=row.get::<_,i64>(7)? as usize;
+                let next=offset.saturating_add(limit);
+                Ok(DocumentPage {
+                    document:Document {id:row.get(0)?,root_id:row.get(1)?,title:row.get(2)?,path:display_path(&row.get::<_,String>(3)?),extension:row.get(4)?,modified_at:row.get(5)?,content:row.get(6)?},
+                    offset,total_characters,next_offset:(next<total_characters).then_some(next),
+                })
+            },
+        ).optional()?)
+    }
+
+    pub fn list_jobs(&self) -> Result<Vec<IndexJob>> {
+        let db = lock(&self.db)?;
+        let mut stmt = db.prepare("SELECT data FROM jobs ORDER BY started_at DESC LIMIT 40")?;
+        let data: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        data.into_iter()
+            .map(|s| serde_json::from_str(&s).map_err(Into::into))
+            .collect()
+    }
+
+    pub fn status(&self) -> Result<Status> {
+        let db = lock(&self.db)?;
+        Ok(Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            documents: db.query_row("SELECT COUNT(*) FROM documents", [], |r| r.get::<_, i64>(0))?
+                as usize,
+            chunks: db.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get::<_, i64>(0))?
+                as usize,
+            embedded_chunks: db.query_row(
+                "SELECT COUNT(DISTINCT chunk_id) FROM embeddings",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as usize,
+            roots: db.query_row("SELECT COUNT(*) FROM roots", [], |r| r.get::<_, i64>(0))? as usize,
+            watcher_running: self.watcher_running.load(Ordering::Acquire),
+            queue_depth: self.queue_depth.load(Ordering::Acquire),
+            indexing: self.indexing.load(Ordering::Acquire),
+            last_error: lock(&self.last_error)?.clone(),
+        })
+    }
+
+    pub(crate) fn set_error(&self, message: Option<String>) {
+        if let Ok(mut error) = self.last_error.lock() {
+            *error = message;
+        }
+    }
+
+    pub(crate) fn is_data_path(&self, path: &Path) -> bool {
+        path.starts_with(&self.data_dir)
+    }
+
+    fn save_job(&self, job: &IndexJob) -> Result<()> {
+        let db = lock(&self.db)?;
+        db.execute(
+            "INSERT INTO jobs(id,root_id,data,started_at) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            params![
+                job.id,
+                job.root_id,
+                serde_json::to_string(job)?,
+                job.started_at
+            ],
+        )?;
+        db.execute("DELETE FROM jobs WHERE id NOT IN (SELECT id FROM jobs ORDER BY started_at DESC LIMIT 100)", [])?;
+        Ok(())
+    }
+
+    pub fn scan(&self, root_id: &str, config: &AppConfig) -> Result<IndexJob> {
+        self.scan_impl(root_id, config, None, true)
+    }
+
+    pub fn reconcile(&self, root_id: &str, config: &AppConfig) -> Result<IndexJob> {
+        self.scan_impl(root_id, config, None, false)
+    }
+
+    pub fn scan_paths(
+        &self,
+        root_id: &str,
+        paths: &[PathBuf],
+        config: &AppConfig,
+    ) -> Result<IndexJob> {
+        self.scan_impl(root_id, config, Some(paths), true)
+    }
+
+    fn scan_impl(
+        &self,
+        root_id: &str,
+        config: &AppConfig,
+        paths: Option<&[PathBuf]>,
+        force_hash: bool,
+    ) -> Result<IndexJob> {
+        let _mutation = lock(&self.mutation)?;
+        let root = self
+            .list_roots()?
+            .into_iter()
+            .find(|r| r.id == root_id)
+            .ok_or_else(|| anyhow!("索引目录不存在"))?;
+        let mut job = IndexJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            root_id: root_id.into(),
+            status: "running".into(),
+            started_at: now(),
+            ..Default::default()
+        };
+        self.indexing.store(true, Ordering::Release);
+        let _indexing = IndexingGuard(&self.indexing);
+        self.save_job(&job)?;
+        lock(&self.db)?.execute(
+            "UPDATE roots SET status='indexing',error=NULL WHERE id=?1",
+            [root_id],
+        )?;
+        let result = self.scan_inner(&root, config, &mut job, paths, force_hash);
+        if let Err(error) = &result {
+            job.errors.push(format!("{error:#}"));
+        }
+        job.status = if result.is_err() {
+            "failed"
+        } else if job.errors.is_empty() {
+            "completed"
+        } else {
+            "completed_with_errors"
+        }
+        .into();
+        job.finished_at = Some(now());
+        let summary = job.errors.first().cloned();
+        self.set_error(summary.clone());
+        self.indexing.store(false, Ordering::Release);
+        let status = if !Path::new(&root.path).is_dir() {
+            "unavailable"
+        } else if summary.is_some() {
+            "error"
+        } else {
+            "ready"
+        };
+        lock(&self.db)?.execute(
+            "UPDATE roots SET status=?2,last_scan=?3,error=?4 WHERE id=?1",
+            params![root_id, status, job.finished_at, summary],
+        )?;
+        self.save_job(&job)?;
+        if self.text_dirty.load(Ordering::Acquire) {
+            self.rebuild_text()?;
+        }
+        Ok(job)
+    }
+
+    fn scan_inner(
+        &self,
+        root: &SourceRoot,
+        config: &AppConfig,
+        job: &mut IndexJob,
+        paths: Option<&[PathBuf]>,
+        force_hash: bool,
+    ) -> Result<()> {
+        let stored_root_path = Path::new(&root.path);
+        let root_metadata = fs::symlink_metadata(stored_root_path)
+            .with_context(|| format!("无法访问索引目录: {}", root.path))?;
+        if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+            bail!("无法访问索引目录: {}", root.path);
+        }
+        let canonical_root = fs::canonicalize(stored_root_path)
+            .with_context(|| format!("无法访问索引目录: {}", root.path))?;
+        let root_path = canonical_root.as_path();
+        let root_path_changed = root_path != stored_root_path;
+        if root_path_changed {
+            let current_path = root_path
+                .to_str()
+                .context("目录路径需要使用有效的 Unicode 字符")?;
+            lock(&self.db)?.execute(
+                "UPDATE roots SET path=?2 WHERE id=?1",
+                params![root.id, current_path],
+            )?;
+        }
+        let full_scope = paths.is_none() || root_path_changed;
+        let exclusions = exclusion_set(&config.indexing.exclude_patterns)?;
+        let max_bytes = config
+            .indexing
+            .max_file_size_mb
+            .clamp(1, 1024)
+            .saturating_mul(1024 * 1024);
+        let chunk_spec = format!("2:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
+        let mut seen = HashSet::new();
+        let mut complete_walk = true;
+        let mut changed = false;
+        let targets = scan_targets(root_path, if root_path_changed { None } else { paths });
+        let entries = targets
+            .iter()
+            .filter(|p| p.try_exists().unwrap_or(true))
+            .flat_map(|path| {
+                WalkDir::new(path)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_entry(|entry| {
+                        entry.path() == root_path
+                            || !entry.path().starts_with(&self.data_dir)
+                                && !excluded(entry, root_path, &exclusions)
+                    })
+            });
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    complete_walk = false;
+                    push_error(job, format!("无法读取目录: {error}"));
+                    continue;
+                }
+            };
+            if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+                continue;
+            }
+            let event_path = entry.path();
+            let canonical_file = match fs::canonicalize(event_path) {
+                Ok(p) if p.starts_with(root_path) && !p.starts_with(&self.data_dir) => p,
+                Ok(_) => continue,
+                Err(error) => {
+                    complete_walk = false;
+                    push_error(job, format!("{}: {error}", event_path.display()));
+                    continue;
+                }
+            };
+            let path = canonical_file.as_path();
+            let extension = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !extract::supported_extension(&extension) {
+                job.skipped += 1;
+                continue;
+            }
+            let Some(path_string) = path.to_str().map(str::to_owned) else {
+                complete_walk = false;
+                push_error(job, "文件路径包含无效的 Unicode 字符".into());
+                continue;
+            };
+            let id = stable_id(&format!("{}\0{}", root.id, path_string));
+            job.scanned += 1;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    seen.insert(id);
+                    push_error(job, format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            if metadata.len() > max_bytes {
+                job.skipped += 1;
+                push_error(
+                    job,
+                    format!(
+                        "{}: 文件大小超过 {} MiB",
+                        path.display(),
+                        config.indexing.max_file_size_mb
+                    ),
+                );
+                continue;
+            }
+            seen.insert(id.clone());
+            let modified_at = metadata
+                .modified()
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(|_| Utc::now())
+                .to_rfc3339();
+            if !force_hash {
+                let same_stat: bool = lock(&self.db)?.query_row("SELECT file_size=?2 AND modified_at=?3 AND chunk_spec=?4 FROM documents WHERE id=?1", params![id,metadata.len() as i64,modified_at,chunk_spec], |r| r.get(0)).optional()?.unwrap_or(false);
+                if same_stat {
+                    job.skipped += 1;
+                    continue;
+                }
+            }
+            let bytes = match read_bounded(path, max_bytes) {
+                Ok(bytes) if bytes.len() as u64 <= max_bytes => bytes,
+                Ok(_) => {
+                    job.skipped += 1;
+                    push_error(job, format!("{}: 文件大小超过限制", path.display()));
+                    continue;
+                }
+                Err(error) => {
+                    push_error(job, format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            let unchanged: bool = lock(&self.db)?
+                .query_row(
+                    "SELECT content_hash=?2 AND chunk_spec=?3 FROM documents WHERE id=?1",
+                    params![id, hash, chunk_spec],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if unchanged {
+                lock(&self.db)?.execute(
+                    "UPDATE documents SET modified_at=?2,file_size=?3 WHERE id=?1",
+                    params![id, modified_at, metadata.len() as i64],
+                )?;
+                job.skipped += 1;
+                continue;
+            }
+            let content = match extract::extract(path, &bytes) {
+                Ok(content) => content,
+                Err(error) => {
+                    push_error(job, format!("{}: {error:#}", path.display()));
+                    continue;
+                }
+            };
+            if content.is_empty() {
+                seen.remove(&id);
+                job.skipped += 1;
+                push_error(job, format!("{}: 未提取到文本", path.display()));
+                continue;
+            }
+            let after = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    push_error(job, format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            if after.file_type().is_symlink()
+                || after.len() != metadata.len()
+                || after.modified().ok() != metadata.modified().ok()
+            {
+                push_error(
+                    job,
+                    format!("{}: 文件仍在修改，等待下次更新", path.display()),
+                );
+                continue;
+            }
+            let chunks =
+                extract::chunk_text(&content, config.rag.chunk_size, config.rag.chunk_overlap);
+            let title = path
+                .file_name()
+                .and_then(|x| x.to_str())
+                .unwrap_or(&path_string)
+                .to_owned();
+            let hits: Vec<SearchHit> = chunks
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| SearchHit {
+                    chunk_id: stable_id(&format!("{id}\0{hash}\0{chunk_spec}\0{i}")),
+                    document_id: id.clone(),
+                    root_id: root.id.clone(),
+                    title: title.clone(),
+                    path: path_string.clone(),
+                    extension: extension.clone(),
+                    chunk_index: i,
+                    snippet: text.chars().take(320).collect(),
+                    text,
+                    ..Default::default()
+                })
+                .collect();
+            let mut db = lock(&self.db)?;
+            let tx = db.transaction()?;
+            let old_keys: Vec<u64> = tx
+                .prepare("SELECT pk FROM chunks WHERE document_id=?1")?
+                .query_map([&id], |r| Ok(r.get::<_, i64>(0)? as u64))?
+                .collect::<rusqlite::Result<_>>()?;
+            self.text_dirty.store(true, Ordering::Release);
+            tx.execute("INSERT INTO documents(id,root_id,title,path,extension,modified_at,content,content_hash,chunk_spec,file_size)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET
+                title=excluded.title,path=excluded.path,extension=excluded.extension,modified_at=excluded.modified_at,
+                content=excluded.content,content_hash=excluded.content_hash,chunk_spec=excluded.chunk_spec,file_size=excluded.file_size",
+                params![id,root.id,title,path_string,extension,modified_at,content,hash,chunk_spec,metadata.len() as i64])?;
+            tx.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
+            for hit in &hits {
+                tx.execute(
+                    "INSERT INTO chunks(id,document_id,chunk_index,text) VALUES(?1,?2,?3,?4)",
+                    params![hit.chunk_id, id, hit.chunk_index as i64, hit.text],
+                )?;
+            }
+            tx.execute(
+                "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='generation'",
+                [],
+            )?;
+            tx.commit()?;
+            drop(db);
+            self.remove_vector_keys(&old_keys)?;
+            let mut text = lock(&self.text)?;
+            text.delete_document(&id);
+            for hit in &hits {
+                text.add(hit)?;
+            }
+            drop(text);
+            changed = true;
+            job.indexed += 1;
+            if job.indexed.is_multiple_of(128) {
+                lock(&self.text)?.commit()?;
+                self.mark_text_current()?;
+            }
+            if job.scanned.is_multiple_of(16) {
+                self.save_job(job)?;
+            }
+        }
+        if complete_walk {
+            let current_root = fs::symlink_metadata(root_path)
+                .with_context(|| format!("无法访问索引目录: {}", root.path))?;
+            if !current_root.is_dir() {
+                bail!("无法访问索引目录: {}", root.path);
+            }
+            if fs::canonicalize(root_path)? != canonical_root {
+                bail!("索引目录仍在修改，等待下次更新");
+            }
+            let mut db = lock(&self.db)?;
+            let existing: Vec<(String, String)> = db
+                .prepare("SELECT id,path FROM documents WHERE root_id=?1")?
+                .query_map([&root.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let missing: Vec<String> = existing
+                .into_iter()
+                .filter(|(id, path)| {
+                    !seen.contains(id)
+                        && (full_scope
+                            || targets
+                                .iter()
+                                .any(|target| Path::new(path).starts_with(target)))
+                })
+                .map(|(id, _)| id)
+                .collect();
+            if !missing.is_empty() {
+                let tx = db.transaction()?;
+                let mut old_keys = Vec::new();
+                self.text_dirty.store(true, Ordering::Release);
+                for id in &missing {
+                    old_keys.extend(
+                        tx.prepare("SELECT pk FROM chunks WHERE document_id=?1")?
+                            .query_map([id], |r| Ok(r.get::<_, i64>(0)? as u64))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?,
+                    );
+                    tx.execute("DELETE FROM documents WHERE id=?1", [id])?;
+                }
+                tx.execute(
+                    "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='generation'",
+                    [],
+                )?;
+                tx.commit()?;
+                drop(db);
+                self.remove_vector_keys(&old_keys)?;
+                let mut text = lock(&self.text)?;
+                for id in &missing {
+                    text.delete_document(id);
+                }
+                job.removed = missing.len();
+                changed = true;
+            }
+        }
+        if changed {
+            lock(&self.text)?.commit()?;
+            self.mark_text_current()?;
+        }
+        Ok(())
+    }
+
+    fn remove_vector_keys(&self, keys: &[u64]) -> Result<()> {
+        let mut caches = lock(&self.vectors)?;
+        let mut failed = Vec::new();
+        for (namespace, cache) in caches.iter() {
+            for &key in keys {
+                if cache.index.remove(key).is_err() {
+                    failed.push(namespace.clone());
+                    break;
+                }
+            }
+        }
+        for namespace in failed {
+            caches.remove(&namespace);
+        }
+        Ok(())
+    }
+
+    fn mark_text_current(&self) -> Result<()> {
+        let generation: String = lock(&self.db)?.query_row(
+            "SELECT value FROM meta WHERE key='generation'",
+            [],
+            |r| r.get(0),
+        )?;
+        fs::write(self.data_dir.join("text-generation"), generation)?;
+        self.text_dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn ensure_text(&self) -> Result<()> {
+        if self.indexing.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.text_dirty.load(Ordering::Acquire) {
+            let _mutation = lock(&self.mutation)?;
+            if self.text_dirty.load(Ordering::Acquire) {
+                self.rebuild_text()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_text(&self) -> Result<()> {
+        let mut text = lock(&self.text)?;
+        text.writer.delete_all_documents()?;
+        let db = lock(&self.db)?;
+        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index FROM chunks c JOIN documents d ON d.id=c.document_id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            text.add(&row_to_hit(row)?)?;
+        }
+        drop(rows);
+        drop(stmt);
+        drop(db);
+        text.commit()?;
+        drop(text);
+        self.mark_text_current()
+    }
+
+    pub fn keyword_search(
+        &self,
+        request: &SearchRequest,
+        candidate_k: usize,
+    ) -> Result<Vec<SearchHit>> {
+        if request.query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_text()?;
+        let text = lock(&self.text)?;
+        let mut parser =
+            QueryParser::for_index(&text.index, vec![text.title, text.path, text.text]);
+        parser.set_field_boost(text.title, 3.0);
+        parser.set_field_boost(text.path, 1.2);
+        let searcher = text.reader.searcher();
+        let root_field = text.root_id;
+        let extension_field = text.extension;
+        let chunk_field = text.chunk_id;
+        drop(text);
+        let (query, _) = parser.parse_query_lenient(&request.query);
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query)];
+        if !request.root_ids.is_empty() {
+            clauses.push((
+                Occur::Must,
+                filter_terms(root_field, request.root_ids.iter().map(String::as_str)),
+            ));
+        }
+        let extensions: Vec<String> = request
+            .extensions
+            .iter()
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+            .collect();
+        if !extensions.is_empty() {
+            clauses.push((
+                Occur::Must,
+                filter_terms(extension_field, extensions.iter().map(String::as_str)),
+            ));
+        }
+        let results = searcher.search(
+            &BooleanQuery::new(clauses),
+            &TopDocs::with_limit(candidate_k.clamp(1, 1000)).order_by_score(),
+        )?;
+        let mut scored = Vec::with_capacity(results.len());
+        for (score, address) in results {
+            let document: TantivyDocument = searcher.doc(address)?;
+            if let Some(id) = document.get_first(chunk_field).and_then(|v| v.as_str()) {
+                scored.push((id.to_owned(), score));
+            }
+        }
+        let db = lock(&self.db)?;
+        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.id=?1")?;
+        let mut hits = Vec::with_capacity(scored.len());
+        for (id, score) in scored {
+            if let Some(mut hit) = stmt.query_row([id], row_to_hit).optional()?
+                && matches_filters(&hit, request)
+            {
+                hit.score = score;
+                hit.lexical_score = Some(score);
+                hits.push(hit);
+            }
+        }
+        Ok(hits)
+    }
+
+    pub fn pending_embeddings(
+        &self,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let db = lock(&self.db)?;
+        let mut stmt = db.prepare("SELECT c.id,c.text FROM chunks c LEFT JOIN embeddings e ON e.chunk_id=c.id AND e.namespace=?1 WHERE e.chunk_id IS NULL ORDER BY c.pk LIMIT ?2")?;
+        Ok(stmt
+            .query_map(params![namespace, limit.clamp(1, 1000) as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn embedding_count(&self, namespace: &str) -> Result<usize> {
+        Ok(lock(&self.db)?.query_row(
+            "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
+            [namespace],
+            |r| r.get::<_, i64>(0),
+        )? as usize)
+    }
+
+    pub fn clear_embeddings(&self, namespace: &str) -> Result<()> {
+        lock(&self.db)?.execute(
+            "DELETE FROM vector_namespaces WHERE namespace=?1",
+            [namespace],
+        )?;
+        lock(&self.vectors)?.remove(namespace);
+        Ok(())
+    }
+
+    pub fn save_embeddings(
+        &self,
+        namespace: &str,
+        embeddings: Vec<(String, Vec<f32>)>,
+    ) -> Result<()> {
+        if embeddings.is_empty() {
+            return Ok(());
+        }
+        let dimensions = embeddings[0].1.len();
+        for (_, vector) in &embeddings {
+            validate_vector(vector, dimensions)?;
+        }
+        let mut db = lock(&self.db)?;
+        let tx = db.transaction()?;
+        let existing: Option<usize> = tx
+            .query_row(
+                "SELECT dimensions FROM vector_namespaces WHERE namespace=?1",
+                [namespace],
+                |r| Ok(r.get::<_, i64>(0)? as usize),
+            )
+            .optional()?;
+        if existing.is_some_and(|d| d != dimensions) {
+            bail!("嵌入向量维度发生变化，请重新生成该模型的向量索引");
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO vector_namespaces(namespace,dimensions) VALUES(?1,?2)",
+            params![namespace, dimensions as i64],
+        )?;
+        let mut stored = Vec::new();
+        for (id, vector) in embeddings {
+            let vector = normalized_vector(&vector);
+            let pk: Option<u64> = tx
+                .query_row("SELECT pk FROM chunks WHERE id=?1", [&id], |r| {
+                    Ok(r.get::<_, i64>(0)? as u64)
+                })
+                .optional()?;
+            if let Some(pk) = pk {
+                let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+                tx.execute("INSERT INTO embeddings(namespace,chunk_id,vector) VALUES(?1,?2,?3) ON CONFLICT(namespace,chunk_id) DO UPDATE SET vector=excluded.vector", params![namespace,id,bytes])?;
+                stored.push((pk, vector));
+            }
+        }
+        tx.commit()?;
+        drop(db);
+        let mut caches = lock(&self.vectors)?;
+        if let Some(cache) = caches.get_mut(namespace) {
+            let result = (|| -> Result<()> {
+                cache.index.reserve(
+                    (cache.index.size() + stored.len())
+                        .max(64)
+                        .next_power_of_two(),
+                )?;
+                for (key, vector) in &stored {
+                    cache.index.remove(*key)?;
+                    cache.index.add(*key, vector)?;
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                caches.remove(namespace);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn vector_search(
+        &self,
+        request: &SearchRequest,
+        namespace: &str,
+        query: &[f32],
+        candidate_k: usize,
+    ) -> Result<Vec<SearchHit>> {
+        validate_vector(query, query.len())?;
+        let normalized_query = normalized_vector(query);
+        let query = normalized_query.as_slice();
+        let mut caches = lock(&self.vectors)?;
+        if !caches.contains_key(namespace) {
+            let db = lock(&self.db)?;
+            let dimensions: Option<usize> = db
+                .query_row(
+                    "SELECT dimensions FROM vector_namespaces WHERE namespace=?1",
+                    [namespace],
+                    |r| Ok(r.get::<_, i64>(0)? as usize),
+                )
+                .optional()?;
+            let Some(dimensions) = dimensions else {
+                return Ok(Vec::new());
+            };
+            if dimensions != query.len() {
+                bail!("查询向量与已保存向量的维度不一致，请重新生成向量索引");
+            }
+            let index = VectorIndex::new(&IndexOptions {
+                dimensions,
+                metric: MetricKind::Cos,
+                quantization: ScalarKind::F32,
+                connectivity: 16,
+                expansion_add: 128,
+                expansion_search: 64,
+                ..Default::default()
+            })?;
+            let count: usize = db.query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
+                [namespace],
+                |r| r.get::<_, i64>(0),
+            )? as usize;
+            drop(db);
+            index.reserve(count.max(64).next_power_of_two())?;
+            let mut last_key = 0i64;
+            loop {
+                let batch: Vec<(i64, Vec<u8>)> = {
+                    let db = lock(&self.db)?;
+                    let mut stmt=db.prepare("SELECT c.pk,e.vector FROM chunks c CROSS JOIN embeddings e ON e.chunk_id=c.id WHERE e.namespace=?1 AND c.pk>?2 ORDER BY c.pk LIMIT 512")?;
+                    stmt.query_map(params![namespace, last_key], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                index.reserve((index.size() + batch.len()).max(64).next_power_of_two())?;
+                for (key, bytes) in batch {
+                    if bytes.len() != dimensions * 4 {
+                        bail!("已保存的向量数据长度无效");
+                    }
+                    let vector: Vec<f32> = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect();
+                    validate_vector(&vector, dimensions)?;
+                    index.add(key as u64, &vector)?;
+                    last_key = key;
+                }
+            }
+            caches.insert(namespace.into(), VectorCache { index, dimensions });
+        }
+        let cache = caches.get(namespace).unwrap();
+        validate_vector(query, cache.dimensions)?;
+        if cache.index.size() == 0 {
+            return Ok(Vec::new());
+        }
+        let count = candidate_k.clamp(1, 1000);
+        let matches = if request.root_ids.is_empty() && request.extensions.is_empty() {
+            cache.index.search(query, count)?
+        } else {
+            let db = lock(&self.db)?;
+            let mut stmt=db.prepare("SELECT c.pk,d.root_id,d.extension FROM chunks c JOIN documents d ON d.id=c.document_id JOIN embeddings e ON e.chunk_id=c.id WHERE e.namespace=?1")?;
+            let mut rows = stmt.query([namespace])?;
+            let mut eligible = HashSet::new();
+            while let Some(row) = rows.next()? {
+                let root: String = row.get(1)?;
+                let extension: String = row.get(2)?;
+                if (request.root_ids.is_empty() || request.root_ids.contains(&root))
+                    && (request.extensions.is_empty()
+                        || request
+                            .extensions
+                            .iter()
+                            .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&extension)))
+                {
+                    eligible.insert(row.get::<_, i64>(0)? as u64);
+                }
+            }
+            drop(rows);
+            drop(stmt);
+            drop(db);
+            if eligible.is_empty() {
+                return Ok(Vec::new());
+            }
+            cache
+                .index
+                .filtered_search(query, count.min(eligible.len()), |key| {
+                    eligible.contains(&key)
+                })?
+        };
+        let db = lock(&self.db)?;
+        let mut stmt=db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.pk=?1")?;
+        let mut hits = Vec::with_capacity(matches.keys.len());
+        for (key, distance) in matches.keys.into_iter().zip(matches.distances) {
+            if let Some(mut hit) = stmt.query_row([key as i64], row_to_hit).optional()? {
+                hit.score = (1.0 - distance).clamp(-1.0, 1.0);
+                hit.vector_score = Some(hit.score);
+                hit.snippet = hit.text.chars().take(320).collect();
+                hits.push(hit);
+            }
+        }
+        Ok(hits)
+    }
+}
+
+fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    let text: String = row.get(6)?;
+    Ok(SearchHit {
+        chunk_id: row.get(0)?,
+        document_id: row.get(1)?,
+        root_id: row.get(2)?,
+        title: row.get(3)?,
+        path: display_path(&row.get::<_, String>(4)?),
+        extension: row.get(5)?,
+        snippet: text.chars().take(320).collect(),
+        text,
+        chunk_index: row.get::<_, i64>(7)? as usize,
+        ..Default::default()
+    })
+}
+
+fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn filter_terms<'a>(field: Field, values: impl Iterator<Item = &'a str>) -> Box<dyn Query> {
+    Box::new(BooleanQuery::new(
+        values
+            .map(|value| {
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(field, value),
+                        IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                )
+            })
+            .collect(),
+    ))
+}
+
+fn matches_filters(hit: &SearchHit, request: &SearchRequest) -> bool {
+    (request.root_ids.is_empty() || request.root_ids.contains(&hit.root_id))
+        && (request.extensions.is_empty()
+            || request.extensions.iter().any(|e| {
+                e.trim_start_matches('.')
+                    .eq_ignore_ascii_case(&hit.extension)
+            }))
+}
+
+pub fn validate_vector(vector: &[f32], dimensions: usize) -> Result<()> {
+    if dimensions == 0 || dimensions > 32_768 || vector.len() != dimensions {
+        bail!("嵌入向量维度无效或不一致");
+    }
+    if vector.iter().any(|v| !v.is_finite()) {
+        bail!("嵌入向量包含无效数值");
+    }
+    let norm: f64 = vector.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    if norm <= 1e-24 {
+        bail!("嵌入接口返回了零向量");
+    }
+    Ok(())
+}
+
+fn normalized_vector(vector: &[f32]) -> Vec<f32> {
+    let norm = vector
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        .sqrt();
+    vector.iter().map(|&v| (v as f64 / norm) as f32).collect()
+}
+
+fn exclusion_set(patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        builder.add(Glob::new(pattern).with_context(|| format!("排除规则无效: {pattern}"))?);
+    }
+    Ok(builder.build()?)
+}
+
+fn excluded(entry: &DirEntry, root: &Path, exclusions: &GlobSet) -> bool {
+    exclusions.is_match(entry.file_name())
+        || entry.path().strip_prefix(root).is_ok_and(|p| {
+            exclusions.is_match(p)
+                || p.components()
+                    .any(|part| exclusions.is_match(Path::new(part.as_os_str())))
+        })
+}
+
+fn scan_targets(root: &Path, paths: Option<&[PathBuf]>) -> Vec<PathBuf> {
+    let Some(paths) = paths else {
+        return vec![root.to_owned()];
+    };
+    let mut targets: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| normalize_candidate(p))
+        .filter(|p| p.starts_with(root))
+        .collect();
+    targets.sort();
+    let mut reduced = Vec::<PathBuf>::new();
+    for path in targets {
+        if !reduced.iter().any(|ancestor| path.starts_with(ancestor)) {
+            reduced.push(path);
+        }
+    }
+    reduced
+}
+
+fn normalize_candidate(path: &Path) -> PathBuf {
+    let mut ancestor = path.parent().unwrap_or(path);
+    while let Some(parent) = ancestor.parent() {
+        if let Ok(base) = fs::canonicalize(ancestor) {
+            return base.join(path.strip_prefix(ancestor).unwrap_or(Path::new("")));
+        }
+        ancestor = parent;
+    }
+    path.to_owned()
+}
+
+fn push_error(job: &mut IndexJob, message: String) {
+    if job.errors.len() < 100 {
+        job.errors.push(message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn request(query: &str) -> SearchRequest {
+        SearchRequest {
+            query: query.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chinese_incremental_rename_delete_and_restart() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(
+            folder.path().join("中文.md"),
+            "南京市长江大桥的建设与自然语言处理。全文检索支持中文分词。",
+        )?;
+        let root;
+        {
+            let engine = Engine::open(data.path())?;
+            root = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+            let job = engine.scan(&root.id, &AppConfig::default())?;
+            assert_eq!(job.indexed, 1);
+            let hits = engine.keyword_search(&request("中文分词"), 10)?;
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].text.contains("南京市"));
+            assert_eq!(engine.scan(&root.id, &AppConfig::default())?.indexed, 0);
+            fs::write(folder.path().join("中文.md"), "向量数据库支持语义查询。")?;
+            engine.scan(&root.id, &AppConfig::default())?;
+            assert!(engine.keyword_search(&request("长江大桥"), 10)?.is_empty());
+            assert_eq!(engine.keyword_search(&request("语义查询"), 10)?.len(), 1);
+            fs::rename(
+                folder.path().join("中文.md"),
+                folder.path().join("重命名.md"),
+            )?;
+            let job = engine.scan(&root.id, &AppConfig::default())?;
+            assert_eq!((job.indexed, job.removed), (1, 1));
+        }
+        let engine = Engine::open(data.path())?;
+        assert_eq!(engine.keyword_search(&request("语义查询"), 10)?.len(), 1);
+        fs::remove_file(folder.path().join("重命名.md"))?;
+        assert_eq!(engine.scan(&root.id, &AppConfig::default())?.removed, 1);
+        assert_eq!(engine.status()?.chunks, 0);
+        assert!(engine.keyword_search(&request("语义查询"), 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn vector_namespaces_filters_and_reindex() -> Result<()> {
+        let data = TempDir::new()?;
+        let first = TempDir::new()?;
+        let second = TempDir::new()?;
+        fs::write(first.path().join("a.md"), "人工智能文件索引")?;
+        fs::write(second.path().join("b.txt"), "自然语言文件检索")?;
+        let engine = Engine::open(data.path())?;
+        let a = engine.add_root(first.path().to_str().unwrap(), None, true)?;
+        let b = engine.add_root(second.path().to_str().unwrap(), None, true)?;
+        engine.scan(&a.id, &AppConfig::default())?;
+        engine.scan(&b.id, &AppConfig::default())?;
+        let chunks = engine.pending_embeddings("model-a", 20)?;
+        engine.save_embeddings(
+            "model-a",
+            chunks
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| {
+                    (
+                        id.clone(),
+                        if i == 0 {
+                            vec![1.0, 0.0]
+                        } else {
+                            vec![0.0, 1.0]
+                        },
+                    )
+                })
+                .collect(),
+        )?;
+        assert_eq!(engine.embedding_count("model-a")?, 2);
+        assert!(engine.pending_embeddings("model-a", 20)?.is_empty());
+        assert_eq!(engine.pending_embeddings("model-b", 20)?.len(), 2);
+        let mut query = request("索引");
+        query.root_ids = vec![b.id.clone()];
+        query.extensions = vec![".TXT".into()];
+        let hits = engine.vector_search(&query, "model-a", &[1.0, 0.0], 20)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].root_id, b.id);
+        assert!(
+            engine
+                .save_embeddings("model-a", vec![(chunks[0].0.clone(), vec![1.0, 0.0, 0.0])])
+                .is_err()
+        );
+        assert!(
+            engine
+                .vector_search(&query, "model-a", &[0.0, 0.0], 10)
+                .is_err()
+        );
+        engine.remove_root(&b.id)?;
+        assert!(
+            engine
+                .vector_search(&query, "model-a", &[1.0, 0.0], 20)?
+                .is_empty()
+        );
+        engine.clear_embeddings("model-a")?;
+        assert_eq!(engine.embedding_count("model-a")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_root_preserves_data_and_exclusions_apply() -> Result<()> {
+        let data = TempDir::new()?;
+        let parent = TempDir::new()?;
+        let folder = parent.path().join("docs");
+        fs::create_dir(&folder)?;
+        fs::create_dir(folder.join("node_modules"))?;
+        fs::write(folder.join("node_modules/ignore.txt"), "不应检索到的内容")?;
+        fs::write(folder.join("visible.txt"), "目录断开后保留已有索引")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.to_str().unwrap(), None, true)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        assert_eq!(engine.status()?.documents, 1);
+        fs::rename(&folder, parent.path().join("disconnected"))?;
+        let job = engine.scan(&root.id, &AppConfig::default())?;
+        assert_eq!(job.status, "failed");
+        assert_eq!(engine.status()?.documents, 1);
+        assert_eq!(engine.list_roots()?[0].status, "unavailable");
+        fs::rename(parent.path().join("disconnected"), &folder)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        assert_eq!(engine.list_roots()?[0].status, "ready");
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_scope_and_hash_checks() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let first = folder.path().join("first.md");
+        let second = folder.path().join("second.md");
+        fs::write(&first, "第一份中文记录")?;
+        fs::write(&second, "第二份中文记录")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let old_time = fs::metadata(&first)?.modified()?;
+        fs::write(&first, "第一份向量记录")?;
+        fs::File::options()
+            .write(true)
+            .open(&first)?
+            .set_modified(old_time)?;
+        fs::write(&second, "第三份改变记录")?;
+        let job = engine.scan_paths(
+            &root.id,
+            std::slice::from_ref(&first),
+            &AppConfig::default(),
+        )?;
+        assert_eq!((job.scanned, job.indexed, job.removed), (1, 1, 0));
+        assert_eq!(engine.keyword_search(&request("向量"), 10)?.len(), 1);
+        assert!(engine.keyword_search(&request("改变"), 10)?.is_empty());
+        fs::remove_file(&first)?;
+        let job = engine.scan_paths(
+            &root.id,
+            std::slice::from_ref(&first),
+            &AppConfig::default(),
+        )?;
+        assert_eq!(job.removed, 1);
+        assert_eq!(engine.status()?.documents, 1);
+        engine.reconcile(&root.id, &AppConfig::default())?;
+        assert_eq!(engine.keyword_search(&request("改变"), 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn vectors_survive_restart_and_large_values_are_normalized() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("document.txt"), "向量持久化")?;
+        {
+            let engine = Engine::open(data.path())?;
+            let root = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+            engine.scan(&root.id, &AppConfig::default())?;
+            let chunks = engine.pending_embeddings("large", 1)?;
+            engine.save_embeddings(
+                "large",
+                vec![(chunks[0].0.clone(), vec![f32::MAX, f32::MAX])],
+            )?;
+            assert!(
+                engine.vector_search(&request("向量"), "large", &[f32::MAX, f32::MAX], 1)?[0].score
+                    > 0.999
+            );
+        }
+        let engine = Engine::open(data.path())?;
+        let hits = engine.vector_search(&request("向量"), "large", &[1.0, 1.0], 1)?;
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].score > 0.999);
+        Ok(())
+    }
+
+    #[test]
+    fn committed_search_remains_available_during_updates() -> Result<()> {
+        use std::sync::{Arc, mpsc};
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("document.txt"), "并发查询保持响应")?;
+        let engine = Arc::new(Engine::open(data.path())?);
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let mutation = lock(&engine.mutation)?;
+        engine.indexing.store(true, Ordering::Release);
+        engine.text_dirty.store(true, Ordering::Release);
+        let (tx, rx) = mpsc::channel();
+        let worker = engine.clone();
+        let thread = std::thread::spawn(move || {
+            tx.send(worker.keyword_search(&request("查询"), 10))
+                .unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        engine.text_dirty.store(false, Ordering::Release);
+        engine.indexing.store(false, Ordering::Release);
+        drop(mutation);
+        thread.join().unwrap();
+        assert_eq!(result??.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn vector_cache_loads_multiple_batches() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(
+            folder.path().join("vectors.txt"),
+            "数据向量检索测试与计算机系统研究的资料内容。".repeat(800),
+        )?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let mut config = AppConfig::default();
+        config.rag.chunk_size = 32;
+        config.rag.chunk_overlap = 0;
+        engine.scan(&root.id, &config)?;
+        let pending = engine.pending_embeddings("batched", 1000)?;
+        assert!(pending.len() > 512);
+        let expected = pending.len();
+        engine.save_embeddings(
+            "batched",
+            pending
+                .into_iter()
+                .enumerate()
+                .map(|(i, (id, _))| (id, vec![1.0, (i as f32) / 1000.0]))
+                .collect(),
+        )?;
+        let hits = engine.vector_search(&request("数据"), "batched", &[1.0, 0.0], 10)?;
+        assert_eq!(hits.len(), 10);
+        assert!(hits[0].score > 0.999);
+        assert_eq!(
+            lock(&engine.vectors)?.get("batched").unwrap().index.size(),
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn document_pages_use_unicode_offsets_and_handle_end() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let content = "甲乙🦀ABC中文🙂尾";
+        fs::write(folder.path().join("unicode.txt"), content)?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let id = engine.keyword_search(&request("unicode"), 1)?[0]
+            .document_id
+            .clone();
+        let first = engine.get_document_page(&id, 0, 3)?.unwrap();
+        assert_eq!(first.document.content, "甲乙🦀");
+        assert_eq!(first.total_characters, content.chars().count());
+        assert_eq!(first.next_offset, Some(3));
+        let second = engine.get_document_page(&id, 3, 3)?.unwrap();
+        assert_eq!(second.document.content, "ABC");
+        assert_eq!(second.offset, 3);
+        let mut joined = String::new();
+        let mut offset = 0;
+        loop {
+            let page = engine.get_document_page(&id, offset, 3)?.unwrap();
+            joined.push_str(&page.document.content);
+            match page.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        assert_eq!(joined, content);
+        for offset in [
+            content.chars().count(),
+            content.chars().count() + 20,
+            usize::MAX,
+        ] {
+            let page = engine.get_document_page(&id, offset, 4)?.unwrap();
+            assert!(page.document.content.is_empty());
+            assert_eq!(page.next_offset, None);
+        }
+        assert!(engine.get_document_page("missing", 0, 10)?.is_none());
+        assert!(engine.get_document_page(&id, 0, 0).is_err());
+        lock(&engine.db)?.execute("UPDATE documents SET content='' WHERE id=?1", [&id])?;
+        let empty = engine.get_document_page(&id, 0, 10)?.unwrap();
+        assert_eq!(empty.total_characters, 0);
+        assert!(empty.document.content.is_empty());
+        assert_eq!(empty.next_offset, None);
+        Ok(())
+    }
+
+    #[test]
+    fn document_pages_read_a_bounded_slice_of_large_text() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("large.txt"), "Large document")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let id = engine.keyword_search(&request("Large"), 1)?[0]
+            .document_id
+            .clone();
+        let pattern = "中文🦀ABC";
+        lock(&engine.db)?.execute(
+            "UPDATE documents SET content=?2 WHERE id=?1",
+            params![id, pattern.repeat(300_000)],
+        )?;
+        let page = engine.get_document_page(&id, 1_500_000, 17)?.unwrap();
+        assert_eq!(
+            page.document.content,
+            pattern.chars().cycle().take(17).collect::<String>()
+        );
+        assert_eq!(page.total_characters, 1_800_000);
+        assert_eq!(page.next_offset, Some(1_500_017));
+        let end = engine.get_document_page(&id, 1_799_998, 100)?.unwrap();
+        assert_eq!(end.document.content, "BC");
+        assert_eq!(end.next_offset, None);
+        assert_eq!(
+            engine.get_document(&id)?.unwrap().content.chars().count(),
+            1_800_000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn case_only_renames_keep_one_document_and_remove_old_vectors() -> Result<()> {
+        let data = TempDir::new()?;
+        let parent = TempDir::new()?;
+        let original_root = parent.path().join("Documents");
+        let original_dir = original_root.join("Folder");
+        fs::create_dir_all(&original_dir)?;
+        let original_file = original_dir.join("File.md");
+        fs::write(&original_file, "Case rename 中文文档")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(original_root.to_str().unwrap(), None, false)?;
+        let config = AppConfig::default();
+        engine.scan(&root.id, &config)?;
+        let original_id = engine.keyword_search(&request("Case"), 10)?[0]
+            .document_id
+            .clone();
+        let chunk = engine.pending_embeddings("case", 1)?.remove(0);
+        engine.save_embeddings("case", vec![(chunk.0, vec![1.0, 0.0])])?;
+        let renamed_file = original_dir.join("file.md");
+        fs::rename(&original_file, &renamed_file)?;
+        engine.scan_paths(&root.id, &[original_file, renamed_file], &config)?;
+        assert_eq!(engine.status()?.documents, 1);
+        assert!(engine.get_document(&original_id)?.is_none());
+        assert_eq!(engine.embedding_count("case")?, 0);
+        let renamed_dir = original_root.join("folder");
+        fs::rename(&original_dir, &renamed_dir)?;
+        engine.scan_paths(&root.id, &[original_dir, renamed_dir], &config)?;
+        assert_eq!(engine.status()?.documents, 1);
+        let renamed_root = parent.path().join("documents");
+        fs::rename(&original_root, &renamed_root)?;
+        let current_root = if original_root.is_dir() {
+            engine.scan_paths(
+                &root.id,
+                &[original_root.clone(), renamed_root.clone()],
+                &config,
+            )?;
+            renamed_root
+        } else {
+            fs::rename(&renamed_root, &original_root)?;
+            original_root
+        };
+        assert_eq!(engine.status()?.documents, 1);
+        let hits = engine.keyword_search(&request("Case"), 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "file.md");
+        assert!(
+            Path::new(&hits[0].path).ends_with(
+                Path::new(current_root.file_name().unwrap())
+                    .join("folder")
+                    .join("file.md")
+            )
+        );
+        let page = engine
+            .get_document_page(&hits[0].document_id, 0, 10)?
+            .unwrap();
+        assert_eq!(page.document.path, hits[0].path);
+        let roots = engine.list_roots()?;
+        assert!(Path::new(&roots[0].path).ends_with(current_root.file_name().unwrap()));
+        #[cfg(windows)]
+        {
+            assert!(!hits[0].path.starts_with(r"\\?\"));
+            assert!(!page.document.path.starts_with(r"\\?\"));
+            assert!(
+                !serde_json::to_value(&roots[0])?["path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(r"\\?\")
+            );
+            assert_eq!(
+                display_path(r"\\?\UNC\server\share\文档.md"),
+                r"\\server\share\文档.md"
+            );
+            assert_eq!(display_path(r"\\?\C:\资料\文档.md"), r"C:\资料\文档.md");
+        }
+        let file = current_root.join("folder").join("file.md");
+        fs::remove_file(&file)?;
+        engine.scan_paths(&root.id, &[file], &config)?;
+        assert_eq!(engine.status()?.documents, 0);
+        assert!(engine.keyword_search(&request("Case"), 10)?.is_empty());
+        Ok(())
+    }
+}

@@ -1,0 +1,247 @@
+# DocumentIndexer
+
+[![Build and test](https://github.com/HSOS6Miyabi/DocumentIndexer/actions/workflows/ci.yml/badge.svg)](https://github.com/HSOS6Miyabi/DocumentIndexer/actions/workflows/ci.yml)
+
+DocumentIndexer 用于搜索自己的文档，并围绕检索到的内容与大模型对话。添加本机文件夹后，可以使用中文全文搜索、语义向量搜索或混合搜索；文件发生变化时，程序会自动更新索引。
+
+后端使用 Rust，前端使用 React 和 TypeScript。编译后的前端资源包含在可执行文件中，运行时通过浏览器打开界面。
+
+![对话与来源预览](docs/screenshots/conversation.png)
+
+界面示例使用示例资料与本地测试模型。
+
+## 功能
+
+- **三种检索模式**：经典全文检索、向量检索、混合检索。可以独立搜索，也可以在对话中选择检索模式。
+- **中文全文检索**：Tantivy 倒排索引与 Jieba 中文分词，支持文件名、路径和正文搜索，以及目录和文件类型过滤。
+- **RAG 对话**：流式回答、来源编号、文件内容预览、模型切换、对话历史、停止生成和部分回答保存。
+- **可选 Reranker**：对候选段落重新排序；关闭后直接使用检索结果。
+- **自定义模型**：分别配置多个 LLM、Embedding 和 Reranker，设置完整接口地址、密钥、请求头、模型参数与超时。
+- **主流生成参数**：思考强度、温度、Top P、输出长度，以及服务商扩展 JSON 参数。未设置的可选参数不发送。
+- **自定义接口模板**：通过 JSON 请求模板与 JSON Pointer 响应路径接入其他接口。
+- **目录自动更新**：监听新增、修改、重命名和删除，合并重复事件，定期核对目录，启动时检查程序离线期间的变化。
+- **MCP**：Streamable HTTP 与 stdio 两种接入方式，向其他模型提供检索、读取文档、目录列表和索引状态工具。
+- **中文界面**：浅色与深色主题、响应式布局、独立搜索页、资料库与模型设置页。
+
+## 快速开始
+
+### 使用构建产物
+
+在仓库的 [Actions](https://github.com/HSOS6Miyabi/DocumentIndexer/actions) 页面打开成功的 `Build and test` 工作流，下载对应系统的 `document-indexer-*` 压缩包。Windows 解压后即可运行其中的可执行文件；Linux 和 macOS 解开下载的 ZIP 后，再解开其中的 `.tar.gz` 文件，以保留程序的执行权限。
+
+直接启动程序会打开浏览器。也可以在终端运行：
+
+```bash
+document-indexer serve --open
+```
+
+默认地址为 <http://127.0.0.1:9140>，默认数据目录为当前工作目录下的 `.documentindexer`。
+
+首次使用：
+
+1. 打开**资料库**，添加文件夹并等待索引完成。
+2. 在**搜索文件**中选择**经典搜索**，即可搜索文档。
+3. 打开**模型与设置**，添加 Embedding 模型，并将其设为默认模型。程序会在后台生成文档向量。
+4. 添加 LLM，并将其设为默认对话模型，即可开始 RAG 对话。
+5. 按需添加 Reranker，并在搜索或对话中开启重排。
+
+文件夹路径指运行后端的计算机上的路径。远程部署时，应先将文档目录挂载到后端所在机器或容器中。
+
+### 从源代码构建
+
+需要 Rust stable、Node.js 24 和 C/C++ 编译工具。Windows 使用 Visual Studio 的 C++ 桌面开发工具，macOS 使用 Xcode Command Line Tools，Linux 使用 GCC 或 Clang。
+
+```bash
+git clone https://github.com/HSOS6Miyabi/DocumentIndexer.git
+cd DocumentIndexer
+cd frontend
+npm ci
+npm run build
+cd ..
+cargo build --release --locked
+```
+
+Linux/macOS：
+
+```bash
+./target/release/document-indexer serve --open
+```
+
+Windows PowerShell：
+
+```powershell
+.\target\release\document-indexer.exe serve --open
+```
+
+### 开发
+
+启动后端：
+
+```bash
+cargo run -- serve --allowed-origin http://127.0.0.1:5173 --allowed-origin http://localhost:5173
+```
+
+在另一个终端启动前端：
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+前端开发服务器会代理 `/api` 请求到本机后端。
+
+## 检索方式
+
+| 模式 | 使用方法 | 模型需求 |
+| --- | --- | --- |
+| 经典检索 | 搜索关键词、文件名、中文术语和原文表达；支持 Tantivy 查询语法 | 无 |
+| 向量检索 | 用自然语言描述需要查找的内容 | Embedding |
+| 混合检索 | 合并全文检索与向量检索的排序，使用可配置的加权 RRF | Embedding；暂不可用时界面会显示全文检索回退提示 |
+
+Reranker 可以与任意一种检索模式配合使用。对话时，还需要选择 LLM。向量检索本身不需要 LLM。
+
+RAG 设置包括分段长度、重叠长度、返回结果数量、候选数量、向量融合权重、RRF 参数与上下文长度。长度按 Unicode 字符计算。修改分段设置后会重新处理资料库。
+
+Embedding 的接口、模型或影响向量的参数发生变化时，程序会使用独立的向量索引。向量维度发生变化时，需要在设置中重新生成向量。
+
+## 文档格式
+
+| 类别 | 格式 |
+| --- | --- |
+| 文本文档 | TXT、Markdown、RST、CSV、TSV、JSON、JSONL、XML、YAML、TOML、INI、日志等 |
+| 源代码 | Rust、Python、JavaScript、TypeScript、C/C++、C#、Java、Go、Swift、Kotlin、Shell、SQL、CSS、Vue、Svelte、LaTeX 等 |
+| 网页与电子书 | HTML、XHTML、EPUB |
+| PDF | 提取已有文字层，并在正文中保留页码标记 |
+| 办公文档 | DOCX、PPTX、ODT、ODP |
+| 表格 | XLSX、XLS、XLSB、ODS，保留工作表名称 |
+
+文本编码支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。扫描 PDF 与图片需要先经过 OCR；当前程序直接索引可提取的文本。文件解析失败、没有文本或超过大小限制时，资料库会显示处理结果。
+
+默认单个源文件上限为 32 MiB，可以在设置中调整。提取后的文本上限为 32 MiB。目录扫描默认跳过符号链接、应用数据目录，以及 `.git`、`node_modules`、`target`、`.venv` 等排除项。
+
+## 模型配置
+
+接口地址应填写**完整操作地址**，例如 `http://127.0.0.1:11434/api/embed`。程序按填写的地址发送请求。
+
+| 类型 | 内置协议 | 常见操作地址 |
+| --- | --- | --- |
+| LLM | OpenAI Chat Completions | `/v1/chat/completions` |
+| LLM | OpenAI Responses | `/v1/responses` |
+| LLM | Anthropic Messages | `/v1/messages` |
+| LLM | Ollama | `/api/chat` |
+| Embedding | OpenAI Embeddings | `/v1/embeddings` |
+| Embedding | Ollama | `/api/embed` |
+| Reranker | Cohere、Jina | 服务商提供的 `/rerank` 操作地址 |
+| 所有类型 | 自定义 JSON 模板 | 自行填写 |
+
+密钥可以直接填写，也可以填写 `env:MY_MODEL_API_KEY`，由后端在请求时读取该环境变量。保存后的密钥不会通过配置读取接口返回；编辑已有模型时，密钥留空会保留原值，明确选择清除后才会删除。
+
+模型设置中的参数会与当前对话的参数合并。接口之间的思考参数和输出长度字段不同，详见 [接口配置](docs/providers.md)。
+
+## 文件变更监听
+
+本地文件系统优先使用操作系统的目录通知。程序会合并短时间内的重复通知，并只重新处理发生变化的文件或子目录。后台按配置的间隔检查目录元数据，手动扫描会再次核对文件内容哈希。
+
+网络挂载目录可能无法产生本机文件通知，定期检查仍会更新索引。目录暂时无法访问时，程序保留已有索引并显示状态；恢复访问后继续检查。关闭某个目录的监听后，可以通过资料库条目右侧的扫描按钮手动更新。
+
+## MCP 接入
+
+### Streamable HTTP
+
+先启动服务，再让 MCP 客户端连接：
+
+```text
+http://127.0.0.1:9140/mcp
+```
+
+### stdio
+
+stdio 进程连接已经运行的 DocumentIndexer 服务，共用同一份资料库：
+
+```json
+{
+  "mcpServers": {
+    "document-indexer": {
+      "command": "/absolute/path/to/document-indexer",
+      "args": ["mcp", "--server-url", "http://127.0.0.1:9140"]
+    }
+  }
+}
+```
+
+Windows 中把 `command` 改为可执行文件的绝对路径。服务设置访问令牌后，可在客户端的 `env` 中配置 `DOCUMENT_INDEXER_TOKEN`。
+
+提供的工具：
+
+| 工具 | 功能 |
+| --- | --- |
+| `search_documents` | 关键词、向量或混合检索，按目录、文件类型过滤，可选重排 |
+| `read_document` | 按文档 ID 读取已提取文本，可指定字符偏移与长度 |
+| `list_libraries` | 列出资料库目录、文件数量和监听状态 |
+| `get_index_status` | 查询文档、分段、向量和索引状态 |
+
+MCP 使用官方 Rust SDK，实现协议版本协商和工具调用。目录管理与模型配置在 GUI 中完成。
+
+## 部署
+
+本机使用默认监听地址即可。需要通过网络访问时，设置访问令牌、允许的主机名与浏览器来源：
+
+```bash
+export DOCUMENT_INDEXER_TOKEN='replace-with-your-random-token-at-least-24-characters'
+document-indexer serve --listen 0.0.0.0:9140 \
+  --data-dir /var/lib/document-indexer \
+  --allowed-host indexer.example.com \
+  --allowed-origin https://indexer.example.com
+```
+
+通过反向代理提供 HTTPS，在 GUI 的连接认证中填写相同的访问令牌。`Host` 与 `Origin` 会按配置检查，反向代理需要转发已配置的主机名。
+
+使用 Docker 构建：
+
+```bash
+docker build -t document-indexer .
+docker run --rm -p 127.0.0.1:9140:9140 \
+  -e DOCUMENT_INDEXER_TOKEN="$DOCUMENT_INDEXER_TOKEN" \
+  -v document-indexer-data:/home/indexer/data \
+  -v /your/documents:/documents:ro \
+  document-indexer
+```
+
+容器中的用户 UID 为 10001。挂载已有数据目录时，该用户需要具有读写权限。原始文档目录可以只读挂载。
+
+## 测试
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
+cd frontend
+npm test
+npx playwright install chromium
+npm run test:e2e
+npm run test:live
+```
+
+测试覆盖中文分词、持久化、文件变更、目录过滤、向量索引、模型接口、流式对话、MCP 与浏览器交互。模型接口测试使用本地 HTTP 服务，不需要购买模型额度。
+
+GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，在 Chromium 中测试界面，并上传各系统的可执行文件与浏览器测试报告。
+
+## 项目结构
+
+| 路径 | 内容 |
+| --- | --- |
+| `backend/src/core.rs` | SQLite、Tantivy、向量索引与文件同步 |
+| `backend/src/extract.rs` | 文档解析和分段 |
+| `backend/src/monitor.rs` | 文件通知、事件合并和目录核对 |
+| `backend/src/providers.rs` | 模型接口适配 |
+| `backend/src/retrieval.rs` | 三种检索模式、排序融合和重排 |
+| `backend/src/chat.rs` | 流式 RAG 对话与取消处理 |
+| `backend/src/mcp.rs` | MCP 工具与传输 |
+| `frontend/src` | React 界面 |
+| `docs/architecture.md` | 架构与技术选型 |
+| `docs/providers.md` | 模型参数与自定义接口示例 |
+| `docs/api.md` | HTTP 接口与流式事件 |

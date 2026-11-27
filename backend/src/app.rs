@@ -1,0 +1,641 @@
+use crate::{
+    config::ConfigStore,
+    conversations::ConversationStore,
+    core::Engine,
+    monitor::{MonitorHandle, spawn_monitor},
+    providers::{ProviderClient, embedding_namespace},
+    types::*,
+};
+use anyhow::Result;
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    path::Path as FilePath,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio_util::sync::CancellationToken;
+
+pub struct AppState {
+    pub engine: Arc<Engine>,
+    pub config: Arc<ConfigStore>,
+    pub providers: ProviderClient,
+    pub conversations: ConversationStore,
+    pub monitor: Arc<MonitorHandle>,
+    pub active_chats: Mutex<HashSet<String>>,
+    pub embedding_running: AtomicBool,
+    pub embedding_error: Mutex<Option<String>>,
+    pub embedding_lock: tokio::sync::Mutex<()>,
+    pub shutdown: CancellationToken,
+    pub token: Option<String>,
+    pub allowed_hosts: Vec<String>,
+    pub allowed_origins: Vec<String>,
+}
+
+impl AppState {
+    pub fn open(
+        directory: &FilePath,
+        token: Option<String>,
+        allowed_hosts: Vec<String>,
+        allowed_origins: Vec<String>,
+    ) -> Result<Arc<Self>> {
+        let config = Arc::new(ConfigStore::open(directory)?);
+        let engine = Arc::new(Engine::open(directory)?);
+        let monitor = Arc::new(spawn_monitor(engine.clone(), config.current.clone())?);
+        Ok(Arc::new(Self {
+            engine,
+            config,
+            providers: ProviderClient::new()?,
+            conversations: ConversationStore::open(directory)?,
+            monitor,
+            active_chats: Mutex::new(HashSet::new()),
+            embedding_running: AtomicBool::new(false),
+            embedding_error: Mutex::new(None),
+            embedding_lock: tokio::sync::Mutex::new(()),
+            shutdown: CancellationToken::new(),
+            token,
+            allowed_hosts,
+            allowed_origins,
+        }))
+    }
+
+    pub fn start_embedding_worker(self: &Arc<Self>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut retry_secs = 2;
+            loop {
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                }
+                let config = state.config.get();
+                let Some(model) = config
+                    .rag
+                    .embedding_model_id
+                    .as_ref()
+                    .and_then(|id| {
+                        config
+                            .models
+                            .iter()
+                            .find(|m| &m.id == id && m.kind == "embedding")
+                    })
+                    .cloned()
+                else {
+                    continue;
+                };
+                let _guard = state.embedding_lock.lock().await;
+                let namespace = embedding_namespace(&model);
+                let engine = state.engine.clone();
+                let ns = namespace.clone();
+                let pending =
+                    tokio::task::spawn_blocking(move || engine.pending_embeddings(&ns, 16)).await;
+                let pending = match pending {
+                    Ok(Ok(pending)) => pending,
+                    error => {
+                        *state
+                            .embedding_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("读取待处理分段失败：{error:?}"));
+                        retry_secs = 30;
+                        continue;
+                    }
+                };
+                if pending.is_empty() {
+                    retry_secs = 2;
+                    state.embedding_running.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                state.embedding_running.store(true, Ordering::Relaxed);
+                let texts = pending
+                    .iter()
+                    .map(|(_, text)| text.clone())
+                    .collect::<Vec<_>>();
+                let result = tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    result = state.providers.embed(&model, &texts) => result
+                };
+                let result = match result {
+                    Ok(vectors) => {
+                        let rows = pending
+                            .into_iter()
+                            .zip(vectors)
+                            .map(|((id, _), vector)| (id, vector))
+                            .collect();
+                        let engine = state.engine.clone();
+                        tokio::task::spawn_blocking(move || {
+                            engine.save_embeddings(&namespace, rows)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.into()))
+                    }
+                    Err(error) => Err(error),
+                };
+                state.embedding_running.store(false, Ordering::Relaxed);
+                match result {
+                    Ok(()) => {
+                        retry_secs = 0;
+                        *state
+                            .embedding_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                    Err(error) => {
+                        *state
+                            .embedding_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+                        retry_secs = (retry_secs.max(2) * 2).min(60);
+                    }
+                }
+            }
+            state.embedding_running.store(false, Ordering::Relaxed);
+        });
+    }
+}
+
+#[derive(Debug)]
+pub struct ApiError(pub StatusCode, pub String);
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        Self(StatusCode::BAD_REQUEST, error.to_string())
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+pub type ApiResult<T> = std::result::Result<T, ApiError>;
+
+pub async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(Into::into)
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let mcp_service = crate::mcp::http_service(state.clone());
+    Router::new()
+        .route("/api/status", get(status))
+        .route("/api/config", get(get_config).put(put_config))
+        .route("/api/roots", get(roots).post(add_root))
+        .route(
+            "/api/roots/{id}",
+            axum::routing::delete(delete_root).patch(update_root),
+        )
+        .route("/api/roots/{id}/scan", post(scan))
+        .route("/api/jobs", get(jobs))
+        .route("/api/browse", get(browse))
+        .route("/api/search", post(search))
+        .route("/api/documents/{id}", get(document))
+        .route("/api/providers/test", post(test_provider))
+        .route("/api/embeddings/rebuild", post(rebuild_embeddings))
+        .route(
+            "/api/conversations",
+            get(list_conversations).post(create_conversation),
+        )
+        .route(
+            "/api/conversations/{id}",
+            get(get_conversation)
+                .delete(delete_conversation)
+                .patch(rename_conversation),
+        )
+        .route("/api/chat", post(crate::chat::chat))
+        .nest_service("/mcp", mcp_service)
+        .fallback(static_asset)
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), security))
+        .with_state(state)
+}
+
+async fn security(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !state
+        .allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
+        return ApiError(StatusCode::FORBIDDEN, "请求主机不在允许列表中".into()).into_response();
+    }
+    if let Some(origin) = request.headers().get(header::ORIGIN) {
+        let valid = origin.to_str().ok().is_some_and(|origin| {
+            state
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == origin)
+        });
+        if !valid {
+            return ApiError(StatusCode::FORBIDDEN, "请求来源不在允许列表中".into())
+                .into_response();
+        }
+    }
+    let protected =
+        request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/mcp");
+    if protected && let Some(token) = &state.token {
+        let candidate = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        if !bool::from(candidate.as_bytes().ct_eq(token.as_bytes())) {
+            return ApiError(
+                StatusCode::UNAUTHORIZED,
+                "请在连接设置中填写访问令牌".into(),
+            )
+            .into_response();
+        }
+    }
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"));
+    if protected {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let engine = state.engine.clone();
+    let config = state.config.get();
+    let namespace = config
+        .rag
+        .embedding_model_id
+        .as_ref()
+        .and_then(|id| config.models.iter().find(|m| &m.id == id))
+        .map(embedding_namespace);
+    let mut status = blocking(move || {
+        let mut status = engine.status()?;
+        status.embedded_chunks = match namespace {
+            Some(ns) => engine.embedding_count(&ns)?,
+            None => 0,
+        };
+        Ok(status)
+    })
+    .await?;
+    status.version = env!("CARGO_PKG_VERSION").into();
+    if let Some(error) = state
+        .embedding_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        status.last_error = Some(error);
+    }
+    let mut value = serde_json::to_value(&status).unwrap();
+    value["embedding_running"] = json!(state.embedding_running.load(Ordering::Relaxed));
+    value["embedding_pending"] = json!(status.chunks.saturating_sub(status.embedded_chunks));
+    Ok(Json(value))
+}
+
+async fn get_config(State(state): State<Arc<AppState>>) -> Json<AppConfig> {
+    Json(state.config.redacted())
+}
+async fn put_config(
+    State(state): State<Arc<AppState>>,
+    Json(config): Json<AppConfig>,
+) -> ApiResult<Json<AppConfig>> {
+    let previous = state.config.get();
+    let store = state.config.clone();
+    let saved = blocking(move || store.save(config)).await?;
+    if previous.rag.chunk_size != saved.rag.chunk_size
+        || previous.rag.chunk_overlap != saved.rag.chunk_overlap
+        || previous.indexing.exclude_patterns != saved.indexing.exclude_patterns
+        || previous.indexing.max_file_size_mb != saved.indexing.max_file_size_mb
+    {
+        let engine = state.engine.clone();
+        for root in blocking(move || engine.list_roots()).await? {
+            state.monitor.request_scan(&root.id)?;
+        }
+    }
+    *state
+        .embedding_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(Json(saved))
+}
+async fn roots(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<SourceRoot>>> {
+    let engine = state.engine.clone();
+    Ok(Json(blocking(move || engine.list_roots()).await?))
+}
+#[derive(Deserialize)]
+struct NewRoot {
+    path: String,
+    name: Option<String>,
+    #[serde(default = "yes")]
+    watch: bool,
+}
+fn yes() -> bool {
+    true
+}
+async fn add_root(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<NewRoot>,
+) -> ApiResult<Json<SourceRoot>> {
+    let engine = state.engine.clone();
+    let root =
+        blocking(move || engine.add_root(&request.path, request.name.as_deref(), request.watch))
+            .await?;
+    state.monitor.request_scan(&root.id)?;
+    Ok(Json(root))
+}
+async fn delete_root(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let engine = state.engine.clone();
+    blocking(move || engine.remove_root(&id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+struct RootUpdate {
+    watch: bool,
+}
+async fn update_root(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<RootUpdate>,
+) -> ApiResult<Json<SourceRoot>> {
+    let engine = state.engine.clone();
+    let root = blocking(move || {
+        engine.set_root_watch(&id, request.watch)?;
+        engine
+            .list_roots()?
+            .into_iter()
+            .find(|root| root.id == id)
+            .ok_or_else(|| anyhow::anyhow!("目录不存在"))
+    })
+    .await?;
+    Ok(Json(root))
+}
+async fn scan(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    state.monitor.request_scan(&id)?;
+    Ok(Json(json!({"accepted":true})))
+}
+async fn jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<IndexJob>>> {
+    let engine = state.engine.clone();
+    Ok(Json(blocking(move || engine.list_jobs()).await?))
+}
+async fn search(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SearchRequest>,
+) -> ApiResult<Json<SearchResponse>> {
+    Ok(Json(crate::retrieval::search(state, request).await?))
+}
+#[derive(Default, Deserialize)]
+struct DocumentRequest {
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn document(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<DocumentRequest>,
+) -> ApiResult<Json<DocumentPage>> {
+    let limit = request.limit.unwrap_or(50_000);
+    let offset = request.offset.unwrap_or(0);
+    if !(1..=100_000).contains(&limit) || offset > 32 * 1024 * 1024 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "分页参数超出范围".into()));
+    }
+    let engine = state.engine.clone();
+    Ok(Json(
+        blocking(move || engine.get_document_page(&id, offset, limit))
+            .await?
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "文件不存在或已移出索引".into()))?,
+    ))
+}
+#[derive(Deserialize)]
+struct ModelRequest {
+    id: String,
+}
+async fn test_provider(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ModelRequest>,
+) -> ApiResult<Json<Value>> {
+    let config = state.config.get();
+    let model = config
+        .models
+        .iter()
+        .find(|m| m.id == request.id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "模型不存在".into()))?;
+    let result = state.providers.test_model(model).await?;
+    Ok(Json(
+        json!({"ok":true,"message":"连接成功，接口响应有效", "details":result}),
+    ))
+}
+#[derive(Default, Deserialize)]
+struct RebuildRequest {
+    model_id: Option<String>,
+}
+async fn rebuild_embeddings(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RebuildRequest>,
+) -> ApiResult<Json<Value>> {
+    let config = state.config.get();
+    let id = request
+        .model_id
+        .or(config.rag.embedding_model_id.clone())
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "请先选择 Embedding 模型".into()))?;
+    if config.rag.embedding_model_id.as_ref() != Some(&id) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "请先将该模型设为默认 Embedding 模型".into(),
+        ));
+    }
+    let model = config
+        .models
+        .iter()
+        .find(|m| m.id == id && m.kind == "embedding")
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Embedding 模型不存在".into()))?;
+    let namespace = embedding_namespace(model);
+    tokio::spawn(async move {
+        let _guard = state.embedding_lock.lock().await;
+        let engine = state.engine.clone();
+        if let Err(error) = blocking(move || engine.clear_embeddings(&namespace)).await {
+            *state
+                .embedding_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(error.1);
+        }
+    });
+    Ok(Json(json!({"accepted":true})))
+}
+
+async fn list_conversations(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<Conversation>>> {
+    Ok(Json(blocking(move || state.conversations.list()).await?))
+}
+#[derive(Deserialize)]
+struct TitleRequest {
+    title: Option<String>,
+}
+async fn create_conversation(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<TitleRequest>,
+) -> ApiResult<Json<Conversation>> {
+    Ok(Json(
+        blocking(move || {
+            state
+                .conversations
+                .create(request.title.as_deref().unwrap_or("新对话"))
+        })
+        .await?,
+    ))
+}
+async fn get_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Conversation>> {
+    Ok(Json(
+        blocking(move || state.conversations.get(&id))
+            .await?
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "对话不存在".into()))?,
+    ))
+}
+async fn delete_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let deleted = blocking(move || {
+        let active = state.active_chats.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(&id) {
+            return Ok(false);
+        }
+        state.conversations.delete(&id)?;
+        Ok(true)
+    })
+    .await?;
+    if !deleted {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "请先停止生成，再删除对话".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn rename_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<TitleRequest>,
+) -> ApiResult<Json<Conversation>> {
+    Ok(Json(
+        blocking(move || {
+            state
+                .conversations
+                .rename(&id, request.title.as_deref().unwrap_or("新对话"))?;
+            state
+                .conversations
+                .get(&id)?
+                .ok_or_else(|| anyhow::anyhow!("对话不存在"))
+        })
+        .await?,
+    ))
+}
+
+#[derive(Default, Deserialize)]
+struct BrowseRequest {
+    path: Option<String>,
+}
+async fn browse(Query(request): Query<BrowseRequest>) -> ApiResult<Json<Value>> {
+    Ok(Json(blocking(move || {
+        let path = request.path.map(std::path::PathBuf::from).unwrap_or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(".")));
+        let path = path.canonicalize()?;
+        let mut directories = Vec::new();
+        for entry in std::fs::read_dir(&path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+                directories.push(json!({"name":entry.file_name().to_string_lossy(),"path":entry.path().to_string_lossy()}));
+            }
+            if directories.len() == 2000 { break; }
+        }
+        directories.sort_by(|a,b| a["name"].as_str().cmp(&b["name"].as_str()));
+        Ok(json!({"path":path.to_string_lossy(),"parent":path.parent().map(|p|p.to_string_lossy()),"directories":directories}))
+    }).await?))
+}
+
+include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+async fn static_asset(method: Method, uri: axum::http::Uri) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    if uri.path().starts_with("/api/") {
+        return ApiError(StatusCode::NOT_FOUND, "接口不存在".into()).into_response();
+    }
+    let path = uri.path().trim_start_matches('/');
+    let Some((name, content)) = WEB_ASSETS
+        .iter()
+        .find(|(name, _)| *name == path)
+        .or_else(|| {
+            if path.contains('.') {
+                None
+            } else {
+                WEB_ASSETS.iter().find(|(name, _)| *name == "index.html")
+            }
+        })
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut response = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(*content)
+    }
+    .into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime_guess::from_path(name).first_or_octet_stream().as_ref())
+            .unwrap(),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        if *name == "index.html" {
+            HeaderValue::from_static("no-cache")
+        } else {
+            HeaderValue::from_static("public,max-age=31536000,immutable")
+        },
+    );
+    response
+}

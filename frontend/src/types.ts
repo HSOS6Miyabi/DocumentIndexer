@@ -1,0 +1,168 @@
+export type Mode = 'keyword' | 'vector' | 'hybrid';
+export type ModelKind = 'llm' | 'embedding' | 'reranker';
+export interface ModelConfig {
+  id: string;
+  name: string;
+  kind: ModelKind;
+  protocol: string;
+  endpoint: string;
+  model: string;
+  api_key: string;
+  has_api_key: boolean;
+  clear_api_key: boolean;
+  headers: Record<string, string>;
+  parameters: Record<string, unknown>;
+  request_template: Record<string, unknown> | null;
+  response_path: string | null;
+  timeout_secs: number;
+}
+export interface AppConfig {
+  models: ModelConfig[];
+  default_llm_id: string | null;
+  rag: {
+    default_mode: Mode;
+    embedding_model_id: string | null;
+    reranker_model_id: string | null;
+    chunk_size: number;
+    chunk_overlap: number;
+    top_k: number;
+    candidate_k: number;
+    vector_weight: number;
+    rrf_k: number;
+    max_context_chars: number;
+  };
+  indexing: {
+    watch_enabled: boolean;
+    poll_interval_secs: number;
+    debounce_ms: number;
+    max_file_size_mb: number;
+    exclude_patterns: string[];
+  };
+}
+export interface Status {
+  version: string;
+  documents: number;
+  chunks: number;
+  embedded_chunks: number;
+  roots: number;
+  watcher_running: boolean;
+  queue_depth: number;
+  indexing: boolean;
+  last_error: string | null;
+  embedding_running?: boolean;
+  embedding_pending?: number;
+}
+export interface SourceRoot {
+  id: string;
+  name: string;
+  path: string;
+  watch: boolean;
+  status: string;
+  last_scan: string | null;
+  file_count: number;
+  error: string | null;
+}
+export interface IndexJob {
+  id: string;
+  root_id: string;
+  status: string;
+  scanned: number;
+  indexed: number;
+  removed: number;
+  skipped: number;
+  errors: string[];
+  started_at: string;
+  finished_at: string | null;
+}
+export interface SearchHit {
+  chunk_id: string;
+  document_id: string;
+  root_id: string;
+  title: string;
+  path: string;
+  extension: string;
+  text: string;
+  snippet: string;
+  chunk_index: number;
+  score: number;
+  lexical_score: number | null;
+  vector_score: number | null;
+  rerank_score: number | null;
+}
+export interface SearchResponse {
+  results: SearchHit[];
+  mode: Mode;
+  took_ms: number;
+  warnings: string[];
+}
+export interface Document {
+  id: string;
+  root_id: string;
+  title: string;
+  path: string;
+  extension: string;
+  modified_at: string;
+  content: string;
+  offset?: number;
+  total_characters?: number;
+  next_offset?: number | null;
+}
+export interface Message {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning: string;
+  sources: SearchHit[];
+  created_at: string;
+  interrupted: boolean;
+}
+export interface Conversation {
+  id: string;
+  title: string;
+  updated_at: string;
+  messages: Message[];
+}
+export const modeLabels: Record<Mode, string> = {
+  keyword: '经典搜索',
+  vector: '向量检索',
+  hybrid: '混合检索',
+};
+export const modeDescriptions: Record<Mode, string> = {
+  keyword: '按关键词检索，支持中文分词',
+  vector: '通过语义寻找意思相近的内容',
+  hybrid: '结合关键词与语义检索',
+};
+export const emptyConfig: AppConfig = {
+  models: [],
+  default_llm_id: null,
+  rag: {
+    default_mode: 'hybrid',
+    embedding_model_id: null,
+    reranker_model_id: null,
+    chunk_size: 1000,
+    chunk_overlap: 150,
+    top_k: 8,
+    candidate_k: 40,
+    vector_weight: 0.5,
+    rrf_k: 60,
+    max_context_chars: 24000,
+  },
+  indexing: {
+    watch_enabled: true,
+    poll_interval_secs: 60,
+    debounce_ms: 750,
+    max_file_size_mb: 32,
+    exclude_patterns: ['.git', 'node_modules', 'target', '.venv', '~$*'],
+  },
+};
+export const emptyStatus: Status = {
+  version: '',
+  documents: 0,
+  chunks: 0,
+  embedded_chunks: 0,
+  roots: 0,
+  watcher_running: false,
+  queue_depth: 0,
+  indexing: false,
+  last_error: null,
+};

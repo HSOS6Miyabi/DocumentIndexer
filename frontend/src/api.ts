@@ -1,0 +1,123 @@
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+export function getToken() {
+  return sessionStorage.getItem('document-indexer-token') || '';
+}
+export function setToken(value: string) {
+  if (value) sessionStorage.setItem('document-indexer-token', value);
+  else sessionStorage.removeItem('document-indexer-token');
+}
+export function authHeaders(): Record<string, string> {
+  const token = getToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+async function requireOk(response: Response) {
+  if (!response.ok) {
+    let message = `请求失败（${response.status}）`;
+    try {
+      const body = await response.json();
+      if (body.error) message = String(body.error);
+    } catch {
+      /* HTTP status remains available. */
+    }
+    throw new ApiError(message, response.status);
+  }
+}
+export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    ...options,
+    headers: {
+      ...authHeaders(),
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers,
+    },
+  });
+  await requireOk(response);
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
+}
+export const post = <T>(path: string, body: unknown = {}) =>
+  api<T>(path, { method: 'POST', body: JSON.stringify(body) });
+export interface SseEvent {
+  event: string;
+  data: string;
+}
+export function createSseParser(onEvent: (event: SseEvent) => void) {
+  let buffer = '';
+  function consume(final = false) {
+    let match: RegExpExecArray | null;
+    while ((match = /\r?\n\r?\n/.exec(buffer))) {
+      const frame = buffer.slice(0, match.index);
+      buffer = buffer.slice(match.index + match[0].length);
+      emit(frame);
+    }
+    if (final && buffer.trim()) {
+      emit(buffer);
+      buffer = '';
+    }
+  }
+  function emit(frame: string) {
+    let event = 'message';
+    const data: string[] = [];
+    for (const line of frame.split(/\r?\n/)) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    }
+    if (data.length) onEvent({ event, data: data.join('\n') });
+  }
+  return {
+    push(chunk: string) {
+      buffer += chunk;
+      consume();
+    },
+    finish() {
+      consume(true);
+    },
+  };
+}
+export async function streamChat(
+  body: unknown,
+  signal: AbortSignal,
+  onEvent: (event: string, data: Record<string, unknown>) => void,
+) {
+  const response = await fetch('/api/chat', {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify(body),
+    signal,
+  });
+  await requireOk(response);
+  if (!response.body) throw new Error('没有收到模型响应。');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const parser = createSseParser(({ event, data }) => {
+    if (data === '[DONE]') return;
+    onEvent(event, JSON.parse(data) as Record<string, unknown>);
+  });
+  let finished = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      parser.push(decoder.decode(value, { stream: true }));
+    }
+    parser.push(decoder.decode());
+    parser.finish();
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+export function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}

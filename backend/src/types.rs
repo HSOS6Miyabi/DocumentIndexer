@@ -1,0 +1,270 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub protocol: String,
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: String,
+    pub has_api_key: bool,
+    pub clear_api_key: bool,
+    pub headers: BTreeMap<String, String>,
+    pub parameters: Value,
+    pub request_template: Option<Value>,
+    pub response_path: Option<String>,
+    pub timeout_secs: u64,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: "llm".into(),
+            protocol: "openai_chat".into(),
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            has_api_key: false,
+            clear_api_key: false,
+            headers: BTreeMap::new(),
+            parameters: json!({}),
+            request_template: None,
+            response_path: None,
+            timeout_secs: 120,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RagConfig {
+    pub default_mode: String,
+    pub embedding_model_id: Option<String>,
+    pub reranker_model_id: Option<String>,
+    pub chunk_size: usize,
+    pub chunk_overlap: usize,
+    pub top_k: usize,
+    pub candidate_k: usize,
+    pub vector_weight: f32,
+    pub rrf_k: f32,
+    pub max_context_chars: usize,
+}
+
+impl Default for RagConfig {
+    fn default() -> Self {
+        Self {
+            default_mode: "hybrid".into(),
+            embedding_model_id: None,
+            reranker_model_id: None,
+            chunk_size: 1000,
+            chunk_overlap: 150,
+            top_k: 8,
+            candidate_k: 40,
+            vector_weight: 0.5,
+            rrf_k: 60.0,
+            max_context_chars: 24000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexingConfig {
+    pub watch_enabled: bool,
+    pub poll_interval_secs: u64,
+    pub debounce_ms: u64,
+    pub max_file_size_mb: u64,
+    pub exclude_patterns: Vec<String>,
+}
+
+impl Default for IndexingConfig {
+    fn default() -> Self {
+        Self {
+            watch_enabled: true,
+            poll_interval_secs: 60,
+            debounce_ms: 750,
+            max_file_size_mb: 32,
+            exclude_patterns: vec![
+                ".git".into(),
+                "node_modules".into(),
+                "target".into(),
+                ".venv".into(),
+                "~$*".into(),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub models: Vec<ModelConfig>,
+    pub default_llm_id: Option<String>,
+    pub rag: RagConfig,
+    pub indexing: IndexingConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchRequest {
+    pub query: String,
+    pub mode: String,
+    pub top_k: usize,
+    pub root_ids: Vec<String>,
+    pub extensions: Vec<String>,
+    pub rerank: bool,
+    pub embedding_model_id: Option<String>,
+    pub reranker_model_id: Option<String>,
+}
+
+impl Default for SearchRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            mode: "keyword".into(),
+            top_k: 8,
+            root_ids: vec![],
+            extensions: vec![],
+            rerank: false,
+            embedding_model_id: None,
+            reranker_model_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub chunk_id: String,
+    pub document_id: String,
+    pub root_id: String,
+    pub title: String,
+    pub path: String,
+    pub extension: String,
+    pub text: String,
+    pub snippet: String,
+    pub chunk_index: usize,
+    pub score: f32,
+    pub lexical_score: Option<f32>,
+    pub vector_score: Option<f32>,
+    pub rerank_score: Option<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub results: Vec<SearchHit>,
+    pub mode: String,
+    pub took_ms: u128,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceRoot {
+    pub id: String,
+    pub name: String,
+    #[serde(serialize_with = "serialize_display_path")]
+    pub path: String,
+    pub watch: bool,
+    pub status: String,
+    pub last_scan: Option<String>,
+    pub file_count: usize,
+    pub error: Option<String>,
+}
+
+fn serialize_display_path<S: serde::Serializer>(
+    path: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&display_path(path))
+}
+
+pub(crate) fn display_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(disk) = path.strip_prefix(r"\\?\")
+            && disk.as_bytes().get(1) == Some(&b':')
+        {
+            return disk.into();
+        }
+    }
+    path.into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Document {
+    pub id: String,
+    pub root_id: String,
+    pub title: String,
+    pub path: String,
+    pub extension: String,
+    pub modified_at: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DocumentPage {
+    #[serde(flatten)]
+    pub document: Document,
+    pub offset: usize,
+    pub total_characters: usize,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct IndexJob {
+    pub id: String,
+    pub root_id: String,
+    pub status: String,
+    pub scanned: usize,
+    pub indexed: usize,
+    pub removed: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    pub documents: usize,
+    pub chunks: usize,
+    pub embedded_chunks: usize,
+    pub roots: usize,
+    pub watcher_running: bool,
+    pub queue_depth: usize,
+    pub indexing: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub reasoning: String,
+    #[serde(default)]
+    pub sources: Vec<SearchHit>,
+    pub created_at: String,
+    #[serde(default)]
+    pub interrupted: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+}

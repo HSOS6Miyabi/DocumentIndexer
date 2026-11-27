@@ -1,0 +1,491 @@
+import { test, expect, type Page } from '@playwright/test';
+import { emptyConfig } from '../src/types';
+import type { AppConfig, ModelConfig } from '../src/types';
+const llm: ModelConfig = {
+  id: 'llm1',
+  name: '测试对话模型',
+  kind: 'llm',
+  protocol: 'openai_chat',
+  endpoint: 'http://127.0.0.1:9999/chat',
+  model: 'test-model',
+  api_key: '',
+  has_api_key: true,
+  clear_api_key: false,
+  headers: {},
+  parameters: {},
+  request_template: null,
+  response_path: null,
+  timeout_secs: 120,
+};
+const root = {
+  id: 'root1',
+  name: '研究资料',
+  path: '/documents/research',
+  watch: true,
+  status: 'ready',
+  last_scan: '2026-11-27T10:00:00Z',
+  file_count: 12,
+  error: null,
+};
+const hit = {
+  chunk_id: 'chunk1',
+  document_id: 'doc1',
+  root_id: 'root1',
+  title: '项目计划.md',
+  path: '/documents/research/项目计划.md',
+  extension: 'md',
+  text: '中文全文检索和向量检索可以分别使用，也可以混合使用。',
+  snippet: '中文全文检索和向量检索可以分别使用，也可以混合使用。',
+  chunk_index: 0,
+  score: 0.87,
+  lexical_score: 3.2,
+  vector_score: 0.8,
+  rerank_score: null,
+};
+async function setup(page: Page, populated = true) {
+  let config: AppConfig = structuredClone(emptyConfig);
+  if (populated) {
+    config.models = [
+      llm,
+      {
+        ...llm,
+        id: 'embedding1',
+        kind: 'embedding',
+        name: '测试嵌入模型',
+        protocol: 'openai_embeddings',
+      },
+      { ...llm, id: 'reranker1', kind: 'reranker', name: '测试重排模型', protocol: 'cohere' },
+    ];
+    config.default_llm_id = 'llm1';
+    config.rag.embedding_model_id = 'embedding1';
+    config.rag.reranker_model_id = 'reranker1';
+  }
+  let roots = populated ? [root] : [];
+  let lastSearch: Record<string, unknown> = {};
+  let lastChat: Record<string, unknown> = {};
+  const created: unknown[] = [];
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const method = request.method();
+    const path = url.pathname;
+    const body =
+      method === 'POST' || method === 'PUT' || method === 'PATCH' ? request.postDataJSON() : null;
+    const json = (value: unknown, status = 200) =>
+      route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
+    if (path === '/api/status')
+      return json({
+        version: '0.1.0',
+        documents: populated ? 12 : 0,
+        chunks: populated ? 48 : 0,
+        embedded_chunks: populated ? 48 : 0,
+        roots: roots.length,
+        watcher_running: true,
+        queue_depth: 0,
+        indexing: false,
+        last_error: null,
+      });
+    if (path === '/api/config') {
+      if (method === 'PUT') {
+        config = body;
+        config.models = config.models.map((model) => ({
+          ...model,
+          has_api_key: model.has_api_key || !!model.api_key,
+          api_key: '',
+        }));
+      }
+      return json(config);
+    }
+    if (path === '/api/roots' && method === 'GET') return json(roots);
+    if (path === '/api/roots' && method === 'POST') {
+      const added = {
+        ...root,
+        id: 'root-new',
+        path: body.path,
+        name: body.name || 'Documents',
+        watch: body.watch,
+      };
+      roots = [...roots, added];
+      created.push(body);
+      return json(added);
+    }
+    if (path.startsWith('/api/roots/') && method === 'PATCH') {
+      const id = path.split('/').at(-1);
+      roots = roots.map((item) => (item.id === id ? { ...item, watch: body.watch } : item));
+      return json(roots.find((item) => item.id === id));
+    }
+    if (path.startsWith('/api/roots/') && method === 'DELETE') {
+      roots = roots.filter((item) => item.id !== path.split('/').at(-1));
+      return route.fulfill({ status: 204 });
+    }
+    if (path.endsWith('/scan')) return json({ accepted: true });
+    if (path === '/api/jobs') return json([]);
+    if (path === '/api/conversations') return json([]);
+    if (path === '/api/search') {
+      lastSearch = body;
+      return json({ results: [hit], mode: body.mode, took_ms: 8, warnings: [] });
+    }
+    if (path === '/api/documents/doc1')
+      return json({
+        id: 'doc1',
+        root_id: 'root1',
+        title: hit.title,
+        path: hit.path,
+        extension: 'md',
+        modified_at: '2026-11-27T10:00:00Z',
+        content: '# 项目计划\n\n' + hit.text,
+      });
+    if (path === '/api/providers/test') return json({ ok: true, message: '连接测试成功' });
+    if (path === '/api/embeddings/rebuild') return json({ accepted: true });
+    if (path === '/api/browse')
+      return json({
+        path: url.searchParams.get('path') || '/documents',
+        parent: '/',
+        directories: [{ name: 'research', path: '/documents/research' }],
+      });
+    if (path === '/api/chat') {
+      lastChat = body;
+      const message = {
+        id: 'assistant1',
+        role: 'assistant',
+        content: '可以通过**混合检索**查找资料。[1]',
+        reasoning: '',
+        sources: [hit],
+        created_at: '2026-11-27T10:00:00Z',
+        interrupted: false,
+      };
+      const events = [
+        ['start', { conversation_id: 'conversation1' }],
+        ['sources', { results: [hit], mode: body.mode, took_ms: 8, warnings: [] }],
+        ['delta', { content: message.content }],
+        ['done', { message }],
+      ];
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: events
+          .map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+          .join(''),
+      });
+    }
+    return json({ error: `Unexpected request: ${method} ${path}` }, 404);
+  });
+  await page.goto('/');
+  await expect(
+    page.getByRole('heading', { name: /从你的文件里，\s*找到更多答案。/ }),
+  ).toBeVisible();
+  return { search: () => lastSearch, chat: () => lastChat, config: () => config, created };
+}
+async function navigate(page: Page, name: string) {
+  const mobile = page.getByRole('button', { name: '打开导航' });
+  if (await mobile.isVisible()) await mobile.click();
+  await page
+    .getByRole('navigation', { name: '主导航' })
+    .getByRole('button', { name, exact: true })
+    .click();
+}
+async function noOverflow(page: Page) {
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
+}
+
+test('empty workspace guides setup and has no horizontal overflow', async ({ page }, info) => {
+  await setup(page, false);
+  await expect(page.getByText('先添加一个文件夹，建立自己的知识库')).toBeVisible();
+  await noOverflow(page);
+  await page.screenshot({ path: info.outputPath('welcome.png'), fullPage: true });
+  await navigate(page, '模型与设置');
+  await expect(page.getByRole('heading', { name: '模型与设置' })).toBeVisible();
+  await noOverflow(page);
+});
+
+test('all three retrieval modes send filters and open source content', async ({ page }) => {
+  const state = await setup(page);
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('中文检索');
+  await page.getByLabel('资料库筛选').selectOption('root1');
+  await page.getByRole('textbox', { name: '文件类型筛选' }).fill('.md, pdf');
+  for (const [label, mode] of [
+    ['经典搜索', 'keyword'],
+    ['向量检索', 'vector'],
+    ['混合检索', 'hybrid'],
+  ]) {
+    await page.getByRole('button', { name: label, exact: true }).click();
+    await page.getByRole('button', { name: '搜索', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '项目计划.md' })).toBeVisible();
+    expect(state.search()).toMatchObject({
+      mode,
+      query: '中文检索',
+      root_ids: ['root1'],
+      extensions: ['md', 'pdf'],
+    });
+  }
+  await page.getByRole('button', { name: /项目计划.md/ }).click();
+  await expect(page.getByRole('complementary', { name: '来源预览' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '文档正文' })).toBeVisible();
+  await noOverflow(page);
+  await page.getByRole('button', { name: '关闭来源预览' }).click();
+});
+
+test('streamed conversation renders markdown and clickable citations', async ({ page }, info) => {
+  const state = await setup(page);
+  await page.getByRole('button', { name: '调整生成参数' }).click();
+  await page.getByLabel('思考强度').selectOption('high');
+  await page.getByRole('button', { name: '关闭参数' }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('中文资料如何检索？');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.getByText('可以通过', { exact: false })).toBeVisible();
+  expect(state.chat()).toMatchObject({
+    model_id: 'llm1',
+    mode: 'hybrid',
+    parameters: { reasoning_effort: 'high' },
+  });
+  await expect(page.getByRole('button', { name: '查看来源 1' })).toBeVisible();
+  await page.getByRole('button', { name: '查看来源 1' }).click();
+  await expect(page.getByRole('complementary', { name: '来源预览' })).toBeVisible();
+  await page.screenshot({ path: info.outputPath('conversation.png'), fullPage: true });
+  await page.getByRole('button', { name: '关闭来源预览' }).click();
+  await navigate(page, '模型与设置');
+  await navigate(page, '文件对话');
+  await expect(page.getByText('可以通过', { exact: false })).toBeVisible();
+});
+
+test('model setup preserves secrets and configures defaults', async ({ page }) => {
+  const state = await setup(page, false);
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '添加对话模型', exact: true }).click();
+  await page.getByRole('textbox', { name: '模型显示名称' }).fill('本地模型');
+  await page.getByLabel('接口协议').selectOption('openai_chat');
+  await page
+    .getByRole('textbox', { name: '接口地址' })
+    .fill('http://127.0.0.1:11434/v1/chat/completions');
+  await page.getByRole('textbox', { name: '模型标识' }).fill('qwen3');
+  await page.getByLabel('API Key', { exact: true }).fill('test-secret-not-for-storage');
+  await page.getByLabel('思考强度').selectOption('medium');
+  await page.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '本地模型', exact: true })).toBeVisible();
+  expect(state.config().default_llm_id).toBeTruthy();
+  expect(state.config().models[0].protocol).toBe('openai_chat');
+  await expect
+    .poll(() => page.evaluate(() => JSON.stringify(localStorage)))
+    .not.toContain('test-secret-not-for-storage');
+  await page.getByRole('button', { name: '编辑模型 本地模型' }).click();
+  await expect(page.getByLabel('API Key', { exact: true })).toHaveValue('');
+  await expect(page.getByText('已保存密钥。留空时保留，输入新密钥后替换。')).toBeVisible();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+});
+
+test('directory browser, watcher controls and removal complete a library lifecycle', async ({
+  page,
+}) => {
+  const state = await setup(page, false);
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '添加文件夹', exact: true }).click();
+  await page.getByRole('button', { name: '浏览服务器目录' }).click();
+  await page.getByRole('button', { name: 'research', exact: true }).click();
+  await page.getByRole('button', { name: '选择当前文件夹' }).click();
+  await expect(page.getByRole('textbox', { name: '文件夹路径' })).toHaveValue(
+    '/documents/research',
+  );
+  await page.getByRole('textbox', { name: '资料库名称' }).fill('我的资料');
+  await page.getByRole('button', { name: '添加并建立索引' }).click();
+  await expect(page.getByRole('heading', { name: /我的资料/ })).toBeVisible();
+  expect(state.created[0]).toMatchObject({ path: '/documents/research', watch: true });
+  await page.getByRole('switch', { name: '监听 我的资料' }).click();
+  await expect(page.getByRole('switch', { name: '监听 我的资料' })).toHaveAttribute(
+    'aria-checked',
+    'false',
+  );
+  await page.getByRole('button', { name: '移除 我的资料' }).click();
+  await page.getByRole('button', { name: '移除资料库', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '从一个文件夹开始' })).toBeVisible();
+});
+
+test('dark theme, MCP configuration and indexing settings fit smaller screens', async ({
+  page,
+}, info) => {
+  await setup(page);
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('button', { name: '切换深色模式' }).click();
+  await page.getByRole('navigation').getByRole('button', { name: 'MCP 集成', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '把知识库带到其他助手' })).toBeVisible();
+  await page.getByRole('button', { name: 'stdio', exact: true }).click();
+  await expect(page.locator('.code-block pre')).toContainText('--server-url');
+  await noOverflow(page);
+  await navigate(page, '模型与设置');
+  await page.getByRole('tab', { name: '索引与监听' }).click();
+  await expect(page.getByRole('switch', { name: '全局文件监听' })).toBeVisible();
+  await page.getByRole('switch', { name: '全局文件监听' }).click();
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect(page.getByText('设置已保存', { exact: true })).toBeVisible();
+  await noOverflow(page);
+  await page.screenshot({ path: info.outputPath('settings-dark.png'), fullPage: true });
+});
+
+test('model service failures are visible and do not insert a fabricated answer', async ({
+  page,
+}) => {
+  await setup(page);
+  await page.route('**/api/chat', (route) =>
+    route.fulfill({
+      status: 502,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: '模型服务暂时不可用' }),
+    }),
+  );
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('查找项目计划');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.getByRole('alert')).toContainText('模型服务暂时不可用');
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(0);
+});
+
+test('Chinese composition does not submit prematurely and partial streaming can be stopped', async ({
+  page,
+}) => {
+  await setup(page);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = async (input, options) => {
+      if (String(input) !== '/api/chat') return original(input, options);
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'event: start\ndata: {"conversation_id":"partial"}\n\nevent: delta\ndata: {"content":"正在整理文档内容"}\n\n',
+            ),
+          );
+          options?.signal?.addEventListener(
+            'abort',
+            () => controller.error(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          );
+        },
+      });
+      return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+  });
+  const input = page.getByRole('textbox', { name: '向资料库提问' });
+  await input.fill('请总结资料');
+  await input.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true });
+  await expect(page.locator('.message-user')).toHaveCount(0);
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.getByText('正在整理文档内容')).toBeVisible();
+  await page.getByRole('button', { name: '停止生成' }).click();
+  await expect(page.getByText('已停止生成')).toBeVisible();
+  await expect(page.getByText('正在整理文档内容')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+});
+
+test('Anthropic thinking can be disabled without sending an effort value', async ({ page }) => {
+  const state = await setup(page, false);
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '添加对话模型', exact: true }).click();
+  await page.getByRole('textbox', { name: '模型显示名称' }).fill('Claude 模型');
+  await page.getByLabel('接口协议').selectOption('anthropic');
+  await page.getByRole('textbox', { name: '模型标识' }).fill('claude-model');
+  await page.getByLabel('思考强度').selectOption('none');
+  await page.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Claude 模型', exact: true })).toBeVisible();
+  expect(state.config().models[0].parameters).toMatchObject({ thinking: { type: 'disabled' } });
+  expect(state.config().models[0].parameters.output_config).toBeUndefined();
+});
+
+test('custom embedding configuration accepts a root JSON response', async ({ page }) => {
+  const state = await setup(page, false);
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '添加嵌入模型', exact: true }).click();
+  await page.getByRole('textbox', { name: '模型显示名称' }).fill('自定义嵌入');
+  await page.getByLabel('接口协议').selectOption('custom');
+  await page.getByRole('textbox', { name: '接口地址' }).fill('http://127.0.0.1:9999/embed');
+  await page.getByRole('textbox', { name: '模型标识' }).fill('local-embedding');
+  await page
+    .getByRole('textbox', { name: '请求模板 JSON' })
+    .fill('{"model":"{{model}}","texts":"{{input}}"}');
+  await page.getByRole('textbox', { name: '响应路径' }).fill('');
+  await page.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '自定义嵌入', exact: true })).toBeVisible();
+  expect(state.config().models[0].response_path).toBe('');
+  expect(state.config().models[0].request_template).toEqual({
+    model: '{{model}}',
+    texts: '{{input}}',
+  });
+});
+
+test('document preview pages Unicode text and preserves the current page during a retry', async ({
+  page,
+}) => {
+  await setup(page);
+  const prefix = '第一页正文🌿\n';
+  const firstPage = prefix + '甲'.repeat(50000 - Array.from(prefix).length);
+  const secondPage = '第二页正文🌿\n这里是文档结尾。';
+  const total = 50000 + Array.from(secondPage).length;
+  const offsets: number[] = [];
+  let failSecond = true;
+  let releaseSecond: () => void = () => {};
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  await page.route('**/api/documents/doc1**', async (route) => {
+    const requestUrl = new URL(route.request().url());
+    const offset = Number(requestUrl.searchParams.get('offset'));
+    offsets.push(offset);
+    expect(requestUrl.searchParams.get('limit')).toBe('50000');
+    if (offset === 50000 && failSecond) {
+      failSecond = false;
+      await secondGate;
+      return route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: '第二页暂时无法读取' }),
+      });
+    }
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 'doc1',
+        root_id: 'root1',
+        title: hit.title,
+        path: hit.path,
+        extension: 'md',
+        modified_at: '2026-11-27T10:00:00Z',
+        content: offset === 0 ? firstPage : secondPage,
+        offset,
+        total_characters: total,
+        next_offset: offset === 0 ? 50000 : null,
+      }),
+    });
+  });
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('中文');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.getByRole('button', { name: /项目计划.md/ }).click();
+  const preview = page.getByRole('complementary', { name: '来源预览' });
+  const content = preview.locator('.document-content pre');
+  await expect(content).toContainText(prefix.trim());
+  await expect(preview.getByRole('status', { name: '正文显示范围' })).toContainText(
+    '第 1–50,000 个字符',
+  );
+  await expect(preview.getByRole('button', { name: '上一页', exact: true })).toBeDisabled();
+  await preview.getByRole('button', { name: '下一页', exact: true }).click();
+  await expect(preview.getByText('正在读取页面…')).toBeVisible();
+  await expect(preview.getByRole('button', { name: '下一页', exact: true })).toBeDisabled();
+  await expect(content).toContainText(prefix.trim());
+  releaseSecond();
+  await expect(preview.getByRole('alert')).toContainText('第二页暂时无法读取');
+  await expect(content).toContainText(prefix.trim());
+  await preview.getByRole('button', { name: '重试这一页' }).click();
+  await expect(content).toContainText('第二页正文🌿');
+  await expect(preview.getByRole('status', { name: '正文显示范围' })).toContainText(
+    `第 50,001–${total.toLocaleString()} 个字符`,
+  );
+  await expect(preview.getByRole('button', { name: '下一页', exact: true })).toBeDisabled();
+  await expect(preview.locator('.quoted-source')).toContainText(hit.text);
+  await preview.getByRole('button', { name: '上一页', exact: true }).click();
+  await expect(content).toContainText(prefix.trim());
+  expect(offsets).toContain(0);
+  expect(offsets.filter((offset) => offset === 50000)).toHaveLength(2);
+  await noOverflow(page);
+});
