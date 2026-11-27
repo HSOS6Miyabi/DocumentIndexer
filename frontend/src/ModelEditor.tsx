@@ -75,6 +75,12 @@ function objectValue(raw: string, label: string): Record<string, unknown> {
     throw new Error(`${label}需要填写 JSON 对象。`);
   return value as Record<string, unknown>;
 }
+function objectField(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+const tokenAliases = ['max_tokens', 'max_completion_tokens', 'max_output_tokens'];
 export default function ModelEditor({
   initial,
   existing,
@@ -100,8 +106,14 @@ export default function ModelEditor({
   }
   function parameter(key: string) {
     try {
-      const value = objectValue(parameters, '模型参数');
-      return value[key] == null ? '' : String(value[key]);
+      const params = objectValue(parameters, '模型参数');
+      const options = objectField(params.options);
+      let value = params[key];
+      if (key === tokenKey) {
+        value ??= tokenAliases.map((name) => params[name]).find((item) => item != null);
+        if (model.protocol === 'ollama') value = options.num_predict ?? value;
+      } else if (model.protocol === 'ollama') value = options[key] ?? value;
+      return value == null ? '' : String(value);
     } catch {
       return '';
     }
@@ -110,11 +122,16 @@ export default function ModelEditor({
     try {
       const params = objectValue(parameters, '模型参数');
       if (model.protocol === 'openai_responses')
-        return String((params.reasoning as Record<string, unknown> | undefined)?.effort || '');
+        return String(objectField(params.reasoning).effort ?? params.reasoning_effort ?? '');
       if (model.protocol === 'anthropic')
-        return (params.thinking as Record<string, unknown> | undefined)?.type === 'disabled'
+        return objectField(params.thinking).type === 'disabled'
           ? 'none'
-          : String((params.output_config as Record<string, unknown> | undefined)?.effort || '');
+          : String(objectField(params.output_config).effort ?? params.reasoning_effort ?? '');
+      if (model.protocol === 'ollama' && params.think != null) {
+        if (params.think === false) return 'none';
+        if (params.think === true) return 'enabled';
+        return String(params.think);
+      }
       return params.reasoning_effort == null ? '' : String(params.reasoning_effort);
     } catch {
       return '';
@@ -123,8 +140,19 @@ export default function ModelEditor({
   function changeParameter(key: string, value: string, numeric = true) {
     try {
       const params = objectValue(parameters, '模型参数');
-      if (!value) delete params[key];
-      else params[key] = numeric ? Number(value) : value;
+      if (key === tokenKey) for (const alias of tokenAliases) delete params[alias];
+      if (model.protocol === 'ollama') {
+        const options = { ...objectField(params.options) };
+        const nativeKey = key === tokenKey ? 'num_predict' : key;
+        delete params[key];
+        if (!value) delete options[nativeKey];
+        else options[nativeKey] = numeric ? Number(value) : value;
+        if (Object.keys(options).length) params.options = options;
+        else delete params.options;
+      } else {
+        if (!value) delete params[key];
+        else params[key] = numeric ? Number(value) : value;
+      }
       setParameters(JSON.stringify(params, null, 2));
       setError('');
     } catch (error) {
@@ -154,6 +182,10 @@ export default function ModelEditor({
         }
         if (Object.keys(output).length) params.output_config = output;
         else delete params.output_config;
+      } else if (model.protocol === 'ollama') {
+        delete params.reasoning_effort;
+        if (!value) delete params.think;
+        else params.think = value === 'none' ? false : value === 'enabled' ? true : value;
       } else {
         if (value) params.reasoning_effort = value;
         else delete params.reasoning_effort;
@@ -338,6 +370,9 @@ export default function ModelEditor({
                     onChange={(e) => changeEffort(e.target.value)}
                   >
                     <option value="">不发送此参数</option>
+                    {model.protocol === 'ollama' && (
+                      <option value="enabled">开启（模型默认强度）</option>
+                    )}
                     {['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((value) => (
                       <option key={value} value={value}>
                         {value}

@@ -1,7 +1,7 @@
 use crate::{
     app::{ApiError, ApiResult, AppState, blocking},
     providers::{ChatMessage, ProviderEvent},
-    types::{Message, SearchRequest},
+    types::{DirectoryScope, Message, SearchRequest},
 };
 use axum::{
     Json,
@@ -23,10 +23,18 @@ pub struct ChatRequest {
     pub mode: Option<String>,
     #[serde(default)]
     pub root_ids: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_directory")]
+    pub directory: Option<Option<DirectoryScope>>,
     #[serde(default)]
     pub rerank: bool,
     #[serde(default)]
     pub parameters: Value,
+}
+
+fn deserialize_directory<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<DirectoryScope>>, D::Error> {
+    Option::<DirectoryScope>::deserialize(deserializer).map(Some)
 }
 
 type EventSender = mpsc::Sender<std::result::Result<Event, Infallible>>;
@@ -63,6 +71,10 @@ pub async fn chat(
     }
     if request.parameters.is_null() {
         request.parameters = json!({});
+    }
+    if let Some(Some(directory)) = request.directory.clone() {
+        let engine = state.engine.clone();
+        blocking(move || engine.validate_directory_scope(&directory)).await?;
     }
     let config = state.config.get();
     let model_id = request.model_id.as_ref().or(config.default_llm_id.as_ref());
@@ -113,9 +125,22 @@ pub async fn chat(
         created_at: chrono::Utc::now().to_rfc3339(),
         interrupted: false,
     };
+    let directory = request.directory.unwrap_or(conversation.directory.clone());
+    if let Some(directory) = directory.clone() {
+        let engine = state.engine.clone();
+        blocking(move || engine.validate_directory_scope(&directory)).await?;
+    }
     let state_for_store = state.clone();
     let id = conversation.id.clone();
-    blocking(move || state_for_store.conversations.append(&id, &user_message)).await?;
+    let saved_directory = directory.clone();
+    blocking(move || {
+        state_for_store.conversations.append_with_directory(
+            &id,
+            &user_message,
+            saved_directory.as_ref(),
+        )
+    })
+    .await?;
     let (sender, receiver) = mpsc::channel(64);
     tokio::spawn(async move {
         let _guard = guard;
@@ -134,6 +159,7 @@ pub async fn chat(
             mode,
             top_k: config.rag.top_k,
             root_ids: request.root_ids,
+            directory,
             rerank: request.rerank,
             ..Default::default()
         };

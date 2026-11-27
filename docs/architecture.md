@@ -37,6 +37,10 @@ SQLite 保存可恢复的数据：目录、文档、内容哈希、分段、向�
 
 查询首先应用目录和文件类型过滤。经典检索运行 BM25，向量检索调用 Embedding 后执行 HNSW，混合检索并行运行二者，再使用加权 RRF 合并。可选 Reranker 对候选片段排序，最后按返回数量与上下文长度选择片段。
 
+目录范围由资料库 ID、相对目录路径和是否包含子目录组成。SQLite 使用资料库与文件路径索引取得符合范围的文档 ID，经典检索通过 Tantivy `TermSetQuery` 限定文档，向量检索通过 HNSW 的过滤查询限定候选分段。目录条件在结果截取之前应用。直接文件与后代文件分别判断，并按路径分隔符确定目录边界。
+
+目录查看器读取资料库中的实际文件系统，返回当前目录的文件、子目录及索引状态；文档查看器读取 SQLite 中已提取的正文。目录列表和文档正文分别分页，目录导航不读取文件正文。
+
 对话请求包含系统说明、历史消息、当前问题和本次检索片段。每个片段包含文件 ID、路径、分段位置与来源编号。界面显示模型返回的引用，并可预览对应来源。停止生成会取消上游请求，并保存已经接收的内容。
 
 ## 运行与数据
@@ -60,6 +64,7 @@ SQLite 保存可恢复的数据：目录、文档、内容哈希、分段、向�
 ## 官方参考
 
 - [Tantivy](https://github.com/quickwit-oss/tantivy)：全文搜索、BM25、字段索引与查询。
+- [TermSetQuery](https://docs.rs/tantivy/latest/tantivy/query/struct.TermSetQuery.html)：按文档 ID 集合限定查询范围。
 - [tantivy-jieba](https://docs.rs/tantivy-jieba/latest/tantivy_jieba/)：Tantivy 中文分词。
 - [USearch](https://github.com/unum-cloud/USearch)：原生向量索引与 HNSW。
 - [notify](https://docs.rs/notify/latest/notify/)：文件通知及网络文件系统的行为。

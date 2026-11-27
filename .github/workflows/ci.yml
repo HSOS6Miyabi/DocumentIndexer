@@ -19,10 +19,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: windows-latest
+            platform: windows-x64
+          - os: macos-latest
+            platform: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Test release scripts
+        run: python -m unittest discover -s scripts -p test_release.py
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -43,29 +54,25 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
       - name: Install browser for application test
-        if: runner.os == 'Linux'
         run: npx playwright install --with-deps chromium
         working-directory: frontend
       - name: Test packaged application
-        if: runner.os == 'Linux'
         run: npm run test:live
         working-directory: frontend
+      - name: Upload native application test results
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: live-test-report-${{ matrix.platform }}
+          path: |
+            frontend/test-results/
+            frontend/playwright-report/
+          if-no-files-found: ignore
       - name: Package executable
-        shell: bash
-        run: |
-          mkdir -p package
-          cp target/release/document-indexer${{ runner.os == 'Windows' && '.exe' || '' }} package/
-          cp README.md package/
-          cp -r docs package/
-          mkdir -p artifact
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp -r package/. artifact/
-          else
-            tar -czf artifact/document-indexer-${{ runner.os }}-${{ runner.arch }}.tar.gz -C package .
-          fi
+        run: python scripts/package_release.py --platform ${{ matrix.platform }} --output-dir artifact
       - uses: actions/upload-artifact@v4
         with:
-          name: document-indexer-${{ runner.os }}-${{ runner.arch }}
+          name: document-indexer-${{ matrix.platform }}-package
           path: artifact/
           if-no-files-found: error
 
@@ -95,3 +102,70 @@ jobs:
             frontend/playwright-report/
             frontend/test-results/
           if-no-files-found: ignore
+
+  container:
+    name: Container / Docker
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Build container image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          tags: document-indexer:test
+          load: true
+          push: false
+          cache-from: type=gha,scope=document-indexer-container
+          cache-to: type=gha,mode=max,scope=document-indexer-container
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Test container application
+        run: npm run test:live
+        working-directory: frontend
+        env:
+          DOCUMENT_INDEXER_CONTAINER_IMAGE: document-indexer:test
+      - name: Upload container application test results
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: live-test-report-container
+          path: |
+            frontend/test-results/
+            frontend/playwright-report/
+          if-no-files-found: ignore
+
+  release:
+    name: Publish release
+    needs: [native, browser, container]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: document-indexer-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: document-indexer-*-package
+          merge-multiple: true
+          path: release-assets
+      - name: Publish verified native archives
+        run: python scripts/publish_release.py --assets-dir release-assets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}

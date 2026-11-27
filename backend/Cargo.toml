@@ -1,6 +1,6 @@
 [package]
 name = "document-indexer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 
@@ -43,3 +43,4 @@ subtle = "2"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+rmcp = { version = "3", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }

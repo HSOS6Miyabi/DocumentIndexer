@@ -1,5 +1,5 @@
 use crate::{extract, types::*};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -17,7 +17,7 @@ use tantivy::{
     Index, IndexReader, IndexWriter, TantivyDocument, Term,
     collector::TopDocs,
     doc,
-    query::{BooleanQuery, Occur, Query, QueryParser, TermQuery},
+    query::{BooleanQuery, Occur, Query, QueryParser, TermQuery, TermSetQuery},
     schema::{
         Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
     },
@@ -246,10 +246,12 @@ impl Engine {
             .unwrap_or(fallback_name)
             .trim();
         let db = lock(&self.db)?;
-        db.execute(
+        let id: String = db.query_row(
             "INSERT INTO roots(id,name,path,watch,status) VALUES(?1,?2,?3,?4,'pending')
-            ON CONFLICT(path) DO UPDATE SET name=excluded.name,watch=excluded.watch",
+            ON CONFLICT(path) DO UPDATE SET name=excluded.name,watch=excluded.watch
+            RETURNING id",
             params![id, name, path_string, watch],
+            |row| row.get(0),
         )?;
         drop(db);
         self.list_roots()?
@@ -291,6 +293,193 @@ impl Engine {
             bail!("索引目录不存在");
         }
         Ok(())
+    }
+
+    fn directory_path(&self, scope: &DirectoryScope) -> Result<PathBuf> {
+        let relative = normalize_directory_path(&scope.path)?;
+        let root: Option<String> = lock(&self.db)?
+            .query_row(
+                "SELECT path FROM roots WHERE id=?1",
+                [&scope.root_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        resolve_directory_path(Path::new(&root.context("资料库不存在")?), &relative)
+    }
+
+    pub fn validate_directory_scope(&self, scope: &DirectoryScope) -> Result<()> {
+        self.directory_path(scope).map(|_| ())
+    }
+
+    fn directory_documents(&self, scope: &DirectoryScope) -> Result<Vec<(String, String)>> {
+        let path = self.directory_path(scope)?;
+        let mut prefix = path
+            .to_str()
+            .context("目录路径需要使用有效的 Unicode 字符")?
+            .to_owned();
+        let separator = std::path::MAIN_SEPARATOR;
+        if !prefix.ends_with(separator) {
+            prefix.push(separator);
+        }
+        let mut upper = prefix.clone();
+        upper.pop();
+        upper.push(char::from_u32(separator as u32 + 1).unwrap());
+        let db = lock(&self.db)?;
+        let mut statement = db.prepare(
+            "SELECT id,path FROM documents WHERE root_id=?1 AND path>=?2 AND path<?3
+             AND (?4 OR instr(substr(path,length(?2)+1),?5)=0) ORDER BY path",
+        )?;
+        Ok(statement
+            .query_map(
+                params![
+                    scope.root_id,
+                    prefix,
+                    upper,
+                    scope.recursive,
+                    separator.to_string()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn directory_document_ids(&self, scope: &DirectoryScope) -> Result<HashSet<String>> {
+        Ok(self
+            .directory_documents(scope)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub fn list_directory(
+        &self,
+        root_id: &str,
+        relative: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<DirectoryListing> {
+        ensure!(
+            (1..=1000).contains(&limit),
+            "目录分页长度应在 1 至 1000 之间"
+        );
+        let relative = normalize_directory_path(relative)?;
+        let scope = DirectoryScope {
+            root_id: root_id.into(),
+            path: relative.clone(),
+            recursive: false,
+        };
+        let root = self.directory_path(&DirectoryScope {
+            path: String::new(),
+            ..scope.clone()
+        })?;
+        ensure!(
+            !fs::symlink_metadata(&root)
+                .context("无法访问资料库目录")?
+                .file_type()
+                .is_symlink(),
+            "资料库目录不能是符号链接"
+        );
+        let canonical_root = fs::canonicalize(&root).context("无法访问资料库目录")?;
+        let directory = self.directory_path(&scope)?;
+        ensure!(
+            fs::canonicalize(&directory)?.starts_with(&canonical_root),
+            "目录超出资料库范围"
+        );
+        let relative = directory
+            .strip_prefix(&root)?
+            .components()
+            .map(|component| {
+                component
+                    .as_os_str()
+                    .to_str()
+                    .context("目录路径需要使用有效的 Unicode 字符")
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("/");
+        let documents: HashMap<String, String> = self
+            .directory_documents(&scope)?
+            .into_iter()
+            .map(|(id, path)| (path, id))
+            .collect();
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&directory).context("无法读取当前目录")? {
+            let entry = entry.context("无法读取目录条目")?;
+            let path = entry.path();
+            if self.is_data_path(&path) {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).context("无法读取文件信息"),
+            };
+            if metadata.file_type().is_symlink() || (!metadata.is_dir() && !metadata.is_file()) {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(absolute_path) = path.to_str() else {
+                continue;
+            };
+            if name.contains('\\') {
+                continue;
+            }
+            let child = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
+            };
+            entries.push(DirectoryEntry {
+                name,
+                path: child,
+                absolute_path: display_path(absolute_path),
+                kind: if metadata.is_dir() {
+                    "directory"
+                } else {
+                    "file"
+                }
+                .into(),
+                document_id: documents.get(absolute_path).cloned(),
+                extension: if metadata.is_file() {
+                    path.extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                } else {
+                    String::new()
+                },
+                size: metadata.is_file().then_some(metadata.len()),
+                modified_at: metadata
+                    .modified()
+                    .ok()
+                    .map(|time| DateTime::<Utc>::from(time).to_rfc3339()),
+            });
+        }
+        entries.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let total = entries.len();
+        let next = offset.saturating_add(limit);
+        let parent = (!relative.is_empty()).then(|| {
+            relative
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .unwrap_or("")
+                .to_owned()
+        });
+        Ok(DirectoryListing {
+            root_id: root_id.into(),
+            path: relative,
+            parent,
+            entries: entries.into_iter().skip(offset).take(limit).collect(),
+            total,
+            offset,
+            next_offset: (next < total).then_some(next),
+        })
     }
 
     pub fn get_document(&self, id: &str) -> Result<Option<Document>> {
@@ -833,6 +1022,14 @@ impl Engine {
         if request.query.trim().is_empty() {
             return Ok(Vec::new());
         }
+        let directory_ids = request
+            .directory
+            .as_ref()
+            .map(|scope| self.directory_document_ids(scope))
+            .transpose()?;
+        if directory_ids.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(Vec::new());
+        }
         self.ensure_text()?;
         let text = lock(&self.text)?;
         let mut parser =
@@ -843,9 +1040,19 @@ impl Engine {
         let root_field = text.root_id;
         let extension_field = text.extension;
         let chunk_field = text.chunk_id;
+        let document_field = text.document_id;
         drop(text);
         let (query, _) = parser.parse_query_lenient(&request.query);
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query)];
+        if let Some(ids) = &directory_ids {
+            clauses.push((
+                Occur::Must,
+                Box::new(TermSetQuery::new(
+                    ids.iter()
+                        .map(|id| Term::from_field_text(document_field, id)),
+                )),
+            ));
+        }
         if !request.root_ids.is_empty() {
             clauses.push((
                 Occur::Must,
@@ -880,6 +1087,9 @@ impl Engine {
         for (id, score) in scored {
             if let Some(mut hit) = stmt.query_row([id], row_to_hit).optional()?
                 && matches_filters(&hit, request)
+                && directory_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&hit.document_id))
             {
                 hit.score = score;
                 hit.lexical_score = Some(score);
@@ -912,11 +1122,12 @@ impl Engine {
     }
 
     pub fn clear_embeddings(&self, namespace: &str) -> Result<()> {
+        let mut caches = lock(&self.vectors)?;
         lock(&self.db)?.execute(
             "DELETE FROM vector_namespaces WHERE namespace=?1",
             [namespace],
         )?;
-        lock(&self.vectors)?.remove(namespace);
+        caches.remove(namespace);
         Ok(())
     }
 
@@ -932,6 +1143,7 @@ impl Engine {
         for (_, vector) in &embeddings {
             validate_vector(vector, dimensions)?;
         }
+        let mut caches = lock(&self.vectors)?;
         let mut db = lock(&self.db)?;
         let tx = db.transaction()?;
         let existing: Option<usize> = tx
@@ -964,7 +1176,6 @@ impl Engine {
         }
         tx.commit()?;
         drop(db);
-        let mut caches = lock(&self.vectors)?;
         if let Some(cache) = caches.get_mut(namespace) {
             let result = (|| -> Result<()> {
                 cache.index.reserve(
@@ -992,6 +1203,14 @@ impl Engine {
         query: &[f32],
         candidate_k: usize,
     ) -> Result<Vec<SearchHit>> {
+        let directory_ids = request
+            .directory
+            .as_ref()
+            .map(|scope| self.directory_document_ids(scope))
+            .transpose()?;
+        if directory_ids.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(Vec::new());
+        }
         validate_vector(query, query.len())?;
         let normalized_query = normalized_vector(query);
         let query = normalized_query.as_slice();
@@ -1064,11 +1283,14 @@ impl Engine {
             return Ok(Vec::new());
         }
         let count = candidate_k.clamp(1, 1000);
-        let matches = if request.root_ids.is_empty() && request.extensions.is_empty() {
+        let matches = if request.root_ids.is_empty()
+            && request.extensions.is_empty()
+            && directory_ids.is_none()
+        {
             cache.index.search(query, count)?
         } else {
             let db = lock(&self.db)?;
-            let mut stmt=db.prepare("SELECT c.pk,d.root_id,d.extension FROM chunks c JOIN documents d ON d.id=c.document_id JOIN embeddings e ON e.chunk_id=c.id WHERE e.namespace=?1")?;
+            let mut stmt=db.prepare("SELECT c.pk,d.root_id,d.extension,d.id FROM chunks c JOIN documents d ON d.id=c.document_id JOIN embeddings e ON e.chunk_id=c.id WHERE e.namespace=?1")?;
             let mut rows = stmt.query([namespace])?;
             let mut eligible = HashSet::new();
             while let Some(row) = rows.next()? {
@@ -1080,6 +1302,9 @@ impl Engine {
                             .extensions
                             .iter()
                             .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&extension)))
+                    && directory_ids
+                        .as_ref()
+                        .is_none_or(|ids| row.get::<_, String>(3).is_ok_and(|id| ids.contains(&id)))
                 {
                     eligible.insert(row.get::<_, i64>(0)? as u64);
                 }
@@ -1100,7 +1325,12 @@ impl Engine {
         let mut stmt=db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.pk=?1")?;
         let mut hits = Vec::with_capacity(matches.keys.len());
         for (key, distance) in matches.keys.into_iter().zip(matches.distances) {
-            if let Some(mut hit) = stmt.query_row([key as i64], row_to_hit).optional()? {
+            if let Some(mut hit) = stmt.query_row([key as i64], row_to_hit).optional()?
+                && matches_filters(&hit, request)
+                && directory_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&hit.document_id))
+            {
                 hit.score = (1.0 - distance).clamp(-1.0, 1.0);
                 hit.vector_score = Some(hit.score);
                 hit.snippet = hit.text.chars().take(320).collect();
@@ -1109,6 +1339,106 @@ impl Engine {
         }
         Ok(hits)
     }
+}
+
+fn normalize_directory_path(path: &str) -> Result<String> {
+    ensure!(
+        path.len() <= 4096 && !path.starts_with('/') && !path.contains(['\\', '\0']),
+        "请使用资料库内的相对目录路径"
+    );
+    if path.is_empty() {
+        return Ok(String::new());
+    }
+    let path = path.trim_end_matches('/');
+    ensure!(
+        path.split('/').all(|part| !part.is_empty()
+            && part != "."
+            && part != ".."
+            && Path::new(part)
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))),
+        "目录路径包含无效的层级"
+    );
+    Ok(path.into())
+}
+
+fn resolve_directory_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    let canonical_root = match fs::symlink_metadata(root) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "资料库目录必须是普通目录"
+            );
+            fs::canonicalize(root).ok()
+        }
+        Err(_) => None,
+    };
+    if let Some(canonical) = &canonical_root {
+        path = canonical.clone();
+    }
+    let mut available = canonical_root.is_some();
+    for component in relative.split('/').filter(|part| !part.is_empty()) {
+        let candidate = path.join(component);
+        if !available {
+            path = candidate;
+            continue;
+        }
+        let boundary = canonical_root.as_ref().unwrap();
+        let metadata = match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                available = false;
+                path = candidate;
+                continue;
+            }
+        };
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "请选择资料库中的普通目录"
+        );
+        match fs::canonicalize(&candidate) {
+            Ok(canonical) => {
+                ensure!(canonical.starts_with(boundary), "目录超出资料库范围");
+                #[cfg(target_os = "macos")]
+                let canonical =
+                    actual_directory_entry(&path, &candidate, &metadata).unwrap_or(canonical);
+                path = canonical;
+            }
+            Err(_) => {
+                available = false;
+                path = candidate;
+            }
+        }
+    }
+    match canonical_root {
+        Some(canonical) => Ok(root.join(path.strip_prefix(canonical)?)),
+        None => Ok(path),
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn actual_directory_entry(
+    parent: &Path,
+    candidate: &Path,
+    metadata: &fs::Metadata,
+) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let existing = fs::symlink_metadata(entry.path())?;
+        if existing.is_dir()
+            && !existing.file_type().is_symlink()
+            && existing.dev() == metadata.dev()
+            && existing.ino() == metadata.ino()
+        {
+            return Ok(entry.path());
+        }
+    }
+    Ok(candidate.to_owned())
 }
 
 fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
@@ -1658,6 +1988,253 @@ mod tests {
         engine.scan_paths(&root.id, &[file], &config)?;
         assert_eq!(engine.status()?.documents, 0);
         assert!(engine.keyword_search(&request("Case"), 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_embedding_updates_match_persisted_vectors() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("vectors.md"), "并发向量更新")?;
+        let engine = Arc::new(Engine::open(data.path())?);
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let chunk = engine.pending_embeddings("concurrent", 1)?.remove(0).0;
+        engine.save_embeddings("concurrent", vec![(chunk.clone(), vec![1.0, 0.0])])?;
+        engine.vector_search(&request("更新"), "concurrent", &[1.0, 0.0], 1)?;
+        let barrier = Arc::new(Barrier::new(5));
+        let mut threads = Vec::new();
+        for worker in 0usize..4 {
+            let engine = engine.clone();
+            let barrier = barrier.clone();
+            let chunk = chunk.clone();
+            threads.push(std::thread::spawn(move || {
+                for round in 0..40 {
+                    barrier.wait();
+                    let vector = if (worker + round).is_multiple_of(2) {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    };
+                    engine
+                        .save_embeddings("concurrent", vec![(chunk.clone(), vector)])
+                        .unwrap();
+                    barrier.wait();
+                }
+            }));
+        }
+        let mut mismatch = false;
+        for _ in 0..40 {
+            barrier.wait();
+            barrier.wait();
+            let bytes: Vec<u8> = lock(&engine.db)?.query_row(
+                "SELECT vector FROM embeddings WHERE namespace='concurrent' AND chunk_id=?1",
+                [&chunk],
+                |row| row.get(0),
+            )?;
+            let expected = f32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let hits = engine.vector_search(&request("更新"), "concurrent", &[1.0, 0.0], 1)?;
+            mismatch |= hits.len() != 1 || (hits[0].score - expected).abs() > 1e-5;
+        }
+        for worker in threads {
+            worker.join().unwrap();
+        }
+        assert!(!mismatch);
+        drop(engine);
+        let reopened = Engine::open(data.path())?;
+        assert_eq!(
+            reopened
+                .vector_search(&request("更新"), "concurrent", &[1.0, 0.0], 1)?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adding_a_root_returns_its_persisted_identity() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        lock(&engine.db)?.execute(
+            "UPDATE roots SET id='persisted-root-id' WHERE id=?1",
+            [&root.id],
+        )?;
+        let updated = engine.add_root(folder.path().to_str().unwrap(), Some("资料"), true)?;
+        assert_eq!(updated.id, "persisted-root-id");
+        assert_eq!(updated.name, "资料");
+        assert!(updated.watch);
+        assert_eq!(engine.list_roots()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_scope_preserves_filesystem_case_rules() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let actual = folder.path().join("Reports").join("Ärchive");
+        let alternate = folder.path().join("reports").join("ärchive");
+        fs::create_dir_all(&actual)?;
+        fs::write(actual.join("upper.md"), "目录范围检索内容 Upper")?;
+        let insensitive = alternate.is_dir();
+        if !insensitive {
+            fs::create_dir_all(&alternate)?;
+            fs::write(alternate.join("lower.md"), "目录范围检索内容 Lower")?;
+        }
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let embeddings = engine
+            .pending_embeddings("directory-case", 10)?
+            .into_iter()
+            .map(|(id, _)| (id, vec![1.0, 0.0]))
+            .collect();
+        engine.save_embeddings("directory-case", embeddings)?;
+        let mut query = request("目录");
+        query.directory = Some(DirectoryScope {
+            root_id: root.id.clone(),
+            path: "reports/ärchive".into(),
+            recursive: true,
+        });
+        let expected = if insensitive { "upper.md" } else { "lower.md" };
+        let lexical = engine.keyword_search(&query, 10)?;
+        assert_eq!(lexical.len(), 1);
+        assert_eq!(lexical[0].title, expected);
+        let vector = engine.vector_search(&query, "directory-case", &[1.0, 0.0], 10)?;
+        assert_eq!(vector.len(), 1);
+        assert_eq!(vector[0].document_id, lexical[0].document_id);
+        let listing = engine.list_directory(&root.id, "reports/ärchive", 0, 10)?;
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(
+            listing.entries[0].document_id.as_ref(),
+            Some(&lexical[0].document_id)
+        );
+        assert_eq!(
+            listing.path,
+            if insensitive {
+                "Reports/Ärchive"
+            } else {
+                "reports/ärchive"
+            }
+        );
+        query.directory.as_mut().unwrap().path = "Reports/Ärchive".into();
+        let original = engine.keyword_search(&query, 10)?;
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].title, "upper.md");
+        if !insensitive {
+            assert_ne!(original[0].document_id, lexical[0].document_id);
+            query.directory.as_mut().unwrap().path = "REPORTS/ÄRCHIVE".into();
+            assert!(engine.keyword_search(&query, 10)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_scope_remains_searchable_while_offline() -> Result<()> {
+        let data = TempDir::new()?;
+        let parent = TempDir::new()?;
+        let root_path = parent.path().join("Library");
+        let selected = root_path.join("Reports").join("Archive");
+        fs::create_dir_all(&selected)?;
+        fs::write(selected.join("notes.md"), "离线目录资料仍可检索")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(root_path.to_str().unwrap(), None, false)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let scope = DirectoryScope {
+            root_id: root.id.clone(),
+            path: "Reports/Archive".into(),
+            recursive: true,
+        };
+        let retained = engine.directory_path(&scope)?;
+        let mut query = request("资料");
+        query.directory = Some(scope.clone());
+        fs::rename(&selected, parent.path().join("detached"))?;
+        assert_eq!(engine.directory_path(&scope)?, retained);
+        assert_eq!(engine.keyword_search(&query, 10)?.len(), 1);
+        fs::rename(&root_path, parent.path().join("offline"))?;
+        assert_eq!(engine.directory_path(&scope)?, retained);
+        assert_eq!(engine.keyword_search(&query, 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_scope_rejects_symbolic_link_redirects() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let external = TempDir::new()?;
+        let selected = folder.path().join("Reports");
+        fs::create_dir(&selected)?;
+        fs::write(selected.join("notes.md"), "目录资料")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        symlink(&selected, folder.path().join("Alias"))?;
+        let mut scope = DirectoryScope {
+            root_id: root.id.clone(),
+            path: "Alias".into(),
+            recursive: true,
+        };
+        assert!(engine.validate_directory_scope(&scope).is_err());
+        fs::rename(&selected, folder.path().join("Original"))?;
+        symlink(external.path(), &selected)?;
+        scope.path = "Reports".into();
+        assert!(engine.validate_directory_scope(&scope).is_err());
+        assert!(engine.list_directory(&root.id, "Reports", 0, 10).is_err());
+        let mut query = request("资料");
+        query.directory = Some(scope);
+        assert!(engine.keyword_search(&query, 10).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_scope_preserves_the_stored_root_prefix() -> Result<()> {
+        let data = TempDir::new()?;
+        let parent = TempDir::new()?;
+        let root_path = parent.path().join("Library");
+        fs::create_dir_all(root_path.join("Reports"))?;
+        fs::write(root_path.join("Reports/notes.md"), "资料库范围检索")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(root_path.to_str().unwrap(), None, false)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let scope = DirectoryScope {
+            root_id: root.id.clone(),
+            path: "Reports".into(),
+            recursive: true,
+        };
+        let retained = engine.directory_path(&scope)?;
+        fs::rename(&root_path, parent.path().join("library"))?;
+        assert_eq!(engine.directory_path(&scope)?, retained);
+        let mut query = request("检索");
+        query.directory = Some(scope);
+        let hits = engine.keyword_search(&query, 10)?;
+        assert_eq!(hits.len(), 1);
+        if root_path.is_dir() {
+            let listing = engine.list_directory(&root.id, "Reports", 0, 10)?;
+            assert_eq!(listing.entries.len(), 1);
+            assert_eq!(
+                listing.entries[0].document_id.as_ref(),
+                Some(&hits[0].document_id)
+            );
+            assert_eq!(listing.path, "Reports");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_scope_resolves_entry_names_by_file_identity() -> Result<()> {
+        let folder = TempDir::new()?;
+        let actual = folder.path().join("École");
+        fs::create_dir(&actual)?;
+        let metadata = fs::symlink_metadata(&actual)?;
+        assert_eq!(
+            actual_directory_entry(folder.path(), &folder.path().join("éCOLE"), &metadata)?,
+            actual
+        );
         Ok(())
     }
 }

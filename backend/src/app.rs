@@ -23,7 +23,7 @@ use std::{
     path::Path as FilePath,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -40,6 +40,7 @@ pub struct AppState {
     pub embedding_running: AtomicBool,
     pub embedding_error: Mutex<Option<String>>,
     pub embedding_lock: tokio::sync::Mutex<()>,
+    embedding_rebuilds: AtomicUsize,
     pub shutdown: CancellationToken,
     pub token: Option<String>,
     pub allowed_hosts: Vec<String>,
@@ -66,6 +67,7 @@ impl AppState {
             embedding_running: AtomicBool::new(false),
             embedding_error: Mutex::new(None),
             embedding_lock: tokio::sync::Mutex::new(()),
+            embedding_rebuilds: AtomicUsize::new(0),
             shutdown: CancellationToken::new(),
             token,
             allowed_hosts,
@@ -75,12 +77,24 @@ impl AppState {
 
     pub fn start_embedding_worker(self: &Arc<Self>) {
         let state = self.clone();
+        let mut changes = state.config.embedding_changes();
         tokio::spawn(async move {
-            let mut retry_secs = 2;
+            let mut retry_secs = 0;
             loop {
+                state.embedding_running.store(false, Ordering::Relaxed);
                 tokio::select! {
+                    biased;
                     _ = state.shutdown.cancelled() => break,
+                    change = changes.changed() => {
+                        if change.is_err() { break; }
+                        *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
+                }
+                changes.borrow_and_update();
+                if state.embedding_rebuilds.load(Ordering::Acquire) > 0 {
+                    retry_secs = 2;
+                    continue;
                 }
                 let config = state.config.get();
                 let Some(model) = config
@@ -95,9 +109,23 @@ impl AppState {
                     })
                     .cloned()
                 else {
+                    retry_secs = 2;
                     continue;
                 };
-                let _guard = state.embedding_lock.lock().await;
+                let _guard = tokio::select! {
+                    biased;
+                    _ = state.shutdown.cancelled() => break,
+                    _ = changes.changed() => {
+                        *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        retry_secs = 0;
+                        continue;
+                    }
+                    guard = state.embedding_lock.lock() => guard
+                };
+                if state.embedding_rebuilds.load(Ordering::Acquire) > 0 {
+                    retry_secs = 2;
+                    continue;
+                }
                 let namespace = embedding_namespace(&model);
                 let engine = state.engine.clone();
                 let ns = namespace.clone();
@@ -115,6 +143,10 @@ impl AppState {
                         continue;
                     }
                 };
+                if changes.has_changed().unwrap_or(false) {
+                    retry_secs = 0;
+                    continue;
+                }
                 if pending.is_empty() {
                     retry_secs = 2;
                     state.embedding_running.store(false, Ordering::Relaxed);
@@ -126,9 +158,19 @@ impl AppState {
                     .map(|(_, text)| text.clone())
                     .collect::<Vec<_>>();
                 let result = tokio::select! {
+                    biased;
                     _ = state.shutdown.cancelled() => break,
+                    _ = changes.changed() => {
+                        *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        retry_secs = 0;
+                        continue;
+                    }
                     result = state.providers.embed(&model, &texts) => result
                 };
+                if changes.has_changed().unwrap_or(false) {
+                    retry_secs = 0;
+                    continue;
+                }
                 let result = match result {
                     Ok(vectors) => {
                         let rows = pending
@@ -202,6 +244,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(delete_root).patch(update_root),
         )
         .route("/api/roots/{id}/scan", post(scan))
+        .route("/api/roots/{id}/entries", get(directory_entries))
         .route("/api/jobs", get(jobs))
         .route("/api/browse", get(browse))
         .route("/api/search", post(search))
@@ -293,7 +336,7 @@ async fn security(
     response
 }
 
-async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+pub(crate) async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let engine = state.engine.clone();
     let config = state.config.get();
     let namespace = config
@@ -323,6 +366,7 @@ async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let mut value = serde_json::to_value(&status).unwrap();
     value["embedding_running"] = json!(state.embedding_running.load(Ordering::Relaxed));
     value["embedding_pending"] = json!(status.chunks.saturating_sub(status.embedded_chunks));
+    value["embedding_rebuilding"] = json!(state.embedding_rebuilds.load(Ordering::Acquire) > 0);
     Ok(Json(value))
 }
 
@@ -346,10 +390,6 @@ async fn put_config(
             state.monitor.request_scan(&root.id)?;
         }
     }
-    *state
-        .embedding_error
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
     Ok(Json(saved))
 }
 async fn roots(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<SourceRoot>>> {
@@ -417,6 +457,35 @@ async fn jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<IndexJob
     let engine = state.engine.clone();
     Ok(Json(blocking(move || engine.list_jobs()).await?))
 }
+
+#[derive(Default, Deserialize)]
+struct DirectoryRequest {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
+async fn directory_entries(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<DirectoryRequest>,
+) -> ApiResult<Json<DirectoryListing>> {
+    let engine = state.engine.clone();
+    Ok(Json(
+        blocking(move || {
+            engine.list_directory(
+                &id,
+                &request.path,
+                request.offset,
+                request.limit.unwrap_or(200),
+            )
+        })
+        .await?,
+    ))
+}
+
 async fn search(
     State(state): State<Arc<AppState>>,
     Json(request): Json<SearchRequest>,
@@ -469,6 +538,16 @@ async fn test_provider(
 struct RebuildRequest {
     model_id: Option<String>,
 }
+
+struct EmbeddingRebuildGuard(Arc<AppState>);
+
+impl Drop for EmbeddingRebuildGuard {
+    fn drop(&mut self) {
+        self.0.embedding_rebuilds.fetch_sub(1, Ordering::AcqRel);
+        self.0.config.restart_embeddings();
+    }
+}
+
 async fn rebuild_embeddings(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RebuildRequest>,
@@ -490,16 +569,12 @@ async fn rebuild_embeddings(
         .find(|m| m.id == id && m.kind == "embedding")
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Embedding 模型不存在".into()))?;
     let namespace = embedding_namespace(model);
-    tokio::spawn(async move {
-        let _guard = state.embedding_lock.lock().await;
-        let engine = state.engine.clone();
-        if let Err(error) = blocking(move || engine.clear_embeddings(&namespace)).await {
-            *state
-                .embedding_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(error.1);
-        }
-    });
+    state.embedding_rebuilds.fetch_add(1, Ordering::AcqRel);
+    let _rebuild = EmbeddingRebuildGuard(state.clone());
+    state.config.restart_embeddings();
+    let _guard = state.embedding_lock.lock().await;
+    let engine = state.engine.clone();
+    blocking(move || engine.clear_embeddings(&namespace)).await?;
     Ok(Json(json!({"accepted":true})))
 }
 

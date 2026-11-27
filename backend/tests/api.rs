@@ -12,7 +12,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -197,6 +197,8 @@ impl Drop for Application {
 struct ModelRequests {
     embeddings: AtomicUsize,
     reranks: AtomicUsize,
+    fail_embeddings: AtomicBool,
+    fail_rerank: AtomicBool,
     chats: Mutex<Vec<Value>>,
     active_slow: AtomicUsize,
 }
@@ -243,9 +245,12 @@ async fn mock_embeddings(
     State(requests): State<Arc<ModelRequests>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> axum::response::Response {
     requests.embeddings.fetch_add(1, Ordering::SeqCst);
     assert_eq!(headers["authorization"], "Bearer provider-secret");
+    if requests.fail_embeddings.load(Ordering::SeqCst) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "upstream-private-details").into_response();
+    }
     let data = body["input"]
         .as_array()
         .unwrap()
@@ -265,14 +270,17 @@ async fn mock_embeddings(
             json!({"index":index,"embedding":vector})
         })
         .collect::<Vec<_>>();
-    Json(json!({"data":data}))
+    Json(json!({"data":data})).into_response()
 }
 
 async fn mock_rerank(
     State(requests): State<Arc<ModelRequests>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> axum::response::Response {
     requests.reranks.fetch_add(1, Ordering::SeqCst);
+    if requests.fail_rerank.load(Ordering::SeqCst) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "upstream-private-details").into_response();
+    }
     let results = body["documents"]
         .as_array()
         .unwrap()
@@ -288,7 +296,7 @@ async fn mock_rerank(
             json!({"index":index,"relevance_score":score})
         })
         .collect::<Vec<_>>();
-    Json(json!({"results":results}))
+    Json(json!({"results":results})).into_response()
 }
 
 async fn mock_chat(
@@ -296,6 +304,13 @@ async fn mock_chat(
     Json(body): Json<Value>,
 ) -> axum::response::Response {
     requests.chats.lock().unwrap().push(body.clone());
+    if body["model"] == "limited-model" {
+        return (
+            [("content-type", "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"已生成的部分回答\"},\"finish_reason\":\"length\"}]}\n\n",
+        )
+            .into_response();
+    }
     if body["model"] == "slow-model" {
         requests.active_slow.fetch_add(1, Ordering::SeqCst);
         let stream =
@@ -662,6 +677,190 @@ async fn chat_stream_history_model_selection_and_abort_are_persisted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upstream_truncation_and_server_shutdown_preserve_partial_answers() {
+    let models = MockModels::start().await;
+    let app = Application::start().await;
+    app.configure(&models).await;
+    let mut config = app.get("/api/config").await;
+    config["models"].as_array_mut().unwrap().push(json!({
+        "id":"llm-limited", "name":"限额测试", "kind":"llm", "protocol":"openai_chat",
+        "endpoint":format!("{}/chat",models.url), "model":"limited-model"
+    }));
+    json_response(
+        app.client
+            .put(format!("{}/api/config", app.url))
+            .json(&config)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    let response = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"message":"总结文档", "model_id":"llm-limited", "mode":"keyword"}))
+        .send()
+        .await
+        .unwrap();
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().any(|(name, _)| name == "error"));
+    let done = &events.iter().find(|(name, _)| name == "done").unwrap().1["message"];
+    assert_eq!(done["content"], "已生成的部分回答");
+    assert_eq!(done["interrupted"], true);
+    let id = events.iter().find(|(name, _)| name == "start").unwrap().1["conversation_id"]
+        .as_str()
+        .unwrap();
+    let saved = app.get(&format!("/api/conversations/{id}")).await;
+    assert_eq!(saved["messages"][1]["content"], "已生成的部分回答");
+    assert_eq!(saved["messages"][1]["interrupted"], true);
+
+    let response = app.client.post(format!("{}/api/chat", app.url))
+        .json(&json!({"conversation_id":id, "message":"继续说明", "model_id":"llm", "mode":"keyword"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().all(|(name, _)| name != "error"));
+    assert_eq!(
+        app.get(&format!("/api/conversations/{id}")).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    let response = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"message":"总结资料", "model_id":"llm-slow", "mode":"keyword"}))
+        .send()
+        .await
+        .unwrap();
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        bytes.extend_from_slice(&chunk);
+        if String::from_utf8_lossy(&bytes).contains("partial answer") {
+            break;
+        }
+    }
+    app.state.shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = stream.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+    })
+    .await
+    .expect("关闭服务后对话流未结束");
+    let events = sse_events(std::str::from_utf8(&bytes).unwrap());
+    let done = &events.iter().find(|(name, _)| name == "done").unwrap().1["message"];
+    assert_eq!(done["content"], "partial answer");
+    assert_eq!(done["interrupted"], true);
+    let id = events.iter().find(|(name, _)| name == "start").unwrap().1["conversation_id"]
+        .as_str()
+        .unwrap();
+    let saved = app.get(&format!("/api/conversations/{id}")).await;
+    assert_eq!(saved["messages"][1]["content"], "partial answer");
+    assert_eq!(saved["messages"][1]["interrupted"], true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while models.requests.active_slow.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("关闭服务后上游流未取消");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hybrid_search_recovers_from_provider_failures_and_mcp_matches_api_status() {
+    let models = MockModels::start().await;
+    let app = Application::start().await;
+    app.configure(&models).await;
+    app.add_root(
+        "检索资料",
+        &[("文档.txt", "数据库文档的中文全文检索说明。")],
+    )
+    .await;
+    app.wait_embeddings(1).await;
+    models
+        .requests
+        .fail_embeddings
+        .store(true, Ordering::SeqCst);
+    models.requests.fail_rerank.store(true, Ordering::SeqCst);
+    let result = app
+        .post(
+            "/api/search",
+            json!({"query":"数据库文档", "mode":"hybrid", "rerank":true}),
+        )
+        .await;
+    assert_eq!(result["results"].as_array().unwrap().len(), 1);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 2);
+    assert!(!result.to_string().contains("upstream-private-details"));
+    assert!(!result.to_string().contains("provider-secret"));
+    let vector = app
+        .client
+        .post(format!("{}/api/search", app.url))
+        .json(&json!({"query":"数据库文档", "mode":"vector"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vector.status(), StatusCode::BAD_REQUEST);
+
+    models
+        .requests
+        .fail_embeddings
+        .store(false, Ordering::SeqCst);
+    models.requests.fail_rerank.store(false, Ordering::SeqCst);
+    let result = app
+        .post(
+            "/api/search",
+            json!({"query":"数据库文档", "mode":"hybrid", "rerank":true}),
+        )
+        .await;
+    assert_eq!(result["results"].as_array().unwrap().len(), 1);
+    assert!(result["warnings"].as_array().unwrap().is_empty());
+    assert!(result["results"][0]["vector_score"].is_number());
+    assert!(result["results"][0]["rerank_score"].is_number());
+
+    let mut config = app.get("/api/config").await;
+    config["rag"]["embedding_model_id"] = Value::Null;
+    json_response(
+        app.client
+            .put(format!("{}/api/config", app.url))
+            .json(&config)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let status = app.get("/api/status").await;
+    let mcp = mcp_request(
+        &app,
+        1,
+        "tools/call",
+        json!({"name":"get_index_status", "arguments":{}}),
+    )
+    .await;
+    assert_eq!(status["embedded_chunks"], 0);
+    for field in [
+        "version",
+        "documents",
+        "chunks",
+        "embedded_chunks",
+        "embedding_pending",
+        "embedding_running",
+        "embedding_rebuilding",
+    ] {
+        assert_eq!(mcp["structuredContent"][field], status[field], "{field}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn access_controls_config_secrets_and_missing_models() {
     let models = MockModels::start().await;
     let app = Application::start().await;
@@ -931,6 +1130,103 @@ async fn mcp_http_lists_searches_and_reads_indexed_documents() {
             .len(),
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn official_mcp_client_searches_and_reads_with_both_protocol_versions() {
+    use rmcp::{
+        model::{
+            CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation,
+            ProtocolVersion,
+        },
+        service::{ClientLifecycleMode, ClientServiceExt},
+        transport::{
+            StreamableHttpClientTransport,
+            streamable_http_client::StreamableHttpClientTransportConfig,
+        },
+    };
+    let app = Application::start().await;
+    app.add_root("SDK资料", &[("说明.txt", "中文🙂文件检索与分页读取。")])
+        .await;
+    for version in [ProtocolVersion::V_2025_11_25, ProtocolVersion::V_2026_07_28] {
+        let transport = StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", app.url))
+                .auth_header(TOKEN),
+        );
+        let lifecycle = if version == ProtocolVersion::V_2025_11_25 {
+            ClientLifecycleMode::Initialize
+        } else {
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![version.clone()],
+            }
+        };
+        let client = tokio::time::timeout(
+            Duration::from_secs(10),
+            ClientConfig::new(
+                ClientCapabilities::default(),
+                Implementation::new("document-indexer-integration", "1.0"),
+            )
+            .with_protocol_version(version.clone())
+            .serve_with_lifecycle(transport, lifecycle),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(client.peer_info().unwrap().protocol_version, version);
+        let tools = client.list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), 4);
+        assert!(tools.iter().any(|tool| tool.name == "search_documents"));
+        let search = client
+            .call_tool(
+                CallToolRequestParams::new("search_documents").with_arguments(
+                    json!({"query":"文件检索", "mode":"keyword"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_ne!(search.is_error, Some(true));
+        let structured = search.structured_content.as_ref().unwrap();
+        let hits = structured["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        let serialized = serde_json::to_value(&search).unwrap();
+        let text_result: Value =
+            serde_json::from_str(serialized["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(&text_result, structured);
+        let read = client
+            .call_tool(
+                CallToolRequestParams::new("read_document").with_arguments(
+                    json!({"document_id":hits[0]["document_id"], "offset":2, "limit":3})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        let document = read.structured_content.unwrap();
+        assert_eq!(document["content"], "🙂文件");
+        assert_eq!(document["offset"], 2);
+        assert_eq!(document["next_offset"], 5);
+        let missing = client
+            .call_tool(
+                CallToolRequestParams::new("read_document").with_arguments(
+                    json!({"document_id":"missing-document"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.is_error, Some(true));
+        tokio::time::timeout(Duration::from_secs(5), client.cancel())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 async fn stdio_rpc(

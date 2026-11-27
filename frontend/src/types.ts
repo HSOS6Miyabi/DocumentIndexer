@@ -62,6 +62,38 @@ export interface SourceRoot {
   file_count: number;
   error: string | null;
 }
+export interface DirectoryScope {
+  root_id: string;
+  path: string;
+  recursive: boolean;
+}
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  absolute_path: string;
+  kind: 'directory' | 'file';
+  document_id: string | null;
+  extension: string;
+  size: number | null;
+  modified_at: string | null;
+}
+export interface DirectoryEntries {
+  root_id: string;
+  path: string;
+  parent: string | null;
+  entries: DirectoryEntry[];
+  total: number;
+  offset: number;
+  next_offset: number | null;
+}
+export interface DocumentReference {
+  document_id: string;
+  title: string;
+  path: string;
+  extension: string;
+}
+export type PreviewTarget =
+  { type: 'source'; hit: SearchHit } | { type: 'document'; document: DocumentReference };
 export interface IndexJob {
   id: string;
   root_id: string;
@@ -121,6 +153,7 @@ export interface Conversation {
   title: string;
   updated_at: string;
   messages: Message[];
+  directory?: DirectoryScope | null;
 }
 export const modeLabels: Record<Mode, string> = {
   keyword: '经典搜索',

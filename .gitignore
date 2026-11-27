@@ -1,4 +1,7 @@
 /target/
+/artifact/
+/release-assets/
+/scripts/__pycache__/
 /frontend/node_modules/
 /frontend/dist/
 /frontend/test-results/

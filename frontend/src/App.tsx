@@ -8,6 +8,7 @@ import {
   Database,
   FileSearch,
   KeyRound,
+  LoaderCircle,
   Menu,
   MessageSquare,
   Moon,
@@ -20,17 +21,26 @@ import {
   X,
 } from 'lucide-react';
 import { ApiError, api, errorText, getToken, setToken } from './api';
-import type { AppConfig, Conversation, IndexJob, SearchHit, SourceRoot, Status } from './types';
+import type {
+  AppConfig,
+  Conversation,
+  DirectoryScope,
+  IndexJob,
+  PreviewTarget,
+  SourceRoot,
+  Status,
+} from './types';
 import { emptyConfig, emptyStatus } from './types';
-import { Button, IconButton, Modal, TextInput } from './ui';
+import { Button, EmptyState, IconButton, Modal, TextInput } from './ui';
 import ChatView from './ChatView';
 import SearchView from './SearchView';
 import LibraryView from './LibraryView';
 import SettingsView from './SettingsView';
 import McpView from './McpView';
 import SourcePreview from './SourcePreview';
+import LibraryExplorer from './LibraryExplorer';
 
-type Page = 'chat' | 'search' | 'library' | 'settings' | 'mcp';
+type Page = 'chat' | 'search' | 'library' | 'directory' | 'settings' | 'mcp';
 const navigation = [
   { id: 'search', label: '搜索文件', icon: Search },
   { id: 'library', label: '资料库', icon: Database },
@@ -40,6 +50,7 @@ const navigation = [
 export type Notify = (message: string, type?: 'success' | 'error') => void;
 export default function App() {
   const [page, setPage] = useState<Page>('chat');
+  const [searchOpened, setSearchOpened] = useState(false);
   const [config, setConfig] = useState<AppConfig>(emptyConfig);
   const [status, setStatus] = useState<Status>(emptyStatus);
   const [roots, setRoots] = useState<SourceRoot[]>([]);
@@ -47,10 +58,19 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [initialConversation, setInitialConversation] = useState<Conversation | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [openingId, setOpeningId] = useState<string | null>(null);
+  const historyRequest = useRef<AbortController | null>(null);
   const [chatKey, setChatKey] = useState(0);
-  const [preview, setPreview] = useState<SearchHit | null>(null);
+  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const [directoryLocation, setDirectoryLocation] = useState<{
+    rootId: string;
+    path: string;
+  } | null>(null);
+  const [searchDirectory, setSearchDirectory] = useState<DirectoryScope | null>(null);
+  const [chatDirectory, setChatDirectory] = useState<DirectoryScope | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(true);
+  const configurationLoaded = useRef(false);
   const [connectionError, setConnectionError] = useState('');
   const [authOpen, setAuthOpen] = useState(false);
   const [authToken, setAuthToken] = useState(getToken);
@@ -86,20 +106,21 @@ export default function App() {
       setStatus(nextStatus);
       setRoots(nextRoots);
       setJobs(nextJobs);
-      setConnectionError('');
-      if (full) {
+      if (full || !configurationLoaded.current) {
         const [nextConfig, nextConversations] = await Promise.all([
           api<AppConfig>('/config'),
           api<Conversation[]>('/conversations'),
         ]);
         setConfig(nextConfig);
         setConversations(nextConversations);
+        configurationLoaded.current = true;
       }
+      setConnectionError('');
     } catch (error) {
       setConnectionError(errorText(error));
       if (error instanceof ApiError && error.status === 401) setAuthOpen(true);
     } finally {
-      setLoading(false);
+      setLoading(!configurationLoaded.current);
     }
   }, []);
   useEffect(() => {
@@ -118,29 +139,56 @@ export default function App() {
   useEffect(
     () => () => {
       if (toastTimer.current) clearTimeout(toastTimer.current);
+      historyRequest.current?.abort();
     },
     [],
   );
   function navigate(next: Page) {
+    historyRequest.current?.abort();
+    historyRequest.current = null;
+    setOpeningId(null);
     setPage(next);
+    if (next === 'search') setSearchOpened(true);
     setSidebarOpen(false);
     setPreview(null);
   }
   function newChat() {
+    setChatDirectory(null);
     setSelectedId(null);
     setInitialConversation(null);
     setChatKey((key) => key + 1);
     navigate('chat');
   }
   async function selectConversation(conversation: Conversation) {
+    if (conversation.id === selectedId) {
+      navigate('chat');
+      return;
+    }
+    historyRequest.current?.abort();
+    const request = new AbortController();
+    historyRequest.current = request;
+    setOpeningId(conversation.id);
+    setSidebarOpen(false);
     try {
-      const item = await api<Conversation>(`/conversations/${encodeURIComponent(conversation.id)}`);
+      const item = await api<Conversation>(
+        `/conversations/${encodeURIComponent(conversation.id)}`,
+        {
+          signal: request.signal,
+        },
+      );
+      if (request.signal.aborted || historyRequest.current !== request) return;
       setInitialConversation(item);
+      setChatDirectory(item.directory ?? null);
       setSelectedId(item.id);
       setChatKey((key) => key + 1);
       navigate('chat');
     } catch (error) {
-      notify(errorText(error), 'error');
+      if (!request.signal.aborted) notify(errorText(error), 'error');
+    } finally {
+      if (historyRequest.current === request) {
+        historyRequest.current = null;
+        setOpeningId(null);
+      }
     }
   }
   async function deleteConversation() {
@@ -155,7 +203,17 @@ export default function App() {
       notify(errorText(error), 'error');
     }
   }
-  const title = page === 'chat' ? '文件对话' : navigation.find((item) => item.id === page)?.label;
+  function browseDirectory(directory: DirectoryScope) {
+    setDirectoryLocation({ rootId: directory.root_id, path: directory.path });
+    navigate('directory');
+  }
+  const browsingRoot = roots.find((root) => root.id === directoryLocation?.rootId);
+  const title =
+    page === 'chat'
+      ? '文件对话'
+      : page === 'directory'
+        ? '文件目录'
+        : navigation.find((item) => item.id === page)?.label;
   return (
     <div className="app-shell">
       {sidebarOpen && (
@@ -190,7 +248,8 @@ export default function App() {
           {navigation.map((item) => (
             <button
               key={item.id}
-              className={`nav-item ${page === item.id ? 'active' : ''}`}
+              aria-label={item.label}
+              className={`nav-item ${page === item.id || (page === 'directory' && item.id === 'library') ? 'active' : ''}`}
               onClick={() => navigate(item.id)}
             >
               <item.icon size={18} />
@@ -220,9 +279,14 @@ export default function App() {
                 >
                   <button
                     title={conversation.title}
+                    aria-busy={openingId === conversation.id}
                     onClick={() => void selectConversation(conversation)}
                   >
-                    <MessageSquare size={14} />
+                    {openingId === conversation.id ? (
+                      <LoaderCircle size={14} className="spin" />
+                    ) : (
+                      <MessageSquare size={14} />
+                    )}
                     <span>{conversation.title || '未命名对话'}</span>
                   </button>
                   <IconButton
@@ -314,7 +378,10 @@ export default function App() {
                 roots={roots}
                 status={status}
                 initialConversation={initialConversation}
-                onPreview={setPreview}
+                directory={chatDirectory}
+                onDirectoryChange={setChatDirectory}
+                onBrowseDirectory={browseDirectory}
+                onPreview={(hit) => setPreview({ type: 'source', hit })}
                 onSettings={() => navigate('settings')}
                 onLibrary={() => navigate('library')}
                 onCreated={(id) => {
@@ -325,26 +392,60 @@ export default function App() {
                 notify={notify}
               />
             </div>
-            {page === 'search' && (
-              <SearchView
-                config={config}
-                roots={roots}
-                status={status}
-                onPreview={setPreview}
-                onLibrary={() => navigate('library')}
-                onSettings={() => navigate('settings')}
-                notify={notify}
-              />
+            {searchOpened && (
+              <div className="search-route" hidden={page !== 'search'}>
+                <SearchView
+                  config={config}
+                  roots={roots}
+                  status={status}
+                  directory={searchDirectory}
+                  onDirectoryChange={setSearchDirectory}
+                  onBrowseDirectory={browseDirectory}
+                  onPreview={(hit) => setPreview({ type: 'source', hit })}
+                  onLibrary={() => navigate('library')}
+                  onSettings={() => navigate('settings')}
+                  notify={notify}
+                />
+              </div>
             )}
             {page === 'library' && (
               <LibraryView
                 roots={roots}
                 jobs={jobs}
                 status={status}
+                onBrowse={(root) =>
+                  browseDirectory({ root_id: root.id, path: '', recursive: false })
+                }
                 refresh={() => refresh()}
                 notify={notify}
               />
             )}
+            {page === 'directory' &&
+              (browsingRoot && directoryLocation ? (
+                <LibraryExplorer
+                  root={browsingRoot}
+                  path={directoryLocation.path}
+                  onNavigate={(path) => setDirectoryLocation({ rootId: browsingRoot.id, path })}
+                  onBack={() => navigate('library')}
+                  onSearch={(directory) => {
+                    setSearchDirectory(directory);
+                    navigate('search');
+                  }}
+                  onChat={(directory) => {
+                    newChat();
+                    setChatDirectory(directory);
+                  }}
+                  onDocument={(document) => setPreview({ type: 'document', document })}
+                />
+              ) : (
+                <EmptyState
+                  icon={<Database size={30} />}
+                  title="资料库已移除"
+                  action={<Button onClick={() => navigate('library')}>返回资料库</Button>}
+                >
+                  请选择一个资料库查看目录。
+                </EmptyState>
+              ))}
             {page === 'settings' && (
               <SettingsView
                 config={config}
@@ -359,7 +460,7 @@ export default function App() {
           </>
         )}
       </main>
-      {preview && <SourcePreview hit={preview} onClose={() => setPreview(null)} />}
+      {preview && <SourcePreview target={preview} onClose={() => setPreview(null)} />}
       {toast && (
         <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
           {toast.type === 'error' ? <AlertCircle size={19} /> : <CheckCircle2 size={19} />}

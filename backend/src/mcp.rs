@@ -42,6 +42,10 @@ pub struct SearchArguments {
     top_k: Option<usize>,
     #[schemars(description = "Optional source directory IDs returned by list_libraries")]
     root_ids: Option<Vec<String>>,
+    #[schemars(
+        description = "Optional directory scope. With recursive false, only files directly inside that directory are searched."
+    )]
+    directory: Option<crate::types::DirectoryScope>,
     extensions: Option<Vec<String>>,
     rerank: Option<bool>,
     embedding_model_id: Option<String>,
@@ -73,7 +77,9 @@ impl DocumentMcp {
             ["http", "https"].contains(&parsed.scheme())
                 && parsed.host().is_some()
                 && parsed.username().is_empty()
-                && parsed.password().is_none(),
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
             "服务地址必须是有效的 HTTP 或 HTTPS 地址"
         );
         let client = reqwest::Client::builder()
@@ -101,9 +107,9 @@ impl DocumentMcp {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await?;
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
         let status = response.status();
-        let value: Value = response.json().await?;
+        let value: Value = response.json().await.map_err(reqwest::Error::without_url)?;
         ensure!(
             status.is_success(),
             "{}",
@@ -132,6 +138,7 @@ impl DocumentMcp {
             mode: args.mode.unwrap_or_else(|| "keyword".into()),
             top_k: args.top_k.unwrap_or(8),
             root_ids: args.root_ids.unwrap_or_default(),
+            directory: args.directory,
             extensions: args.extensions.unwrap_or_default(),
             rerank: args.rerank.unwrap_or(false),
             embedding_model_id: args.embedding_model_id,
@@ -254,14 +261,10 @@ impl DocumentMcp {
     )]
     async fn get_index_status(&self) -> std::result::Result<CallToolResult, ErrorData> {
         let result = match &self.backend {
-            Backend::Local(state) => {
-                let engine = state.engine.clone();
-                tokio::task::spawn_blocking(move || engine.status())
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| r)
-                    .and_then(|v| Ok(serde_json::to_value(v)?))
-            }
+            Backend::Local(state) => crate::app::status(axum::extract::State(state.clone()))
+                .await
+                .map(|axum::Json(value)| value)
+                .map_err(|error| anyhow::anyhow!(error.1)),
             Backend::Remote { .. } => self.api(reqwest::Method::GET, "/api/status", None).await,
         };
         tool_result(result)
@@ -308,4 +311,27 @@ pub async fn run_stdio(server_url: String, token: Option<String>) -> Result<()> 
         .await?;
     server.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_server_urls_are_base_addresses() {
+        for address in [
+            "http://localhost:9140?token=private-value",
+            "http://localhost:9140/#fragment",
+            "http://user:private-value@localhost:9140",
+            "file:///documents",
+        ] {
+            let error = DocumentMcp::remote(address.into(), None)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(!error.contains("private-value"));
+        }
+        assert!(DocumentMcp::remote("http://localhost:9140/".into(), None).is_ok());
+        assert!(DocumentMcp::remote("https://localhost/indexer".into(), None).is_ok());
+    }
 }

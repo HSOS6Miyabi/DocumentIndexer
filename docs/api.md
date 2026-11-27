@@ -11,6 +11,7 @@
 | GET、POST | `/api/roots` | 列出或添加索引目录 |
 | PATCH、DELETE | `/api/roots/{id}` | 修改监听状态或移除目录 |
 | POST | `/api/roots/{id}/scan` | 安排内容核对 |
+| GET | `/api/roots/{id}/entries?path=&offset=0&limit=200` | 浏览资料库中的文件夹和文件 |
 | GET | `/api/jobs` | 最近的索引任务 |
 | GET | `/api/browse?path=...` | 列出服务器目录中的子文件夹 |
 | POST | `/api/search` | 经典、向量或混合检索 |
@@ -35,6 +36,14 @@
 
 响应返回目录 ID。后台索引自动开始，可通过 `/api/jobs` 与 `/api/status` 查询进度。
 
+## 浏览资料库
+
+`GET /api/roots/{id}/entries` 中的 `path` 是资料库内的相对路径，使用 `/` 分隔，空字符串表示根目录。接口返回 `root_id`、规范化后的 `path`、`parent`、`entries`、`total`、`offset` 和 `next_offset`。根目录的 `parent` 为 `null`，最后一页的 `next_offset` 为 `null`。每页默认 200 项，最大 1,000 项。
+
+每个条目包含 `name`、相对 `path`、`absolute_path`、`kind`、`document_id`、`extension`、`size` 和 `modified_at`。`kind` 为 `directory` 或 `file`，文件夹排列在文件前面，然后按名称排序。文件夹的 `size` 为 `null`；尚未索引的文件的 `document_id` 为 `null`。使用有效的文档 ID 调用正文接口即可阅读内容。
+
+浏览范围限定在指定资料库内，不跟随符号链接。绝对路径、上级目录组件和反斜线分隔符会返回参数错误。
+
 ## 搜索
 
 ```json
@@ -43,6 +52,11 @@
   "mode": "hybrid",
   "top_k": 8,
   "root_ids": [],
+  "directory": {
+    "root_id": "library-id",
+    "path": "研究/检索方案",
+    "recursive": false
+  },
   "extensions": ["md", "pdf"],
   "rerank": false,
   "embedding_model_id": null,
@@ -51,6 +65,8 @@
 ```
 
 `mode` 可选 `keyword`、`vector`、`hybrid`。`top_k` 为 1 至 50。空的目录或扩展名数组表示不按该条件过滤。未指定模型 ID 时，使用已保存的默认模型。
+
+`directory` 可省略或设为 `null`。指定时，`root_id` 表示资料库，`path` 表示相对目录；`recursive` 默认 `false`，只检索直接位于该目录中的文件。设为 `true` 后包含各级子目录。`directory`、`root_ids` 与 `extensions` 取交集；三种检索模式均在选择前若干结果之前应用目录条件。当前目录中的文件尚未索引时，搜索结果为空。
 
 响应包含 `results`、`mode`、`took_ms` 和 `warnings`。每个结果包含 `document_id`、`chunk_id`、目录 ID、路径、文件名、正文片段、分段位置，以及全文、向量、重排和最终排序分数。
 
@@ -67,6 +83,11 @@
   "model_id": "my-llm",
   "mode": "hybrid",
   "root_ids": [],
+  "directory": {
+    "root_id": "library-id",
+    "path": "研究/检索方案",
+    "recursive": false
+  },
   "rerank": false,
   "parameters": {
     "reasoning_effort": "high"
@@ -75,6 +96,8 @@
 ```
 
 `conversation_id` 为空时创建对话。对同一对话的生成请求串行处理；已有生成任务时返回 HTTP 409。
+
+`directory` 的格式与搜索接口相同，用于限定本次对话检索的文档范围，并随对话保存。继续已有对话时，省略该字段会沿用已保存的范围，显式传入 `null` 会清除范围。对话列表和详情均返回 `directory`，客户端可在打开历史时恢复范围设置。
 
 | SSE 事件 | 数据 |
 | --- | --- |
@@ -85,7 +108,13 @@
 | `done` | `{"message":{...}}`，包含保存后的回答与来源 |
 | `error` | `{"error":"错误说明"}` |
 
-客户端断开 SSE 请求后，服务会取消生成，并保存已经接收到的回答。该消息的 `interrupted` 字段为 `true`。
+客户端断开 SSE 请求或服务正常关闭时，会取消生成并保存已经接收到的回答。达到服务商输出长度限制时，保留最后收到的文字并发送说明。未完整生成的消息的 `interrupted` 字段为 `true`。
+
+## 向量生成状态
+
+`GET /api/status` 的 `embedded_chunks` 仅统计当前默认 Embedding 模型的向量；`embedding_pending` 表示尚待处理的分段数量，`embedding_running` 表示正在处理嵌入请求，`embedding_rebuilding` 表示正在清除需要重新生成的向量。模型请求失败时，`last_error` 包含错误说明。MCP 的 `get_index_status` 返回相同字段。
+
+`POST /api/embeddings/rebuild` 接受 `{}` 或 `{"model_id":"当前默认模型 ID"}`。服务取消当前嵌入请求，清除该模型的已保存向量，然后返回 `{"accepted":true}`。后台随后重新生成向量。切换所选 Embedding 模型或更改其接口配置也会立即取消旧请求。
 
 ## MCP
 

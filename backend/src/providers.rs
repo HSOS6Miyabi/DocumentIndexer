@@ -167,16 +167,14 @@ impl ProviderClient {
                 _ = tx.closed() => return Ok(()),
                 value = read_json(response) => value?,
             };
-            for event in nonstream_events(model, &value)? {
-                if tx.send(event).await.is_err() {
-                    return Ok(());
-                }
-            }
+            nonstream_events(model, &value)?
+                .send(&tx, &mut false)
+                .await?;
             return Ok(());
         }
         let mut stream = response.bytes_stream();
         let mut parser = FrameParser::new(model.protocol != "ollama");
-        let mut complete = false;
+        let mut received = false;
         let mut total = 0_usize;
         loop {
             let item = tokio::select! {
@@ -190,29 +188,23 @@ impl ProviderClient {
             total = total.saturating_add(bytes.len());
             ensure!(total <= MAX_RESPONSE_BYTES, "模型响应超过大小限制");
             for frame in parser.feed(&bytes)? {
-                let (events, done) = stream_events(&model.protocol, &frame)?;
-                complete |= done;
-                for event in events {
-                    if tx.send(event).await.is_err() {
-                        return Ok(());
-                    }
-                }
-            }
-            if complete {
-                return Ok(());
-            }
-        }
-        for frame in parser.finish()? {
-            let (events, done) = stream_events(&model.protocol, &frame)?;
-            complete |= done;
-            for event in events {
-                if tx.send(event).await.is_err() {
+                if stream_events(&model.protocol, &frame)?
+                    .send(&tx, &mut received)
+                    .await?
+                {
                     return Ok(());
                 }
             }
         }
-        ensure!(complete, "模型服务在完成回答前结束了连接");
-        Ok(())
+        for frame in parser.finish()? {
+            if stream_events(&model.protocol, &frame)?
+                .send(&tx, &mut received)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        bail!("模型服务在完成回答前结束了连接")
     }
 
     pub async fn test_model(&self, model: &ModelConfig) -> Result<Value> {
@@ -593,46 +585,164 @@ fn move_parameter(map: &mut Map<String, Value>, from: &str, to: &str) {
     }
 }
 
-fn chat_body(model: &ModelConfig, messages: &[ChatMessage], overrides: &Value) -> Result<Value> {
-    let mut body = parameters(model, overrides)?;
-    if model.protocol == "custom" {
-        return Ok(Value::Object(custom_body(
-            model,
-            body,
-            &json!({"messages": messages, "model": model.model}),
-        )?));
-    }
-    match model.protocol.as_str() {
+fn native_parameters(protocol: &str, body: &mut Map<String, Value>) -> Result<()> {
+    match protocol {
         "openai_responses" => {
-            move_parameter(&mut body, "max_tokens", "max_output_tokens");
-            move_parameter(&mut body, "max_completion_tokens", "max_output_tokens");
+            move_parameter(body, "max_completion_tokens", "max_output_tokens");
+            move_parameter(body, "max_tokens", "max_output_tokens");
             if let Some(effort) = body.remove("reasoning_effort") {
                 let reasoning = body.entry("reasoning").or_insert_with(|| json!({}));
-                reasoning
-                    .as_object_mut()
-                    .context("reasoning 必须是 JSON 对象")?
-                    .insert("effort".into(), effort);
+                if !reasoning.is_null() {
+                    reasoning
+                        .as_object_mut()
+                        .context("reasoning 必须是 JSON 对象")?
+                        .entry("effort")
+                        .or_insert(effort);
+                }
             }
-            body.insert("input".into(), json!(messages));
         }
         "anthropic" => {
-            move_parameter(&mut body, "max_output_tokens", "max_tokens");
-            move_parameter(&mut body, "max_completion_tokens", "max_tokens");
-            body.entry("max_tokens").or_insert(json!(2048));
+            move_parameter(body, "max_output_tokens", "max_tokens");
+            move_parameter(body, "max_completion_tokens", "max_tokens");
             if let Some(effort) = body.remove("reasoning_effort") {
-                if effort.as_str() == Some("none") {
-                    body.entry("thinking")
-                        .or_insert_with(|| json!({"type": "disabled"}));
+                let disabled = effort.as_str() == Some("none");
+                let thinking = if effort.is_null() {
+                    Value::Null
+                } else if disabled {
+                    json!({"type": "disabled"})
                 } else {
-                    body.entry("thinking")
-                        .or_insert_with(|| json!({"type": "adaptive"}));
-                    let output = body.entry("output_config").or_insert_with(|| json!({}));
+                    json!({"type": "adaptive"})
+                };
+                body.entry("thinking").or_insert(thinking);
+                let output = body.entry("output_config").or_insert_with(|| json!({}));
+                if !output.is_null() {
                     output
                         .as_object_mut()
                         .context("output_config 必须是 JSON 对象")?
-                        .insert("effort".into(), effort);
+                        .entry("effort")
+                        .or_insert(if disabled { Value::Null } else { effort });
                 }
             }
+        }
+        "ollama" => {
+            let options = body.remove("options").unwrap_or_else(|| json!({}));
+            let clear_options = options.is_null();
+            let mut options = if clear_options {
+                Map::new()
+            } else {
+                options
+                    .as_object()
+                    .context("options 必须是 JSON 对象")?
+                    .clone()
+            };
+            for name in [
+                "temperature",
+                "top_p",
+                "top_k",
+                "seed",
+                "repeat_penalty",
+                "num_ctx",
+                "stop",
+            ] {
+                if let Some(value) = body.remove(name) {
+                    options.entry(name).or_insert(value);
+                }
+            }
+            for name in ["max_output_tokens", "max_completion_tokens", "max_tokens"] {
+                if let Some(value) = body.remove(name) {
+                    options.entry("num_predict").or_insert(value);
+                }
+            }
+            if clear_options {
+                body.insert("options".into(), Value::Null);
+            } else if !options.is_empty() {
+                body.insert("options".into(), Value::Object(options));
+            }
+            if let Some(effort) = body.remove("reasoning_effort") {
+                let think = match effort.as_str() {
+                    Some("none") => json!(false),
+                    _ => effort,
+                };
+                body.entry("think").or_insert(think);
+            }
+        }
+        _ => {
+            move_parameter(body, "max_output_tokens", "max_completion_tokens");
+            if body.contains_key("max_completion_tokens") {
+                body.remove("max_tokens");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String, Value>> {
+    let mut saved = model
+        .parameters
+        .as_object()
+        .context("模型参数必须是 JSON 对象")?
+        .clone();
+    let mut current = overrides
+        .as_object()
+        .context("对话参数必须是 JSON 对象")?
+        .clone();
+    native_parameters(&model.protocol, &mut saved)?;
+    native_parameters(&model.protocol, &mut current)?;
+    if model.protocol == "openai_chat"
+        && (current.contains_key("max_tokens") || current.contains_key("max_completion_tokens"))
+    {
+        saved.remove("max_tokens");
+        saved.remove("max_completion_tokens");
+    }
+    for (key, value) in current {
+        if value.is_null() {
+            saved.remove(&key);
+        } else if matches!(key.as_str(), "options" | "reasoning" | "output_config") {
+            if let (Some(previous), Some(updates)) = (
+                saved.get_mut(&key).and_then(Value::as_object_mut),
+                value.as_object(),
+            ) {
+                for (name, value) in updates {
+                    if value.is_null() {
+                        previous.remove(name);
+                    } else {
+                        previous.insert(name.clone(), value.clone());
+                    }
+                }
+            } else {
+                saved.insert(key, value);
+            }
+        } else {
+            saved.insert(key, value);
+        }
+    }
+    for name in ["options", "reasoning", "output_config"] {
+        if let Some(object) = saved.get_mut(name).and_then(Value::as_object_mut) {
+            object.retain(|_, value| !value.is_null());
+            if object.is_empty() {
+                saved.remove(name);
+            }
+        }
+    }
+    saved.retain(|key, value| !CONTROL_FIELDS.contains(&key.as_str()) && !value.is_null());
+    Ok(saved)
+}
+
+fn chat_body(model: &ModelConfig, messages: &[ChatMessage], overrides: &Value) -> Result<Value> {
+    if model.protocol == "custom" {
+        return Ok(Value::Object(custom_body(
+            model,
+            parameters(model, overrides)?,
+            &json!({"messages": messages, "model": model.model}),
+        )?));
+    }
+    let mut body = chat_parameters(model, overrides)?;
+    match model.protocol.as_str() {
+        "openai_responses" => {
+            body.insert("input".into(), json!(messages));
+        }
+        "anthropic" => {
+            body.entry("max_tokens").or_insert(json!(2048));
             let system = messages
                 .iter()
                 .filter(|m| matches!(m.role.as_str(), "system" | "developer"))
@@ -652,49 +762,7 @@ fn chat_body(model: &ModelConfig, messages: &[ChatMessage], overrides: &Value) -
                 ),
             );
         }
-        "ollama" => {
-            let mut options = body
-                .remove("options")
-                .unwrap_or_else(|| json!({}))
-                .as_object()
-                .context("options 必须是 JSON 对象")?
-                .clone();
-            for name in [
-                "temperature",
-                "top_p",
-                "top_k",
-                "seed",
-                "repeat_penalty",
-                "num_ctx",
-                "stop",
-            ] {
-                if let Some(value) = body.remove(name) {
-                    options.insert(name.into(), value);
-                }
-            }
-            for name in ["max_output_tokens", "max_completion_tokens", "max_tokens"] {
-                if let Some(value) = body.remove(name) {
-                    if overrides.get(name).is_some_and(|value| !value.is_null()) {
-                        options.insert("num_predict".into(), value);
-                    } else {
-                        options.entry("num_predict").or_insert(value);
-                    }
-                }
-            }
-            if !options.is_empty() {
-                body.insert("options".into(), Value::Object(options));
-            }
-            if let Some(effort) = body.remove("reasoning_effort") {
-                let think = match effort.as_str() {
-                    Some("none") => json!(false),
-                    _ => effort,
-                };
-                body.entry("think").or_insert(think);
-            }
-            body.insert("messages".into(), json!(messages));
-        }
         _ => {
-            move_parameter(&mut body, "max_output_tokens", "max_completion_tokens");
             body.insert("messages".into(), json!(messages));
         }
     }
@@ -871,12 +939,51 @@ fn text_events(value: &Value, reasoning: bool, out: &mut Vec<ProviderEvent>) {
     }
 }
 
-fn nonstream_events(model: &ModelConfig, value: &Value) -> Result<Vec<ProviderEvent>> {
+#[derive(Default)]
+struct DecodedEvents {
+    events: Vec<ProviderEvent>,
+    done: bool,
+    error: Option<&'static str>,
+}
+
+impl DecodedEvents {
+    async fn send(self, tx: &mpsc::Sender<ProviderEvent>, received: &mut bool) -> Result<bool> {
+        for event in self.events {
+            *received = true;
+            if tx.send(event).await.is_err() {
+                return Ok(true);
+            }
+        }
+        if let Some(error) = self.error {
+            bail!(error);
+        }
+        if self.done {
+            ensure!(*received, "模型服务返回了空回答");
+        }
+        Ok(self.done)
+    }
+}
+
+fn completion_error(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some("length" | "max_tokens" | "content_filter" | "model_context_window_exceeded") => {
+            Some("模型因输出长度限制或服务策略提前结束回答")
+        }
+        Some("tool_calls" | "function_call" | "tool_use") => {
+            Some("模型返回了工具调用，请使用文本对话参数")
+        }
+        Some("pause_turn") => Some("模型暂停了回答，尚未完成生成"),
+        _ => None,
+    }
+}
+
+fn nonstream_events(model: &ModelConfig, value: &Value) -> Result<DecodedEvents> {
     ensure!(
         value.get("error").is_none_or(Value::is_null),
         "模型服务报告生成失败"
     );
     let mut out = Vec::new();
+    let mut error = None;
     match model.protocol.as_str() {
         "custom" => {
             let text = response_value(model, value)?
@@ -885,13 +992,12 @@ fn nonstream_events(model: &ModelConfig, value: &Value) -> Result<Vec<ProviderEv
             text_events(&json!(text), false, &mut out);
         }
         "openai_responses" => {
-            ensure!(
-                !matches!(
-                    value.get("status").and_then(Value::as_str),
-                    Some("failed" | "incomplete" | "cancelled")
-                ),
-                "模型服务未完成回答"
-            );
+            if matches!(
+                value.get("status").and_then(Value::as_str),
+                Some("failed" | "incomplete" | "cancelled")
+            ) {
+                error = Some("模型服务未完成回答");
+            }
             if let Some(items) = value.get("output").and_then(Value::as_array) {
                 for item in items {
                     if item.get("type").and_then(Value::as_str) == Some("reasoning") {
@@ -911,19 +1017,28 @@ fn nonstream_events(model: &ModelConfig, value: &Value) -> Result<Vec<ProviderEv
                     text_events(&item["thinking"], true, &mut out);
                 }
             }
+            error = completion_error(value.get("stop_reason").and_then(Value::as_str));
         }
         "ollama" => {
             text_events(&value["message"]["content"], false, &mut out);
             text_events(&value["message"]["thinking"], true, &mut out);
+            error = completion_error(value.get("done_reason").and_then(Value::as_str));
         }
         _ => {
             let message = &value["choices"][0]["message"];
             text_events(&message["content"], false, &mut out);
             text_events(&message["reasoning_content"], true, &mut out);
+            if message.get("reasoning_content").is_none() {
+                text_events(&message["reasoning"], true, &mut out);
+            }
+            error = completion_error(value["choices"][0]["finish_reason"].as_str());
         }
     }
-    ensure!(!out.is_empty(), "模型服务返回了空回答");
-    Ok(out)
+    Ok(DecodedEvents {
+        events: out,
+        done: true,
+        error,
+    })
 }
 
 #[derive(Debug)]
@@ -1031,12 +1146,15 @@ impl FrameParser {
     }
 }
 
-fn stream_events(protocol: &str, frame: &Frame) -> Result<(Vec<ProviderEvent>, bool)> {
+fn stream_events(protocol: &str, frame: &Frame) -> Result<DecodedEvents> {
     if frame.data.trim() == "[DONE]" {
-        return Ok((Vec::new(), true));
+        return Ok(DecodedEvents {
+            done: true,
+            ..Default::default()
+        });
     }
     if frame.data.trim().is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok(DecodedEvents::default());
     }
     let value: Value = serde_json::from_str(&frame.data)
         .map_err(|_| anyhow::anyhow!("模型服务返回无效的流式 JSON 事件"))?;
@@ -1046,6 +1164,7 @@ fn stream_events(protocol: &str, frame: &Frame) -> Result<(Vec<ProviderEvent>, b
     );
     let mut events = Vec::new();
     let mut done = false;
+    let mut error = None;
     match protocol {
         "openai_responses" => {
             let kind = value
@@ -1058,7 +1177,9 @@ fn stream_events(protocol: &str, frame: &Frame) -> Result<(Vec<ProviderEvent>, b
                     text_events(&value["delta"], true, &mut events)
                 }
                 "response.completed" => done = true,
-                "response.failed" | "response.incomplete" | "error" => bail!("模型服务未完成回答"),
+                "response.failed" | "response.incomplete" | "error" => {
+                    error = Some("模型服务未完成回答");
+                }
                 _ => {}
             }
         }
@@ -1076,6 +1197,9 @@ fn stream_events(protocol: &str, frame: &Frame) -> Result<(Vec<ProviderEvent>, b
                     text_events(&value["delta"]["text"], false, &mut events);
                     text_events(&value["delta"]["thinking"], true, &mut events);
                 }
+                "message_delta" => {
+                    error = completion_error(value["delta"]["stop_reason"].as_str());
+                }
                 "message_stop" => done = true,
                 "error" => bail!("模型服务报告生成失败"),
                 _ => {}
@@ -1085,6 +1209,9 @@ fn stream_events(protocol: &str, frame: &Frame) -> Result<(Vec<ProviderEvent>, b
             text_events(&value["message"]["content"], false, &mut events);
             text_events(&value["message"]["thinking"], true, &mut events);
             done = value.get("done").and_then(Value::as_bool) == Some(true);
+            if done {
+                error = completion_error(value.get("done_reason").and_then(Value::as_str));
+            }
         }
         _ => {
             let choice = &value["choices"][0];
@@ -1095,19 +1222,16 @@ fn stream_events(protocol: &str, frame: &Frame) -> Result<(Vec<ProviderEvent>, b
                 text_events(&delta["reasoning"], true, &mut events);
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                ensure!(
-                    !matches!(reason, "length" | "content_filter"),
-                    "模型因输出长度限制或服务策略提前结束回答"
-                );
-                ensure!(
-                    !matches!(reason, "tool_calls" | "function_call"),
-                    "模型返回了工具调用，请使用文本对话参数"
-                );
+                error = completion_error(Some(reason));
                 done = true;
             }
         }
     }
-    Ok((events, done))
+    Ok(DecodedEvents {
+        events,
+        done,
+        error,
+    })
 }
 
 #[cfg(test)]
@@ -1210,10 +1334,10 @@ mod tests {
         frames.extend(parser.finish().unwrap());
         assert_eq!(frames.len(), 2);
         assert_eq!(
-            stream_events("openai_chat", &frames[0]).unwrap().0,
+            stream_events("openai_chat", &frames[0]).unwrap().events,
             vec![ProviderEvent::Text("中文".into())]
         );
-        assert!(stream_events("openai_chat", &frames[1]).unwrap().1);
+        assert!(stream_events("openai_chat", &frames[1]).unwrap().done);
     }
 
     #[tokio::test]
@@ -1339,6 +1463,88 @@ mod tests {
         assert_eq!(body["options"]["num_predict"], 16384);
     }
 
+    #[test]
+    fn request_parameters_override_saved_native_fields_and_aliases() {
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: "读取文档".into(),
+        }];
+        let mut config = model("llm", "openai_responses", "http://localhost/chat".into());
+        config.parameters = json!({
+            "max_output_tokens": 4096,
+            "reasoning_effort": "high",
+            "reasoning": {"summary": "auto"}
+        });
+        let body = chat_body(
+            &config,
+            &messages,
+            &json!({"max_tokens": 128, "reasoning": {"effort": "low"}}),
+        )
+        .unwrap();
+        assert_eq!(body["max_output_tokens"], 128);
+        assert_eq!(
+            body["reasoning"],
+            json!({"summary": "auto", "effort": "low"})
+        );
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("max_tokens").is_none());
+
+        config.protocol = "openai_chat".into();
+        config.parameters = json!({"max_tokens": 4096});
+        let body = chat_body(&config, &messages, &json!({})).unwrap();
+        assert_eq!(body["max_tokens"], 4096);
+        let body = chat_body(&config, &messages, &json!({"max_completion_tokens": 128})).unwrap();
+        assert_eq!(body["max_completion_tokens"], 128);
+        assert!(body.get("max_tokens").is_none());
+        config.parameters = json!({"max_completion_tokens": 4096});
+        let body = chat_body(&config, &messages, &json!({"max_tokens": 256})).unwrap();
+        assert_eq!(body["max_tokens"], 256);
+        assert!(body.get("max_completion_tokens").is_none());
+
+        config.protocol = "anthropic".into();
+        config.parameters = json!({
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "output_config": {"effort": "high", "format": {"type": "json_schema"}}
+        });
+        let body = chat_body(
+            &config,
+            &messages,
+            &json!({"max_output_tokens": 128, "reasoning_effort": "none"}),
+        )
+        .unwrap();
+        assert_eq!(body["max_tokens"], 128);
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert!(body["output_config"].get("effort").is_none());
+        assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+
+        config.protocol = "ollama".into();
+        config.parameters = json!({
+            "think": true,
+            "temperature": 0.8,
+            "options": {"num_predict": 4096, "num_ctx": 8192}
+        });
+        let body = chat_body(
+            &config,
+            &messages,
+            &json!({"reasoning_effort": "none", "options": {"temperature": 0.2}, "max_tokens": 128}),
+        )
+        .unwrap();
+        assert_eq!(body["think"], false);
+        assert_eq!(
+            body["options"],
+            json!({"temperature": 0.2, "num_predict": 128, "num_ctx": 8192})
+        );
+        let body = chat_body(
+            &config,
+            &messages,
+            &json!({"options": {"num_ctx": null}, "reasoning_effort": null}),
+        )
+        .unwrap();
+        assert!(body["options"].get("num_ctx").is_none());
+        assert!(body.get("think").is_none());
+    }
+
     #[tokio::test]
     async fn custom_templates_keep_json_types() {
         async fn handler(axum::Json(body): axum::Json<Value>) -> impl IntoResponse {
@@ -1436,7 +1642,7 @@ mod tests {
 
     #[test]
     fn response_and_anthropic_events_are_decoded() {
-        let (events, done) = stream_events(
+        let decoded = stream_events(
             "openai_responses",
             &Frame {
                 event: String::new(),
@@ -1444,9 +1650,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(events, vec![ProviderEvent::Text("回答".into())]);
-        assert!(!done);
-        let (events, _) = stream_events(
+        assert_eq!(decoded.events, vec![ProviderEvent::Text("回答".into())]);
+        assert!(!decoded.done);
+        let decoded = stream_events(
             "anthropic",
             &Frame {
                 event: "content_block_delta".into(),
@@ -1454,7 +1660,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(events, vec![ProviderEvent::Reasoning("检索".into())]);
+        assert_eq!(
+            decoded.events,
+            vec![ProviderEvent::Reasoning("检索".into())]
+        );
         assert!(
             stream_events(
                 "openai_responses",
@@ -1463,7 +1672,9 @@ mod tests {
                     data: json!({"type":"response.incomplete"}).to_string()
                 }
             )
-            .is_err()
+            .unwrap()
+            .error
+            .is_some()
         );
     }
 
@@ -1593,5 +1804,96 @@ mod tests {
             Some(ProviderEvent::Text("部分回答".into()))
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn truncated_responses_preserve_returned_text_before_reporting_failure() {
+        let cases = [
+            (
+                "openai_chat",
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"部分回答\"},\"finish_reason\":\"length\"}]}\n\n",
+            ),
+            (
+                "anthropic",
+                "text/event-stream",
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"部分回答\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+            (
+                "ollama",
+                "application/x-ndjson",
+                "{\"message\":{\"content\":\"部分回答\"},\"done\":true,\"done_reason\":\"length\"}\n",
+            ),
+            (
+                "openai_responses",
+                "application/json",
+                "{\"status\":\"incomplete\",\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"部分回答\"}]}]}",
+            ),
+            (
+                "openai_chat",
+                "application/json",
+                "{\"choices\":[{\"message\":{\"content\":\"部分回答\"},\"finish_reason\":\"length\"}]}",
+            ),
+            (
+                "anthropic",
+                "application/json",
+                "{\"content\":[{\"type\":\"text\",\"text\":\"部分回答\"}],\"stop_reason\":\"max_tokens\"}",
+            ),
+        ];
+        for (protocol, content_type, body) in cases {
+            let (url, server) = serve(Router::new().route(
+                "/chat",
+                post(move || async move { ([("content-type", content_type)], body) }),
+            ))
+            .await;
+            let config = model("llm", protocol, format!("{url}/chat"));
+            let (tx, mut rx) = mpsc::channel(8);
+            let result = ProviderClient::new()
+                .unwrap()
+                .chat_stream(
+                    &config,
+                    &[ChatMessage {
+                        role: "user".into(),
+                        content: "总结文档".into(),
+                    }],
+                    &json!({}),
+                    tx,
+                )
+                .await;
+            assert!(result.is_err(), "{protocol}: {content_type}");
+            assert_eq!(
+                rx.recv().await,
+                Some(ProviderEvent::Text("部分回答".into())),
+                "{protocol}: {content_type}"
+            );
+            assert_eq!(rx.recv().await, None);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_completed_stream_is_reported() {
+        let (url, server) = serve(Router::new().route(
+            "/chat",
+            post(|| async { ([("content-type", "text/event-stream")], "data: [DONE]\n\n") }),
+        ))
+        .await;
+        let config = model("llm", "openai_chat", format!("{url}/chat"));
+        let (tx, mut rx) = mpsc::channel(1);
+        let result = ProviderClient::new()
+            .unwrap()
+            .chat_stream(
+                &config,
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "总结文档".into(),
+                }],
+                &json!({}),
+                tx,
+            )
+            .await;
+        assert!(result.unwrap_err().to_string().contains("空回答"));
+        assert_eq!(rx.recv().await, None);
+        server.abort();
     }
 }

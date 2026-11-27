@@ -1,6 +1,6 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { emptyConfig } from '../src/types';
-import type { AppConfig, ModelConfig } from '../src/types';
+import type { AppConfig, Conversation, ModelConfig } from '../src/types';
 const llm: ModelConfig = {
   id: 'llm1',
   name: '测试对话模型',
@@ -63,6 +63,8 @@ async function setup(page: Page, populated = true) {
   let roots = populated ? [root] : [];
   let lastSearch: Record<string, unknown> = {};
   let lastChat: Record<string, unknown> = {};
+  let conversations: Conversation[] = [];
+  let messageNumber = 0;
   const created: unknown[] = [];
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -75,7 +77,7 @@ async function setup(page: Page, populated = true) {
       route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
     if (path === '/api/status')
       return json({
-        version: '0.1.0',
+        version: '0.1.1',
         documents: populated ? 12 : 0,
         chunks: populated ? 48 : 0,
         embedded_chunks: populated ? 48 : 0,
@@ -120,7 +122,17 @@ async function setup(page: Page, populated = true) {
     }
     if (path.endsWith('/scan')) return json({ accepted: true });
     if (path === '/api/jobs') return json([]);
-    if (path === '/api/conversations') return json([]);
+    if (path === '/api/conversations')
+      return json(conversations.map((item) => ({ ...item, messages: [] })));
+    if (path.startsWith('/api/conversations/')) {
+      const id = path.split('/').at(-1);
+      if (method === 'DELETE') {
+        conversations = conversations.filter((item) => item.id !== id);
+        return route.fulfill({ status: 204 });
+      }
+      const conversation = conversations.find((item) => item.id === id);
+      return conversation ? json(conversation) : json({ error: '对话不存在' }, 404);
+    }
     if (path === '/api/search') {
       lastSearch = body;
       return json({ results: [hit], mode: body.mode, took_ms: 8, warnings: [] });
@@ -145,17 +157,38 @@ async function setup(page: Page, populated = true) {
       });
     if (path === '/api/chat') {
       lastChat = body;
+      let conversation = conversations.find((item) => item.id === body.conversation_id);
+      if (!conversation) {
+        conversation = {
+          id: `conversation${conversations.length + 1}`,
+          title: body.message,
+          updated_at: '2026-11-27T10:00:00Z',
+          messages: [],
+        };
+        conversations.unshift(conversation);
+      }
       const message = {
-        id: 'assistant1',
-        role: 'assistant',
+        id: `assistant${++messageNumber}`,
+        role: 'assistant' as const,
         content: '可以通过**混合检索**查找资料。[1]',
         reasoning: '',
         sources: [hit],
         created_at: '2026-11-27T10:00:00Z',
         interrupted: false,
       };
+      conversation.messages.push(
+        {
+          ...message,
+          id: `user${messageNumber}`,
+          role: 'user',
+          content: body.message,
+          sources: [],
+        },
+        message,
+      );
+      if ('directory' in body) conversation.directory = body.directory;
       const events = [
-        ['start', { conversation_id: 'conversation1' }],
+        ['start', { conversation_id: conversation.id }],
         ['sources', { results: [hit], mode: body.mode, took_ms: 8, warnings: [] }],
         ['delta', { content: message.content }],
         ['done', { message }],
@@ -187,6 +220,24 @@ async function noOverflow(page: Page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
     true,
   );
+}
+async function readableControl(control: Locator) {
+  const ratio = await control.evaluate((element) => {
+    const style = getComputedStyle(element);
+    const luminance = (color: string) =>
+      (color.match(/[\d.]+/g) || [])
+        .slice(0, 3)
+        .map(Number)
+        .map((channel) => channel / 255)
+        .map((channel) =>
+          channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4,
+        )
+        .reduce((value, channel, index) => value + channel * [0.2126, 0.7152, 0.0722][index], 0);
+    const foreground = luminance(style.color);
+    const background = luminance(style.backgroundColor);
+    return (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
+  });
+  expect(ratio).toBeGreaterThanOrEqual(4.5);
 }
 
 test('empty workspace guides setup and has no horizontal overflow', async ({ page }, info) => {
@@ -308,15 +359,20 @@ test('dark theme, MCP configuration and indexing settings fit smaller screens', 
   if (await page.getByRole('button', { name: '打开导航' }).isVisible())
     await page.getByRole('button', { name: '打开导航' }).click();
   await page.getByRole('button', { name: '切换深色模式' }).click();
+  await readableControl(page.getByRole('button', { name: /新建对话/ }));
   await page.getByRole('navigation').getByRole('button', { name: 'MCP 集成', exact: true }).click();
   await expect(page.getByRole('heading', { name: '把知识库带到其他助手' })).toBeVisible();
   await page.getByRole('button', { name: 'stdio', exact: true }).click();
   await expect(page.locator('.code-block pre')).toContainText('--server-url');
   await noOverflow(page);
   await navigate(page, '模型与设置');
+  await readableControl(page.getByRole('button', { name: '添加对话模型', exact: true }));
+  await readableControl(page.getByRole('button', { name: '添加嵌入模型', exact: true }));
+  await readableControl(page.getByRole('button', { name: '添加重排模型', exact: true }));
   await page.getByRole('tab', { name: '索引与监听' }).click();
   await expect(page.getByRole('switch', { name: '全局文件监听' })).toBeVisible();
   await page.getByRole('switch', { name: '全局文件监听' }).click();
+  await readableControl(page.getByRole('button', { name: '保存设置', exact: true }));
   await page.getByRole('button', { name: '保存设置' }).click();
   await expect(page.getByText('设置已保存', { exact: true })).toBeVisible();
   await noOverflow(page);
@@ -488,4 +544,554 @@ test('document preview pages Unicode text and preserves the current page during 
   expect(offsets).toContain(0);
   expect(offsets.filter((offset) => offset === 50000)).toHaveLength(2);
   await noOverflow(page);
+});
+
+test('search filters and results survive navigation to other workspace pages', async ({ page }) => {
+  await setup(page);
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('检索方案');
+  await page.getByLabel('资料库筛选').selectOption('root1');
+  await page.getByRole('textbox', { name: '文件类型筛选' }).fill('md');
+  await page.getByRole('spinbutton', { name: '结果数量' }).fill('12');
+  await page.getByRole('button', { name: '混合检索', exact: true }).click();
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(page.getByRole('heading', { name: hit.title })).toBeVisible();
+  await navigate(page, '模型与设置');
+  await navigate(page, '搜索文件');
+  await expect(page.getByRole('textbox', { name: '搜索内容' })).toHaveValue('检索方案');
+  await expect(page.getByLabel('资料库筛选')).toHaveValue('root1');
+  await expect(page.getByRole('textbox', { name: '文件类型筛选' })).toHaveValue('md');
+  await expect(page.getByRole('spinbutton', { name: '结果数量' })).toHaveValue('12');
+  await expect(page.getByRole('button', { name: '混合检索', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(page.getByRole('heading', { name: hit.title })).toBeVisible();
+});
+
+test('a delayed history request cannot replace a newly started conversation', async ({ page }) => {
+  await setup(page);
+  let requested = false;
+  let returned = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const conversation = {
+    id: 'history-old',
+    title: '已有对话记录',
+    updated_at: '2026-11-27T10:00:00Z',
+    messages: [],
+  };
+  await page.route('**/api/conversations', (route) => route.fulfill({ json: [conversation] }));
+  await page.route('**/api/conversations/history-old', async (route) => {
+    requested = true;
+    await gate;
+    await route.fulfill({
+      json: {
+        ...conversation,
+        messages: [
+          {
+            id: 'old-message',
+            role: 'assistant',
+            content: '之前的历史回答',
+            reasoning: '',
+            sources: [],
+            created_at: '2026-11-27T10:00:00Z',
+            interrupted: false,
+          },
+        ],
+      },
+    });
+    returned = true;
+  });
+  await page.reload();
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('button', { name: '已有对话记录', exact: true }).click();
+  await expect.poll(() => requested).toBe(true);
+  if (
+    (await page.getByRole('button', { name: '打开导航' }).isVisible()) &&
+    !(await page.locator('.sidebar').getAttribute('class'))?.includes('open')
+  )
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('button', { name: /新建对话/ }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('新的问题草稿');
+  release();
+  await expect.poll(() => returned).toBe(true);
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  await expect(page.getByRole('textbox', { name: '向资料库提问' })).toHaveValue('新的问题草稿');
+  await expect(page.getByText('之前的历史回答')).toHaveCount(0);
+});
+
+test('a removed library stays explicit until the chat scope is confirmed', async ({ page }) => {
+  const state = await setup(page);
+  await page.getByRole('button', { name: '全部资料库', exact: true }).click();
+  await page.getByRole('checkbox', { name: /研究资料/ }).check();
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '移除 研究资料' }).click();
+  await page.getByRole('button', { name: '移除资料库', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '从一个文件夹开始' })).toBeVisible();
+  await navigate(page, '文件对话');
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('总结资料');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(
+    page.getByText('所选资料库已被移除，请确认检索范围。', { exact: true }).first(),
+  ).toBeVisible();
+  expect(state.chat()).toEqual({});
+  await page
+    .locator('.scope-panel')
+    .getByRole('button', { name: '全部资料库', exact: true })
+    .click();
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().root_ids).toEqual([]);
+});
+
+test('Ollama model controls edit native thinking and generation options', async ({ page }) => {
+  const state = await setup(page);
+  state.config().models[0] = {
+    ...llm,
+    protocol: 'ollama',
+    endpoint: 'http://127.0.0.1:11434/api/chat',
+    parameters: {
+      think: false,
+      reasoning_effort: 'high',
+      options: { temperature: 0.3, top_p: 0.8, num_predict: 2048, num_ctx: 8192 },
+    },
+  };
+  await page.reload();
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  await expect(page.getByLabel('思考强度')).toHaveValue('none');
+  await expect(page.getByRole('spinbutton', { name: '模型温度' })).toHaveValue('0.3');
+  await expect(page.getByRole('spinbutton', { name: '最大输出长度' })).toHaveValue('2048');
+  await page.getByLabel('思考强度').selectOption('low');
+  await page.getByRole('spinbutton', { name: '模型温度' }).fill('0.6');
+  await page.getByRole('spinbutton', { name: '最大输出长度' }).fill('3072');
+  await page.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  expect(state.config().models[0].parameters).toEqual({
+    think: 'low',
+    options: { temperature: 0.6, top_p: 0.8, num_predict: 3072, num_ctx: 8192 },
+  });
+});
+
+test('temporary generation parameters are kept separately for each selected model', async ({
+  page,
+}) => {
+  const state = await setup(page);
+  state.config().models.push({
+    ...llm,
+    id: 'llm2',
+    name: 'Responses 对话模型',
+    protocol: 'openai_responses',
+    parameters: { reasoning: { effort: 'low', summary: 'auto' }, max_output_tokens: 4096 },
+  });
+  await page.reload();
+  await page.getByRole('button', { name: '调整生成参数' }).click();
+  await page.getByLabel('思考强度').selectOption('high');
+  await page.getByRole('spinbutton', { name: '温度', exact: true }).fill('0.2');
+  await page.getByRole('spinbutton', { name: '输出长度' }).fill('1000');
+  await page.getByLabel('对话模型').selectOption('llm2');
+  await expect(page.getByLabel('思考强度')).toHaveValue('');
+  await expect(page.getByRole('spinbutton', { name: '温度', exact: true })).toHaveValue('');
+  await page.getByRole('button', { name: '关闭参数' }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('使用第二个模型');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().model_id).toBe('llm2');
+  expect(state.chat().parameters).toEqual({});
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await page.getByLabel('对话模型').selectOption('llm1');
+  await page.getByRole('button', { name: '调整生成参数' }).click();
+  await expect(page.getByLabel('思考强度')).toHaveValue('high');
+  await expect(page.getByRole('spinbutton', { name: '输出长度' })).toHaveValue('1000');
+  await page.getByRole('button', { name: '关闭参数' }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('返回第一个模型');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().model_id).toBe('llm1');
+  expect(state.chat().parameters).toEqual({
+    reasoning_effort: 'high',
+    temperature: 0.2,
+    max_completion_tokens: 1000,
+  });
+});
+
+test('saved history reopens after a reload and follow-up questions keep the conversation id', async ({
+  page,
+}) => {
+  const state = await setup(page);
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('需要保留的研究对话');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.getByRole('button', { name: '复制回答' })).toBeVisible();
+  await page.reload();
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page
+    .locator('.history-list')
+    .getByRole('button', { name: '需要保留的研究对话', exact: true })
+    .click();
+  await expect(page.locator('.message-user')).toContainText('需要保留的研究对话');
+  await expect(page.getByRole('button', { name: '查看来源 1' })).toBeVisible();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('继续说明技术细节');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().conversation_id).toBe('conversation1');
+  await expect(page.getByRole('button', { name: '复制回答' })).toHaveCount(2);
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('button', { name: '删除对话 需要保留的研究对话' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '删除对话', exact: true }).click();
+  await expect(page.locator('.message-user')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: /从你的文件里/ })).toBeVisible();
+});
+
+test('folder creation can be retried without losing the path and watcher setting', async ({
+  page,
+}) => {
+  const state = await setup(page, false);
+  let attempts = 0;
+  await page.route('**/api/roots', async (route) => {
+    if (route.request().method() !== 'POST' || attempts++ > 0) return route.fallback();
+    return route.fulfill({ status: 503, json: { error: '目录暂时不可用，请稍后重试' } });
+  });
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '添加文件夹', exact: true }).click();
+  await page.getByRole('textbox', { name: '文件夹路径' }).fill('/documents/research');
+  await page.getByRole('textbox', { name: '资料库名称' }).fill('可重试的资料库');
+  await page.getByRole('switch', { name: '自动监听文件变更' }).click();
+  await page.getByRole('button', { name: '添加并建立索引' }).click();
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText('目录暂时不可用');
+  await expect(page.getByRole('textbox', { name: '文件夹路径' })).toHaveValue(
+    '/documents/research',
+  );
+  await expect(page.getByRole('switch', { name: '自动监听文件变更' })).toHaveAttribute(
+    'aria-checked',
+    'false',
+  );
+  await page.getByRole('button', { name: '添加并建立索引' }).click();
+  await expect(page.getByRole('heading', { name: /可重试的资料库/ })).toBeVisible();
+  expect(state.created).toHaveLength(1);
+  expect(state.created[0]).toMatchObject({
+    path: '/documents/research',
+    name: '可重试的资料库',
+    watch: false,
+  });
+});
+
+test('a deleted search scope is visible and must be replaced before submitting', async ({
+  page,
+}) => {
+  const state = await setup(page);
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('文档内容');
+  await page.getByLabel('资料库筛选').selectOption('root1');
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '移除 研究资料' }).click();
+  await page.getByRole('button', { name: '移除资料库', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '从一个文件夹开始' })).toBeVisible();
+  await navigate(page, '搜索文件');
+  await expect(page.getByLabel('资料库筛选').locator('option:checked')).toHaveText(
+    '已移除的资料库',
+  );
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('请重新选择检索范围');
+  expect(state.search()).toEqual({});
+  await page.getByLabel('资料库筛选').selectOption('');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect.poll(() => state.search().root_ids).toEqual([]);
+});
+
+test('automatic reconnection loads configuration and saved history after a startup failure', async ({
+  page,
+}) => {
+  await setup(page);
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('恢复后继续的对话');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.getByRole('button', { name: '复制回答' })).toBeVisible();
+  let unavailable = true;
+  await page.route('**/api/status', (route) =>
+    unavailable
+      ? route.fulfill({ status: 503, json: { error: '服务正在重新启动' } })
+      : route.fallback(),
+  );
+  await page.reload();
+  await expect(page.getByRole('alert')).toContainText('服务正在重新启动');
+  unavailable = false;
+  await expect(page.getByLabel('对话模型', { exact: true })).toHaveValue('llm1', {
+    timeout: 10000,
+  });
+  await expect(page.getByRole('button', { name: '混合检索', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(
+    page.locator('.history-list').getByRole('button', { name: '恢复后继续的对话', exact: true }),
+  ).toHaveCount(1);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+async function directorySetup(page: Page) {
+  const state = await setup(page);
+  const secondRoot = { ...root, id: 'root2', name: '其他资料', path: '/documents/other' };
+  await page.route('**/api/roots', (route) =>
+    route.request().method() === 'GET'
+      ? route.fulfill({ json: [root, secondRoot] })
+      : route.fallback(),
+  );
+  let failRefresh = false;
+  const requests: { path: string; offset: number }[] = [];
+  const directory = (name: string, path: string) => ({
+    name,
+    path,
+    absolute_path: `${root.path}/${path}`,
+    kind: 'directory',
+    document_id: null,
+    extension: '',
+    size: null,
+    modified_at: null,
+  });
+  const file = (name: string, path: string, id: string | null = null) => ({
+    name,
+    path,
+    absolute_path: `${root.path}/${path}`,
+    kind: 'file',
+    document_id: id,
+    extension: name.split('.').at(-1),
+    size: 120,
+    modified_at: '2026-11-27T10:00:00Z',
+  });
+  await page.route('**/api/roots/root1/entries?**', async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.searchParams.get('path') || '';
+    const offset = Number(url.searchParams.get('offset'));
+    requests.push({ path, offset });
+    expect(url.searchParams.get('limit')).toBe('200');
+    if (failRefresh) {
+      failRefresh = false;
+      return route.fulfill({ status: 503, json: { error: '目录暂时无法读取' } });
+    }
+    const entries =
+      path === ''
+        ? offset === 0
+          ? [directory('项目', '项目'), file(hit.title, hit.title, 'doc1')]
+          : [file('待索引.pdf', '待索引.pdf')]
+        : path === '项目'
+          ? [directory('子目录', '项目/子目录'), file('方案.md', '项目/方案.md', 'project-doc')]
+          : [file('详细说明.txt', '项目/子目录/详细说明.txt', 'nested-doc')];
+    return route.fulfill({
+      json: {
+        root_id: 'root1',
+        path,
+        parent: path === '' ? null : path === '项目' ? '' : '项目',
+        entries,
+        total: path === '' ? 3 : entries.length,
+        offset,
+        next_offset: path === '' && offset === 0 ? 2 : null,
+      },
+    });
+  });
+  await page.route('**/api/documents/project-doc?**', (route) =>
+    route.fulfill({
+      json: {
+        id: 'project-doc',
+        root_id: 'root1',
+        title: '方案.md',
+        path: `${root.path}/项目/方案.md`,
+        extension: 'md',
+        modified_at: '2026-11-27T10:00:00Z',
+        content: '当前目录中的技术方案正文。',
+        offset: 0,
+        total_characters: 15,
+        next_offset: null,
+      },
+    }),
+  );
+  await page.reload();
+  return {
+    ...state,
+    requests,
+    failNext: () => {
+      failRefresh = true;
+    },
+  };
+}
+async function openProjectDirectory(page: Page) {
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
+  await page.getByRole('button', { name: '打开目录 项目', exact: true }).click();
+  await expect(page.getByRole('button', { name: '查看文档 方案.md', exact: true })).toBeVisible();
+}
+
+test('library directories paginate, recover from errors, and open documents without source metadata', async ({
+  page,
+}, info) => {
+  const state = await directorySetup(page);
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '文件目录', exact: true })).toBeVisible();
+  await expect(page.getByRole('list', { name: '目录内容' }).getByRole('listitem')).toHaveCount(2);
+  await page.getByRole('button', { name: '加载更多', exact: true }).click();
+  await expect(page.getByRole('list', { name: '目录内容' }).getByRole('listitem')).toHaveCount(3);
+  await expect(
+    page.getByRole('button', { name: '查看文档 待索引.pdf', exact: true }),
+  ).toBeDisabled();
+  await expect(page.getByText('尚未索引', { exact: true })).toBeVisible();
+  await page.screenshot({
+    path: info.outputPath('directory-browser.png'),
+    fullPage: true,
+    animations: 'disabled',
+  });
+  await noOverflow(page);
+  await page.getByRole('button', { name: `查看文档 ${hit.title}`, exact: true }).click();
+  const viewer = page.getByRole('complementary', { name: '文档查看' });
+  await expect(viewer.locator('.document-content pre')).toContainText(hit.text);
+  await expect(viewer.locator('.quoted-source')).toHaveCount(0);
+  await expect(viewer.locator('.source-scores')).toHaveCount(0);
+  await expect(viewer.getByText('第 1 个片段', { exact: true })).toHaveCount(0);
+  await page.screenshot({
+    path: info.outputPath('directory-document.png'),
+    fullPage: true,
+    animations: 'disabled',
+  });
+  await noOverflow(page);
+  await viewer.getByRole('button', { name: '关闭文档查看', exact: true }).click();
+  await page.getByRole('button', { name: '打开目录 项目', exact: true }).click();
+  await page.getByRole('button', { name: '打开目录 子目录', exact: true }).click();
+  await expect(page.getByRole('navigation', { name: '目录路径' })).toContainText('项目');
+  await page.getByRole('button', { name: '上一级', exact: true }).click();
+  await expect(page.getByRole('button', { name: '查看文档 方案.md', exact: true })).toBeVisible();
+  await page
+    .getByRole('navigation', { name: '目录路径' })
+    .getByRole('button', { name: '研究资料', exact: true })
+    .click();
+  await expect(
+    page.getByRole('button', { name: `查看文档 ${hit.title}`, exact: true }),
+  ).toBeVisible();
+  state.failNext();
+  await page.getByRole('button', { name: '刷新目录', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('目录暂时无法读取');
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await expect(page.getByRole('button', { name: '打开目录 项目', exact: true })).toBeVisible();
+  expect(state.requests).toContainEqual({ path: '', offset: 2 });
+  expect(state.requests).toContainEqual({ path: '项目/子目录', offset: 0 });
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('button', { name: '切换深色模式' }).click();
+  if (await page.getByRole('button', { name: '关闭导航' }).isVisible())
+    await page.getByRole('button', { name: '关闭导航' }).click({
+      position: { x: page.viewportSize()!.width - 10, y: 10 },
+    });
+  await readableControl(page.getByRole('button', { name: '在此目录搜索', exact: true }));
+  await readableControl(page.getByRole('button', { name: '在此目录对话', exact: true }));
+  await page.screenshot({
+    path: info.outputPath('directory-dark.png'),
+    fullPage: true,
+    animations: 'disabled',
+  });
+  await noOverflow(page);
+});
+
+test('current directory search replaces another library scope and applies to every retrieval mode', async ({
+  page,
+}, info) => {
+  const state = await directorySetup(page);
+  await navigate(page, '搜索文件');
+  await page.getByLabel('资料库筛选').selectOption('root2');
+  await openProjectDirectory(page);
+  await page.getByRole('button', { name: '在此目录搜索', exact: true }).click();
+  await expect(page.getByRole('region', { name: '目录检索范围' })).toContainText('研究资料 / 项目');
+  await expect(page.getByLabel('资料库筛选')).toHaveValue('root1');
+  await expect(page.getByRole('checkbox', { name: '包含子目录', exact: true })).not.toBeChecked();
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('技术方案');
+  for (const [label, mode] of [
+    ['经典搜索', 'keyword'],
+    ['向量检索', 'vector'],
+    ['混合检索', 'hybrid'],
+  ]) {
+    await page.getByRole('button', { name: label, exact: true }).click();
+    await page.getByRole('button', { name: '搜索', exact: true }).click();
+    await expect(page.getByRole('heading', { name: hit.title })).toBeVisible();
+    expect(state.search()).toMatchObject({
+      mode,
+      root_ids: ['root1'],
+      directory: { root_id: 'root1', path: '项目', recursive: false },
+    });
+  }
+  await page.getByRole('checkbox', { name: '包含子目录', exact: true }).check();
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect
+    .poll(() => (state.search().directory as { recursive: boolean }).recursive)
+    .toBe(true);
+  await page.screenshot({
+    path: info.outputPath('directory-search.png'),
+    fullPage: true,
+    animations: 'disabled',
+  });
+  await noOverflow(page);
+  await page.getByRole('button', { name: '清除目录范围', exact: true }).click();
+  await expect(page.getByLabel('资料库筛选')).toHaveValue('');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect.poll(() => state.search().directory).toBeNull();
+  expect(state.search().root_ids).toEqual([]);
+  await openProjectDirectory(page);
+  await page.getByRole('button', { name: '在此目录搜索', exact: true }).click();
+  await page.getByLabel('资料库筛选').selectOption('root2');
+  await expect(page.getByRole('region', { name: '目录检索范围' })).toHaveCount(0);
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect.poll(() => state.search().root_ids).toEqual(['root2']);
+  expect(state.search().directory).toBeNull();
+});
+
+test('directory conversations retain their scope in history and clear it only on request', async ({
+  page,
+}, info) => {
+  const state = await directorySetup(page);
+  await page.getByRole('button', { name: '全部资料库', exact: true }).click();
+  await page.getByRole('checkbox', { name: /其他资料/ }).check();
+  await openProjectDirectory(page);
+  await page.getByRole('button', { name: '在此目录对话', exact: true }).click();
+  await expect(page.getByRole('region', { name: '目录检索范围' })).toContainText('研究资料 / 项目');
+  await expect(page.getByRole('checkbox', { name: '包含子目录', exact: true })).not.toBeChecked();
+  let count = 0;
+  for (const [label, mode] of [
+    ['经典搜索', 'keyword'],
+    ['向量检索', 'vector'],
+    ['混合检索', 'hybrid'],
+  ]) {
+    await page.getByRole('button', { name: label, exact: true }).click();
+    await page.getByRole('textbox', { name: '向资料库提问' }).fill(`目录对话 ${mode}`);
+    await page.getByRole('button', { name: '发送问题' }).click();
+    await expect(page.getByRole('button', { name: '复制回答' })).toHaveCount(++count);
+    expect(state.chat()).toMatchObject({
+      mode,
+      root_ids: ['root1'],
+      directory: { root_id: 'root1', path: '项目', recursive: false },
+    });
+  }
+  await page.getByRole('checkbox', { name: '包含子目录', exact: true }).check();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('包含子目录继续提问');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.getByRole('button', { name: '复制回答' })).toHaveCount(4);
+  expect(state.chat().directory).toMatchObject({ recursive: true });
+  await page.reload();
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page
+    .locator('.history-list')
+    .getByRole('button', { name: '目录对话 keyword', exact: true })
+    .click();
+  await expect(page.getByRole('region', { name: '目录检索范围' })).toContainText('研究资料 / 项目');
+  await expect(page.getByRole('checkbox', { name: '包含子目录', exact: true })).toBeChecked();
+  await page.screenshot({
+    path: info.outputPath('directory-conversation.png'),
+    fullPage: true,
+    animations: 'disabled',
+  });
+  await noOverflow(page);
+  await page.getByRole('button', { name: '清除目录范围', exact: true }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('明确恢复全部资料库');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().directory).toBeNull();
+  expect(state.chat().root_ids).toEqual([]);
 });

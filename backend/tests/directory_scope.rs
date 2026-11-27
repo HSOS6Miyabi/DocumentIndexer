@@ -1,0 +1,877 @@
+use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
+use document_indexer::app::{AppState, router};
+use reqwest::{Client, Response, StatusCode};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
+
+const QUERY: &str = "目录检索";
+
+#[derive(Default)]
+struct ModelRequests {
+    chats: Mutex<Vec<Value>>,
+}
+
+async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
+    let data = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let text = text.as_str().unwrap();
+            let vector = if text == QUERY || text.contains("OUTSIDE_BOOST") {
+                vec![1.0, 0.0]
+            } else {
+                vec![0.6, 0.8]
+            };
+            json!({"index":index,"embedding":vector})
+        })
+        .collect::<Vec<_>>();
+    Json(json!({"data":data}))
+}
+
+async fn chat(
+    State(requests): State<Arc<ModelRequests>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    requests.chats.lock().unwrap().push(body);
+    (
+        [("content-type", "text/event-stream")],
+        "data: {\"choices\":[{\"delta\":{\"content\":\"已检索当前范围 [1]。\"}}]}\n\ndata: [DONE]\n\n",
+    )
+}
+
+struct Library {
+    id: String,
+    path: PathBuf,
+    display_path: String,
+}
+
+struct Application {
+    state: Arc<AppState>,
+    client: Client,
+    url: String,
+    requests: Arc<ModelRequests>,
+    app_task: JoinHandle<()>,
+    model_task: JoinHandle<()>,
+    directory: TempDir,
+}
+
+impl Application {
+    async fn start() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(ModelRequests::default());
+        let model_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}", model_listener.local_addr().unwrap());
+        let models = Router::new()
+            .route("/embeddings", post(embeddings))
+            .route("/chat", post(chat))
+            .with_state(requests.clone());
+        let model_task = tokio::spawn(async move {
+            axum::serve(model_listener, models).await.unwrap();
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let url = format!("http://{address}");
+        let state = AppState::open(
+            &directory.path().join("data"),
+            None,
+            vec![address],
+            vec![url.clone()],
+        )
+        .unwrap();
+        state.start_embedding_worker();
+        let app = router(state.clone());
+        let app_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let application = Self {
+            state,
+            client,
+            url,
+            requests,
+            app_task,
+            model_task,
+            directory,
+        };
+        let mut config = application.get("/api/config").await;
+        config["models"] = json!([
+            {"id":"embedding","name":"目录测试嵌入","kind":"embedding","protocol":"openai_embeddings","model":"embedding","endpoint":format!("{model_url}/embeddings")},
+            {"id":"llm","name":"目录测试对话","kind":"llm","protocol":"openai_chat","model":"chat","endpoint":format!("{model_url}/chat")}
+        ]);
+        config["default_llm_id"] = json!("llm");
+        config["rag"]["embedding_model_id"] = json!("embedding");
+        config["rag"]["default_mode"] = json!("keyword");
+        config["rag"]["chunk_size"] = json!(4096);
+        config["rag"]["chunk_overlap"] = json!(0);
+        config["indexing"]["debounce_ms"] = json!(100);
+        config["indexing"]["poll_interval_secs"] = json!(5);
+        json_response(
+            application
+                .client
+                .put(format!("{}/api/config", application.url))
+                .json(&config)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        application
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        json_response(
+            self.client
+                .get(format!("{}{path}", self.url))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Value {
+        json_response(
+            self.client
+                .post(format!("{}{path}", self.url))
+                .json(&body)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn add_library(&self, name: &str, outside_files: usize) -> Library {
+        let path = self.directory.path().join(name);
+        for (relative, marker) in [
+            ("a.md", "ROOT_FILE"),
+            ("sub/a.md", "SUB_FILE"),
+            ("sub/deep/a.md", "DEEP_FILE"),
+            ("submarine/a.md", "PREFIX_FILE"),
+        ] {
+            write_file(
+                &path.join(relative),
+                &format!(
+                    "{QUERY} {marker} 中文🙂资料。 {}",
+                    "普通资料内容。".repeat(100)
+                ),
+            );
+        }
+        for index in 0..outside_files {
+            write_file(
+                &path.join(format!("outside/high-{index:03}.txt")),
+                &format!("OUTSIDE_BOOST {}", format!("{QUERY} ").repeat(12)),
+            );
+        }
+        let result = self
+            .post("/api/roots", json!({"path":path,"name":name,"watch":true}))
+            .await;
+        let library = Library {
+            id: result["id"].as_str().unwrap().into(),
+            path,
+            display_path: result["path"].as_str().unwrap().replace('\\', "/"),
+        };
+        let started = Instant::now();
+        loop {
+            let roots = self.get("/api/roots").await;
+            if roots.as_array().unwrap().iter().any(|root| {
+                root["id"] == library.id
+                    && root["status"] == "ready"
+                    && root["file_count"] == outside_files + 4
+            }) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "目录索引未完成：{roots}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        library
+    }
+
+    async fn wait_embeddings(&self, count: u64) {
+        let started = Instant::now();
+        loop {
+            let status = self.get("/api/status").await;
+            if status["embedded_chunks"].as_u64().unwrap() >= count {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "向量索引未完成：{status}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    async fn entries(&self, id: &str, path: &str, offset: usize, limit: usize) -> Value {
+        json_response(
+            self.client
+                .get(format!("{}/api/roots/{id}/entries", self.url))
+                .query(&[
+                    ("path", path.to_string()),
+                    ("offset", offset.to_string()),
+                    ("limit", limit.to_string()),
+                ])
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn search(&self, mode: &str, scope: Value, extra: Value) -> Value {
+        let mut request = json!({"query":QUERY,"mode":mode,"directory":scope,"top_k":50});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let response = self.post("/api/search", request).await;
+        assert!(
+            response["warnings"].as_array().unwrap().is_empty(),
+            "{mode}: {response}"
+        );
+        response
+    }
+
+    async fn mcp(&self, name: &str, arguments: Value) -> Value {
+        let value = json_response(self.client.post(format!("{}/mcp", self.url))
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+            .send().await.unwrap()).await;
+        assert!(value.get("error").is_none(), "{value}");
+        value["result"].clone()
+    }
+}
+
+impl Drop for Application {
+    fn drop(&mut self) {
+        self.state.shutdown.cancel();
+        self.app_task.abort();
+        self.model_task.abort();
+    }
+}
+
+fn write_file(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+async fn json_response(response: Response) -> Value {
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(status.is_success(), "HTTP {status}: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+fn relative_hits(result: &Value, library: &Library) -> BTreeSet<String> {
+    let prefix = format!("{}/", library.display_path.trim_end_matches('/'));
+    result["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            assert_eq!(hit["root_id"], library.id);
+            hit["path"]
+                .as_str()
+                .unwrap()
+                .replace('\\', "/")
+                .strip_prefix(&prefix)
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn expected_paths(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|path| (*path).into()).collect()
+}
+
+fn sse_events(text: &str) -> Vec<(String, Value)> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let event = block
+                .lines()
+                .find_map(|line| line.strip_prefix("event:"))?
+                .trim()
+                .to_owned();
+            let data = block
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim_start)
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some((event, serde_json::from_str(&data).unwrap()))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_filters_apply_before_ranking_in_all_search_modes() {
+    let app = Application::start().await;
+    let library = app.add_library("library", 125).await;
+    let other = app.add_library("other-library", 0).await;
+    app.wait_embeddings(133).await;
+    for mode in ["keyword", "vector", "hybrid"] {
+        let global = app
+            .search(
+                mode,
+                Value::Null,
+                json!({"top_k":1,"root_ids":[library.id]}),
+            )
+            .await;
+        assert!(
+            global["results"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("OUTSIDE_BOOST"),
+            "{mode}: {global}"
+        );
+        let direct = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"sub"}),
+                json!({"top_k":1}),
+            )
+            .await;
+        assert_eq!(
+            relative_hits(&direct, &library),
+            expected_paths(&["sub/a.md"]),
+            "{mode}"
+        );
+        let recursive = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"sub/","recursive":true}),
+                json!({}),
+            )
+            .await;
+        assert_eq!(
+            relative_hits(&recursive, &library),
+            expected_paths(&["sub/a.md", "sub/deep/a.md"]),
+            "{mode}"
+        );
+        let root = app
+            .search(mode, json!({"root_id":library.id,"path":""}), json!({}))
+            .await;
+        assert_eq!(
+            relative_hits(&root, &library),
+            expected_paths(&["a.md"]),
+            "{mode}"
+        );
+        let prefix = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"submarine","recursive":true}),
+                json!({}),
+            )
+            .await;
+        assert_eq!(
+            relative_hits(&prefix, &library),
+            expected_paths(&["submarine/a.md"]),
+            "{mode}"
+        );
+        let all_markdown = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"","recursive":true}),
+                json!({"extensions":["md"]}),
+            )
+            .await;
+        assert_eq!(
+            relative_hits(&all_markdown, &library),
+            expected_paths(&["a.md", "sub/a.md", "sub/deep/a.md", "submarine/a.md"]),
+            "{mode}"
+        );
+        let intersection = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"sub","recursive":true}),
+                json!({"root_ids":[other.id]}),
+            )
+            .await;
+        assert!(
+            intersection["results"].as_array().unwrap().is_empty(),
+            "{mode}: {intersection}"
+        );
+        let extension = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"sub","recursive":true}),
+                json!({"extensions":["txt"]}),
+            )
+            .await;
+        assert!(
+            extension["results"].as_array().unwrap().is_empty(),
+            "{mode}: {extension}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_listing_paginates_and_opens_indexed_files() {
+    let app = Application::start().await;
+    let library = app.add_library("library", 0).await;
+    fs::write(library.path.join("unindexed.bin"), [0_u8, 1, 2]).unwrap();
+    fs::create_dir(library.path.join("空目录")).unwrap();
+    for index in 0..205 {
+        write_file(
+            &library.path.join(format!("many/file-{index:03}.bin")),
+            "binary",
+        );
+    }
+    let listing = app.entries(&library.id, "", 0, 1000).await;
+    assert_eq!(listing["root_id"], library.id);
+    assert_eq!(listing["path"], "");
+    assert!(listing["parent"].is_null());
+    assert_eq!(listing["total"], 6);
+    assert!(listing["next_offset"].is_null());
+    let entries = listing["entries"].as_array().unwrap();
+    let file = entries
+        .iter()
+        .find(|entry| entry["name"] == "a.md")
+        .unwrap();
+    assert_eq!(file["kind"], "file");
+    assert_eq!(file["path"], "a.md");
+    assert_eq!(file["extension"], "md");
+    assert_eq!(
+        file["size"].as_u64().unwrap(),
+        fs::metadata(library.path.join("a.md")).unwrap().len()
+    );
+    assert!(Path::new(file["absolute_path"].as_str().unwrap()).is_file());
+    chrono::DateTime::parse_from_rfc3339(file["modified_at"].as_str().unwrap()).unwrap();
+    let document = app
+        .get(&format!(
+            "/api/documents/{}",
+            file["document_id"].as_str().unwrap()
+        ))
+        .await;
+    assert!(
+        document["content"]
+            .as_str()
+            .unwrap()
+            .contains("ROOT_FILE 中文🙂资料")
+    );
+    let unindexed = entries
+        .iter()
+        .find(|entry| entry["name"] == "unindexed.bin")
+        .unwrap();
+    assert!(unindexed["document_id"].is_null());
+    assert_eq!(unindexed["size"], 3);
+    let empty = entries
+        .iter()
+        .find(|entry| entry["name"] == "空目录")
+        .unwrap();
+    assert_eq!(empty["kind"], "directory");
+    assert!(empty["document_id"].is_null());
+    assert!(empty["size"].is_null());
+    let sub = app.entries(&library.id, "sub/", 0, 1).await;
+    assert_eq!(sub["path"], "sub");
+    assert_eq!(sub["parent"], "");
+    assert_eq!(sub["total"], 2);
+    assert_eq!(sub["entries"][0]["kind"], "directory");
+    assert_eq!(sub["next_offset"], 1);
+    let second = app.entries(&library.id, "sub", 1, 1).await;
+    assert_eq!(second["entries"][0]["path"], "sub/a.md");
+    assert!(second["entries"][0]["document_id"].is_string());
+    assert!(second["next_offset"].is_null());
+    assert_eq!(
+        app.entries(&library.id, "sub/deep", 0, 200).await["parent"],
+        "sub"
+    );
+    let first = json_response(
+        app.client
+            .get(format!("{}/api/roots/{}/entries", app.url, library.id))
+            .query(&[("path", "many")])
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(first["entries"].as_array().unwrap().len(), 200);
+    assert_eq!(first["total"], 205);
+    assert_eq!(first["next_offset"], 200);
+    let last = app.entries(&library.id, "many", 200, 200).await;
+    assert_eq!(last["entries"].as_array().unwrap().len(), 5);
+    assert!(last["next_offset"].is_null());
+    let names = first["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(last["entries"].as_array().unwrap())
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(names.len(), 205);
+    assert!(
+        app.entries(&library.id, "many", 500, 200).await["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let parent = app
+        .post(
+            "/api/roots",
+            json!({"path":app.directory.path(),"watch":false}),
+        )
+        .await;
+    let parent = app
+        .entries(parent["id"].as_str().unwrap(), "", 0, 1000)
+        .await;
+    assert!(
+        parent["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["name"] != "data")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_history_and_mcp_keep_the_selected_directory_scope() {
+    let app = Application::start().await;
+    let library = app.add_library("library", 0).await;
+    app.wait_embeddings(4).await;
+    for mode in ["keyword", "vector", "hybrid"] {
+        let result = app
+            .mcp(
+                "search_documents",
+                json!({"query":QUERY,"mode":mode,"directory":{"root_id":library.id,"path":"sub"}}),
+            )
+            .await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(
+            relative_hits(&result["structuredContent"], &library),
+            expected_paths(&["sub/a.md"])
+        );
+        let result = app.mcp("search_documents", json!({"query":QUERY,"mode":mode,"directory":{"root_id":library.id,"path":"sub","recursive":true}})).await;
+        assert_eq!(
+            relative_hits(&result["structuredContent"], &library),
+            expected_paths(&["sub/a.md", "sub/deep/a.md"])
+        );
+    }
+    let scope = json!({"root_id":library.id,"path":"sub","recursive":false});
+    let response = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"message":QUERY,"mode":"hybrid","directory":scope}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().all(|(name, _)| name != "error"), "{events:?}");
+    let id = events.iter().find(|(name, _)| name == "start").unwrap().1["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sources = &events.iter().find(|(name, _)| name == "sources").unwrap().1;
+    assert_eq!(
+        relative_hits(sources, &library),
+        expected_paths(&["sub/a.md"])
+    );
+    assert_eq!(
+        app.get(&format!("/api/conversations/{id}")).await["directory"],
+        scope
+    );
+    let conversations = app.get("/api/conversations").await;
+    assert_eq!(
+        conversations
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|conversation| conversation["id"] == id)
+            .unwrap()["directory"],
+        scope
+    );
+    let response = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"conversation_id":id,"message":"继续说明","mode":"keyword"}))
+        .send()
+        .await
+        .unwrap();
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().all(|(name, _)| name != "error"), "{events:?}");
+    let sources = &events.iter().find(|(name, _)| name == "sources").unwrap().1;
+    assert_eq!(
+        relative_hits(sources, &library),
+        expected_paths(&["sub/a.md"])
+    );
+    assert_eq!(
+        app.get(&format!("/api/conversations/{id}")).await["directory"],
+        scope
+    );
+    {
+        let requests = app.requests.chats.lock().unwrap();
+        for request in requests.iter() {
+            let prompt = request["messages"][0]["content"].as_str().unwrap();
+            assert!(prompt.contains("SUB_FILE"));
+            for excluded in ["ROOT_FILE", "DEEP_FILE", "PREFIX_FILE"] {
+                assert!(!prompt.contains(excluded));
+            }
+        }
+    }
+    let response = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"conversation_id":id,"message":QUERY,"mode":"keyword","directory":null}))
+        .send()
+        .await
+        .unwrap();
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().all(|(name, _)| name != "error"), "{events:?}");
+    let sources = &events.iter().find(|(name, _)| name == "sources").unwrap().1;
+    assert_eq!(
+        relative_hits(sources, &library),
+        expected_paths(&["a.md", "sub/a.md", "sub/deep/a.md", "submarine/a.md"])
+    );
+    assert!(app.get(&format!("/api/conversations/{id}")).await["directory"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_validation_and_renames_preserve_scope_boundaries() {
+    let app = Application::start().await;
+    let library = app.add_library("library", 0).await;
+    app.wait_embeddings(4).await;
+    for path in [
+        "/tmp",
+        "..",
+        "sub/../submarine",
+        "sub//deep",
+        ".",
+        "sub/./deep",
+        "sub\\deep",
+        "sub\0deep",
+    ] {
+        let browse = app
+            .client
+            .get(format!("{}/api/roots/{}/entries", app.url, library.id))
+            .query(&[("path", path)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browse.status(), StatusCode::BAD_REQUEST, "{path:?}");
+        let search = app
+            .client
+            .post(format!("{}/api/search", app.url))
+            .json(&json!({"query":QUERY,"directory":{"root_id":library.id,"path":path}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(search.status(), StatusCode::BAD_REQUEST, "{path:?}");
+    }
+    for query in [
+        json!({"path":"a.md"}),
+        json!({"path":"missing"}),
+        json!({"limit":0}),
+        json!({"limit":1001}),
+        json!({"offset":-1}),
+    ] {
+        let response = app
+            .client
+            .get(format!("{}/api/roots/{}/entries", app.url, library.id))
+            .query(&query)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
+    let missing = app
+        .client
+        .get(format!("{}/api/roots/missing-root/entries", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let missing = app
+        .client
+        .post(format!("{}/api/search", app.url))
+        .json(&json!({"query":QUERY,"directory":{"root_id":"missing-root","path":""}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let invalid_chat = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"message":QUERY,"directory":{"root_id":library.id,"path":".."}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_chat.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        app.get("/api/conversations")
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let invalid_mcp = app
+        .mcp(
+            "search_documents",
+            json!({"query":QUERY,"directory":{"root_id":library.id,"path":".."}}),
+        )
+        .await;
+    assert_eq!(invalid_mcp["isError"], true);
+    #[cfg(unix)]
+    {
+        let outside = app.directory.path().join("outside-root");
+        write_file(&outside.join("secret.md"), "目录外部资料");
+        std::os::unix::fs::symlink(&outside, library.path.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), library.path.join("alias.md"))
+            .unwrap();
+        let entries = app.entries(&library.id, "", 0, 1000).await;
+        assert!(
+            entries["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["name"] != "escape" && entry["name"] != "alias.md")
+        );
+        let response = app
+            .client
+            .get(format!("{}/api/roots/{}/entries", app.url, library.id))
+            .query(&[("path", "escape")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let before = app
+        .search(
+            "keyword",
+            json!({"root_id":library.id,"path":"sub"}),
+            json!({}),
+        )
+        .await;
+    let old_document = before["results"][0]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::rename(
+        library.path.join("sub/a.md"),
+        library.path.join("sub/renamed.md"),
+    )
+    .unwrap();
+    let started = Instant::now();
+    loop {
+        let result = app
+            .search(
+                "keyword",
+                json!({"root_id":library.id,"path":"sub"}),
+                json!({}),
+            )
+            .await;
+        if relative_hits(&result, &library) == expected_paths(&["sub/renamed.md"]) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "文件重命名未更新：{result}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let removed = app
+        .client
+        .get(format!("{}/api/documents/{old_document}", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::NOT_FOUND);
+    fs::rename(library.path.join("sub"), library.path.join("renamed")).unwrap();
+    let started = Instant::now();
+    loop {
+        let result = app
+            .search(
+                "keyword",
+                json!({"root_id":library.id,"path":"renamed","recursive":true}),
+                json!({}),
+            )
+            .await;
+        if relative_hits(&result, &library)
+            == expected_paths(&["renamed/renamed.md", "renamed/deep/a.md"])
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "目录重命名未更新：{result}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    app.wait_embeddings(4).await;
+    for mode in ["keyword", "vector", "hybrid"] {
+        let old = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"sub","recursive":true}),
+                json!({}),
+            )
+            .await;
+        assert!(old["results"].as_array().unwrap().is_empty());
+        let current = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"renamed"}),
+                json!({}),
+            )
+            .await;
+        assert_eq!(
+            relative_hits(&current, &library),
+            expected_paths(&["renamed/renamed.md"])
+        );
+        let prefix = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"submarine"}),
+                json!({}),
+            )
+            .await;
+        assert_eq!(
+            relative_hits(&prefix, &library),
+            expected_paths(&["submarine/a.md"])
+        );
+    }
+    let entries = app.entries(&library.id, "renamed", 0, 1000).await;
+    assert!(
+        entries["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "renamed/renamed.md" && entry["document_id"].is_string())
+    );
+    fs::rename(&library.path, app.directory.path().join("offline-library")).unwrap();
+    for mode in ["keyword", "vector", "hybrid"] {
+        let saved = app
+            .search(
+                mode,
+                json!({"root_id":library.id,"path":"renamed","recursive":true}),
+                json!({}),
+            )
+            .await;
+        assert_eq!(
+            relative_hits(&saved, &library),
+            expected_paths(&["renamed/renamed.md", "renamed/deep/a.md"])
+        );
+    }
+    let offline = app
+        .client
+        .get(format!("{}/api/roots/{}/entries", app.url, library.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline.status(), StatusCode::BAD_REQUEST);
+}

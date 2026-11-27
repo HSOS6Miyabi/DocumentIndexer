@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { chromium, expect } from '@playwright/test';
 
 const frontend = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repository = resolve(frontend, '..');
+const containerImage = process.env.DOCUMENT_INDEXER_CONTAINER_IMAGE;
+const containerName = `document-indexer-live-${randomUUID()}`;
+const volumeName = `${containerName}-data`;
+const accessToken = randomUUID();
+const runCommand = promisify(execFile);
 const executable =
   process.env.DOCUMENT_INDEXER_BINARY ||
   join(
@@ -33,6 +40,16 @@ await writeFile(
   join(folder, '模型配置.md'),
   '# 模型配置\n\nLLM、Embedding 与 Reranker 分别配置接口地址、模型标识和密钥。对话中可以选择模型与思考强度。资料来源可以点击预览，生成过程可以停止。\n',
 );
+await mkdir(join(folder, '研发', '归档'), { recursive: true });
+await mkdir(join(folder, '研发备份'));
+for (const [path, content] of [
+  [['研发', '当前目录.md'], '# 当前目录资料\n\n青竹星河：当前目录中的项目方案。'],
+  [['研发', '归档', '子目录.md'], '# 子目录资料\n\n青竹星河：归档目录中的历史方案。'],
+  [['研发备份', '相邻目录.md'], '# 相邻目录资料\n\n青竹星河：独立备份目录中的方案。'],
+]) {
+  await writeFile(join(folder, ...path), content);
+}
+const documentCount = 6;
 
 const terms = ['中文', '全文', '向量', '混合', '监听', '目录', '模型', '资料'];
 const embed = (text) => [1, ...terms.map((term) => (text.includes(term) ? 1 : 0))];
@@ -87,18 +104,10 @@ const providerUrl = `http://127.0.0.1:${provider.address().port}`;
 const backendEnvironment = { ...process.env };
 delete backendEnvironment.DOCUMENT_INDEXER_TOKEN;
 backendEnvironment.RUST_LOG = 'document_indexer=info';
-const backend = spawn(
-  executable,
-  ['serve', '--listen', '127.0.0.1:0', '--data-dir', join(temporary, 'data')],
-  { stdio: ['ignore', 'pipe', 'pipe'], env: backendEnvironment },
-);
+if (accessToken) backendEnvironment.DOCUMENT_INDEXER_TOKEN = accessToken;
+let backend;
 let logs = '';
-backend.stderr.on('data', (chunk) => {
-  logs += chunk.toString();
-});
-backend.stdout.on('data', (chunk) => {
-  logs += chunk.toString();
-});
+let processError;
 let browser;
 const screenshots =
   process.env.DOCUMENT_INDEXER_SCREENSHOTS || join(frontend, 'test-results', 'live-application');
@@ -119,12 +128,98 @@ async function eventually(callback, timeout = 20000) {
   throw error || new Error(`Timed out waiting for application. ${logs}`);
 }
 
+async function startBackend() {
+  logs = '';
+  processError = undefined;
+  const command = containerImage ? 'docker' : executable;
+  const args = containerImage
+    ? [
+        'run',
+        '--rm',
+        '--name',
+        containerName,
+        '--network',
+        'host',
+        '-e',
+        'DOCUMENT_INDEXER_TOKEN',
+        '-e',
+        'RUST_LOG',
+        '--mount',
+        `type=volume,source=${volumeName},target=/home/indexer/data`,
+        '--mount',
+        `type=bind,source=${folder},target=/documents,readonly`,
+        containerImage,
+      ]
+    : ['serve', '--listen', '127.0.0.1:0', '--data-dir', join(temporary, 'data')];
+  backend = spawn(command, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: backendEnvironment,
+  });
+  backend.on('error', (error) => {
+    processError = error;
+  });
+  for (const output of [backend.stderr, backend.stdout]) {
+    output.on('data', (chunk) => {
+      logs += chunk.toString();
+    });
+  }
+  return eventually(() => {
+    if (processError) throw processError;
+    if (backend.exitCode !== null) {
+      throw new Error(`Application exited with ${backend.exitCode}. ${logs}`);
+    }
+    return logs.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+  });
+}
+
+async function stopBackend() {
+  if (!backend) return;
+  const stopped =
+    backend.exitCode === null && backend.signalCode === null
+      ? once(backend, 'exit').catch(() => {})
+      : Promise.resolve();
+  if (containerImage) {
+    await runCommand('docker', ['stop', '--time', '10', containerName], { timeout: 15000 }).catch(
+      () => {},
+    );
+  } else if (backend.exitCode === null) {
+    backend.kill('SIGTERM');
+  }
+  await Promise.race([stopped, new Promise((done) => setTimeout(done, 5000))]);
+  if (backend.exitCode === null && backend.signalCode === null && !processError) {
+    backend.kill('SIGKILL');
+    await Promise.race([
+      stopped,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Application process did not exit')), 5000),
+      ),
+    ]);
+  }
+  if (containerImage) {
+    await runCommand('docker', ['rm', '--force', containerName], { timeout: 15000 }).catch(
+      () => {},
+    );
+  }
+  backend = undefined;
+}
+
 try {
-  const url = await eventually(() => logs.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]);
+  if (containerImage) {
+    assert.equal(
+      process.platform,
+      'linux',
+      'Container application tests use Linux host networking',
+    );
+    await runCommand('docker', ['volume', 'create', volumeName]);
+  }
+  let url = await startBackend();
   async function api(path, body, method = body ? 'POST' : 'GET') {
     const response = await fetch(`${url}/api${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      },
       body: body ? JSON.stringify(body) : undefined,
     });
     assert.equal(response.ok, true, `${path}: ${await response.clone().text()}`);
@@ -151,6 +246,7 @@ try {
   config.default_llm_id = 'chat';
   config.rag.embedding_model_id = 'embedding';
   config.rag.reranker_model_id = 'reranker';
+  config.rag.top_k = 3;
   await api('/config', config, 'PUT');
   browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
@@ -158,19 +254,80 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, locale: 'zh-CN' });
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
-  await page.goto(url);
+  async function openApplication() {
+    await page.goto(url);
+    if (!(await page.evaluate(() => sessionStorage.getItem('document-indexer-token')))) {
+      await expect(page.getByRole('dialog', { name: '连接认证', exact: true })).toBeVisible();
+      await page.getByLabel('服务访问令牌', { exact: true }).fill(accessToken);
+      await page.getByRole('button', { name: '保存并连接', exact: true }).click();
+    }
+  }
+  const unauthorized = await fetch(`${url}/api/status`);
+  assert.equal(unauthorized.status, 401);
+  await openApplication();
   await page.getByRole('navigation').getByRole('button', { name: '资料库', exact: true }).click();
   await page.getByRole('button', { name: '添加文件夹', exact: true }).click();
-  await page.getByRole('textbox', { name: '文件夹路径' }).fill(folder);
+  await page
+    .getByRole('textbox', { name: '文件夹路径' })
+    .fill(containerImage ? '/documents' : folder);
   await page.getByRole('textbox', { name: '资料库名称' }).fill('项目资料');
   await page.getByRole('button', { name: '添加并建立索引' }).click();
   await eventually(async () => {
     const status = await api('/status');
-    return status.documents === 3 && status.embedded_chunks === 3;
+    return status.documents === documentCount && status.embedded_chunks === documentCount;
   });
   const dismissNotification = page.getByRole('button', { name: '关闭通知' });
   if (await dismissNotification.isVisible()) await dismissNotification.click();
+  await page.getByRole('button', { name: '浏览目录 项目资料', exact: true }).click();
+  await page.getByRole('button', { name: '打开目录 研发', exact: true }).click();
+  await page.getByRole('button', { name: '查看文档 当前目录.md', exact: true }).click();
+  const documentViewer = page.getByRole('complementary', { name: '文档查看', exact: true });
+  await expect(documentViewer).toBeVisible();
+  await expect(
+    documentViewer.getByText('青竹星河：当前目录中的项目方案。', { exact: false }),
+  ).toBeVisible();
+  await page.screenshot({ path: join(screenshots, 'directory.png'), fullPage: true });
+  await page.getByRole('button', { name: '关闭文档查看', exact: true }).click();
+  await page.getByRole('button', { name: '在此目录搜索', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: '包含子目录', exact: true })).not.toBeChecked();
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('青竹星河');
+  for (const name of ['经典搜索', '向量检索', '混合检索']) {
+    await page.getByRole('button', { name, exact: true }).click();
+    await page.getByRole('button', { name: '搜索', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '当前目录.md', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '子目录.md', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: '相邻目录.md', exact: true })).toHaveCount(0);
+  }
+  await page.getByRole('checkbox', { name: '包含子目录', exact: true }).check();
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '子目录.md', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '相邻目录.md', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '浏览目录', exact: true }).click();
+  await page.getByRole('button', { name: '在此目录对话', exact: true }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('青竹星河的当前目录方案是什么？');
+  const scopedRequest = page.waitForRequest(
+    (request) => request.url().endsWith('/api/chat') && request.method() === 'POST',
+  );
+  await page.getByRole('button', { name: '发送问题' }).click();
+  assert.equal((await scopedRequest).postDataJSON().directory.path, '研发');
+  await expect(
+    page.getByText('资料库支持三种检索方式，可根据问题选择。', { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: '停止生成' })).toHaveCount(0);
+  const scopedConversation = await eventually(async () => {
+    const conversations = await api('/conversations');
+    const conversation =
+      conversations.length && (await api(`/conversations/${conversations[0].id}`));
+    return conversation?.messages.at(-1)?.role === 'assistant' ? conversation : undefined;
+  });
+  assert.equal(scopedConversation.directory.path, '研发');
+  assert.equal(scopedConversation.directory.recursive, false);
+  assert.equal(scopedConversation.messages.at(-1).sources.length, 1);
+  assert.equal(scopedConversation.messages.at(-1).sources[0].title, '当前目录.md');
+  await page.getByRole('button', { name: '清除目录范围', exact: true }).click();
+  await page.getByRole('button', { name: /^新建对话/ }).click();
   await page.getByRole('navigation').getByRole('button', { name: '搜索文件', exact: true }).click();
+  await page.getByRole('button', { name: '清除目录范围', exact: true }).click();
   await page.getByRole('textbox', { name: '搜索内容' }).fill('中文全文检索');
   for (const name of ['经典搜索', '向量检索', '混合检索']) {
     await page.getByRole('button', { name, exact: true }).click();
@@ -220,6 +377,11 @@ try {
     deviceScaleFactor: 1,
     locale: 'zh-CN',
   });
+  if (accessToken) {
+    await mobile.addInitScript((token) => {
+      sessionStorage.setItem('document-indexer-token', token);
+    }, accessToken);
+  }
   await mobile.goto(url);
   await expect(mobile.getByRole('textbox', { name: '向资料库提问' })).toBeVisible();
   assert.equal(
@@ -228,13 +390,49 @@ try {
   );
   await mobile.screenshot({ path: join(screenshots, 'mobile.png'), fullPage: true });
   assert.deepEqual(pageErrors, []);
+  const beforeRestart = await eventually(async () => {
+    const status = await api('/status');
+    return status.embedded_chunks === documentCount ? status : undefined;
+  });
+  const savedConversations = await api('/conversations');
+  await stopBackend();
+  url = await startBackend();
+  await eventually(async () => {
+    const status = await api('/status');
+    return (
+      status.documents === beforeRestart.documents &&
+      status.embedded_chunks === beforeRestart.embedded_chunks
+    );
+  });
+  assert.equal((await api('/config')).default_llm_id, 'chat');
+  assert.deepEqual(
+    (await api('/conversations')).map((conversation) => conversation.id),
+    savedConversations.map((conversation) => conversation.id),
+  );
+  assert.equal(
+    (await api('/search', { query: '银杏山谷', mode: 'keyword', top_k: 5 })).results.length,
+    1,
+  );
+  assert.ok(
+    (await api('/search', { query: '中文全文检索', mode: 'vector', top_k: 5 })).results.length > 0,
+  );
+  await openApplication();
+  await page.getByRole('button', { name: scopedConversation.title, exact: true }).click();
+  await expect(page.getByRole('region', { name: '目录检索范围' })).toContainText('研发');
+  await expect(page.getByRole('checkbox', { name: '包含子目录', exact: true })).not.toBeChecked();
   console.log(
     JSON.stringify(
       {
         ok: true,
+        runtime: containerImage ? 'container' : 'native',
         checks: [
           'embedded UI',
+          'authenticated browser connection',
           'directory creation',
+          'directory browsing and document viewer',
+          'current-directory search in all three modes',
+          'recursive directory scope and sibling exclusion',
+          'directory-scoped RAG and saved conversation scope',
           'Chinese keyword search',
           'vector search',
           'hybrid search',
@@ -243,6 +441,8 @@ try {
           'native file change',
           'dark theme',
           'mobile layout',
+          'restart with persisted configuration, conversations, documents and vectors',
+          ...(containerImage ? ['read-only document mount'] : []),
         ],
         screenshots,
       },
@@ -252,9 +452,12 @@ try {
   );
 } finally {
   if (browser) await browser.close();
-  backend.kill('SIGTERM');
-  await Promise.race([once(backend, 'exit'), new Promise((done) => setTimeout(done, 5000))]);
-  if (backend.exitCode === null) backend.kill('SIGKILL');
+  await stopBackend();
+  if (containerImage) {
+    await runCommand('docker', ['volume', 'rm', '--force', volumeName], { timeout: 15000 }).catch(
+      () => {},
+    );
+  }
   provider.closeAllConnections();
   await new Promise((done) => provider.close(done));
   await rm(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

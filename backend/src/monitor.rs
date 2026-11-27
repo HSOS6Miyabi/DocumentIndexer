@@ -1,4 +1,7 @@
-use crate::{core::Engine, types::AppConfig};
+use crate::{
+    core::Engine,
+    types::{AppConfig, SourceRoot},
+};
 use anyhow::{Result, anyhow};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::{
@@ -58,6 +61,12 @@ struct Pending {
     due: Instant,
 }
 
+struct WatchState {
+    watcher: Option<notify::RecommendedWatcher>,
+    registered: HashMap<PathBuf, RecursiveMode>,
+    next_refresh: Instant,
+}
+
 pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Result<MonitorHandle> {
     let (tx, rx) = mpsc::sync_channel::<Command>(512);
     let stop = Arc::new(AtomicBool::new(false));
@@ -68,7 +77,7 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
     let worker = thread::Builder::new()
         .name("document-indexer-watch".into())
         .spawn(move || {
-            let mut watcher = notify::recommended_watcher(
+            let watcher = notify::recommended_watcher(
                 move |event: notify::Result<notify::Event>| match event {
                     Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
                         if event.need_rescan() || event.paths.len() > 256 {
@@ -88,19 +97,44 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                 },
             )
             .ok();
-            let mut registered = HashMap::<PathBuf, RecursiveMode>::new();
+            let mut watches = WatchState {
+                watcher,
+                registered: HashMap::new(),
+                next_refresh: Instant::now(),
+            };
             let mut pending = HashMap::<String, Pending>::new();
             let mut known = HashSet::<String>::new();
+            let mut enabled = HashSet::<String>::new();
+            let mut reachable = HashSet::<String>::new();
+            let mut last_full = HashMap::<String, Instant>::new();
             let mut roots = Vec::new();
-            let mut next_refresh = Instant::now();
-            let mut next_poll = Instant::now();
             while !worker_stop.load(Ordering::Acquire) {
                 let settings = match config.read() {
                     Ok(value) => value.clone(),
                     Err(_) => break,
                 };
+                for command in rx.try_iter().take(64) {
+                    handle_command(
+                        command,
+                        &engine,
+                        &settings,
+                        &roots,
+                        &mut pending,
+                        &mut watches,
+                    );
+                }
                 let now = Instant::now();
-                if now >= next_refresh {
+                let overflowed = overflow.swap(false, Ordering::AcqRel);
+                if overflowed {
+                    if let Some(watcher) = watches.watcher.as_mut() {
+                        for path in watches.registered.keys() {
+                            let _ = watcher.unwatch(path);
+                        }
+                    }
+                    watches.registered.clear();
+                    watches.next_refresh = now;
+                }
+                if now >= watches.next_refresh {
                     match engine.list_roots() {
                         Ok(current) => roots = current,
                         Err(error) => {
@@ -110,16 +144,27 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                     let active: HashSet<String> = roots.iter().map(|r| r.id.clone()).collect();
                     pending.retain(|id, _| active.contains(id));
                     known.retain(|id| active.contains(id));
+                    last_full.retain(|id, _| active.contains(id));
                     for root in &roots {
                         if known.insert(root.id.clone()) {
                             enqueue(&mut pending, &root.id, None, false, Duration::ZERO);
                         }
                     }
                     let mut desired = HashMap::<PathBuf, RecursiveMode>::new();
+                    let mut current_enabled = HashSet::new();
+                    let mut current_reachable = HashSet::new();
                     if settings.indexing.watch_enabled {
                         for root in roots.iter().filter(|r| r.watch) {
+                            current_enabled.insert(root.id.clone());
                             let path = PathBuf::from(&root.path);
-                            if path.is_dir() {
+                            let available = path.is_dir();
+                            if !enabled.contains(&root.id)
+                                || available != reachable.contains(&root.id)
+                            {
+                                enqueue(&mut pending, &root.id, None, false, Duration::ZERO);
+                            }
+                            if available {
+                                current_reachable.insert(root.id.clone());
                                 desired.insert(path.clone(), RecursiveMode::Recursive);
                             }
                             if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
@@ -129,19 +174,22 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                             }
                         }
                     }
-                    if let Some(watcher) = watcher.as_mut() {
-                        let stale: Vec<PathBuf> = registered
+                    enabled = current_enabled;
+                    reachable = current_reachable;
+                    if let Some(watcher) = watches.watcher.as_mut() {
+                        let stale: Vec<PathBuf> = watches
+                            .registered
                             .iter()
                             .filter(|(path, mode)| desired.get(*path) != Some(*mode))
                             .map(|(path, _)| path.clone())
                             .collect();
                         for path in stale {
                             let _ = watcher.unwatch(&path);
-                            registered.remove(&path);
+                            watches.registered.remove(&path);
                         }
                         for (path, mode) in desired {
                             if let std::collections::hash_map::Entry::Vacant(entry) =
-                                registered.entry(path.clone())
+                                watches.registered.entry(path.clone())
                             {
                                 match watcher.watch(&path, mode) {
                                     Ok(()) => {
@@ -159,20 +207,11 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                         settings.indexing.watch_enabled && roots.iter().any(|r| r.watch),
                         Ordering::Release,
                     );
-                    next_refresh = now + Duration::from_millis(500);
+                    watches.next_refresh = Instant::now() + Duration::from_millis(500);
                 }
-                if now >= next_poll || overflow.swap(false, Ordering::AcqRel) {
-                    if settings.indexing.watch_enabled {
-                        for root in roots.iter().filter(|r| r.watch) {
-                            enqueue(&mut pending, &root.id, None, false, Duration::ZERO);
-                        }
-                    }
-                    next_poll = now
-                        + Duration::from_secs(
-                            settings.indexing.poll_interval_secs.clamp(1, 86_400),
-                        );
-                }
+                enqueue_periodic(&mut pending, &roots, &settings, &last_full, now, overflowed);
                 engine.queue_depth.store(pending.len(), Ordering::Release);
+                let now = Instant::now();
                 let due = pending
                     .iter()
                     .filter(|(_, p)| p.due <= now)
@@ -180,6 +219,7 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                     .map(|(id, _)| id.clone());
                 if let Some(id) = due {
                     if let Some(job) = pending.remove(&id) {
+                        let full = job.paths.is_none();
                         let result = match job.paths {
                             Some(paths) => engine.scan_paths(
                                 &id,
@@ -189,6 +229,9 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                             None if job.force => engine.scan(&id, &settings),
                             None => engine.reconcile(&id, &settings),
                         };
+                        if full {
+                            last_full.insert(id, Instant::now());
+                        }
                         if let Err(error) = result {
                             engine.set_error(Some(format!("索引更新失败: {error:#}")));
                         }
@@ -196,42 +239,14 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                     continue;
                 }
                 match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(Command::Scan(id)) => enqueue(&mut pending, &id, None, true, Duration::ZERO),
-                    Ok(Command::Wake) => next_refresh = Instant::now(),
-                    Ok(Command::Event(paths)) => {
-                        if !settings.indexing.watch_enabled {
-                            continue;
-                        }
-                        let delay =
-                            Duration::from_millis(settings.indexing.debounce_ms.clamp(50, 10_000));
-                        for root in roots.iter().filter(|r| r.watch) {
-                            let root_path = PathBuf::from(&root.path);
-                            let relevant: Vec<PathBuf> = paths
-                                .iter()
-                                .filter(|p| {
-                                    !engine.is_data_path(p)
-                                        && (p.starts_with(&root_path) || root_path.starts_with(p))
-                                })
-                                .map(|p| {
-                                    if root_path.starts_with(p) {
-                                        root_path.clone()
-                                    } else {
-                                        p.clone()
-                                    }
-                                })
-                                .collect();
-                            if !relevant.is_empty() {
-                                if relevant.contains(&root_path) {
-                                    if let Some(watcher) = watcher.as_mut() {
-                                        let _ = watcher.unwatch(&root_path);
-                                    }
-                                    registered.remove(&root_path);
-                                    next_refresh = Instant::now();
-                                }
-                                enqueue(&mut pending, &root.id, Some(relevant), false, delay);
-                            }
-                        }
-                    }
+                    Ok(command) => handle_command(
+                        command,
+                        &engine,
+                        &settings,
+                        &roots,
+                        &mut pending,
+                        &mut watches,
+                    ),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -244,6 +259,76 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
         stop,
         thread: Mutex::new(Some(worker)),
     })
+}
+
+fn enqueue_periodic(
+    pending: &mut HashMap<String, Pending>,
+    roots: &[SourceRoot],
+    settings: &AppConfig,
+    last_full: &HashMap<String, Instant>,
+    now: Instant,
+    overflowed: bool,
+) {
+    let interval = Duration::from_secs(settings.indexing.poll_interval_secs.clamp(1, 86_400));
+    if settings.indexing.watch_enabled {
+        for root in roots.iter().filter(|r| r.watch) {
+            if pending.get(&root.id).is_some_and(|job| job.paths.is_none()) {
+                continue;
+            }
+            if overflowed
+                || last_full
+                    .get(&root.id)
+                    .is_none_or(|finished| now.saturating_duration_since(*finished) >= interval)
+            {
+                enqueue(pending, &root.id, None, false, Duration::ZERO);
+            }
+        }
+    }
+}
+
+fn handle_command(
+    command: Command,
+    engine: &Engine,
+    settings: &AppConfig,
+    roots: &[SourceRoot],
+    pending: &mut HashMap<String, Pending>,
+    watches: &mut WatchState,
+) {
+    match command {
+        Command::Scan(id) => enqueue(pending, &id, None, true, Duration::ZERO),
+        Command::Wake => watches.next_refresh = Instant::now(),
+        Command::Event(paths) if settings.indexing.watch_enabled => {
+            let delay = Duration::from_millis(settings.indexing.debounce_ms.clamp(50, 10_000));
+            for root in roots.iter().filter(|r| r.watch) {
+                let root_path = PathBuf::from(&root.path);
+                let relevant: Vec<PathBuf> = paths
+                    .iter()
+                    .filter(|p| {
+                        !engine.is_data_path(p)
+                            && (p.starts_with(&root_path) || root_path.starts_with(p))
+                    })
+                    .map(|p| {
+                        if root_path.starts_with(p) {
+                            root_path.clone()
+                        } else {
+                            p.clone()
+                        }
+                    })
+                    .collect();
+                if !relevant.is_empty() {
+                    if relevant.contains(&root_path) {
+                        if let Some(watcher) = watches.watcher.as_mut() {
+                            let _ = watcher.unwatch(&root_path);
+                        }
+                        watches.registered.remove(&root_path);
+                        watches.next_refresh = Instant::now();
+                    }
+                    enqueue(pending, &root.id, Some(relevant), false, delay);
+                }
+            }
+        }
+        Command::Event(_) => {}
+    }
 }
 
 fn enqueue(
@@ -271,7 +356,7 @@ fn enqueue(
         _ => {}
     }
     job.force |= force;
-    job.due = if force {
+    job.due = if job.force || job.paths.is_none() {
         now
     } else {
         (now + delay).min(job.first + Duration::from_secs(3))
@@ -291,6 +376,50 @@ mod tests {
             assert!(Instant::now() < deadline, "监控更新未在限定时间内完成");
             thread::sleep(Duration::from_millis(40));
         }
+    }
+
+    #[test]
+    fn polling_waits_after_completion_for_each_root() {
+        let roots: Vec<_> = ["large", "small"]
+            .into_iter()
+            .map(|id| SourceRoot {
+                id: id.into(),
+                name: id.into(),
+                path: id.into(),
+                watch: true,
+                status: "ready".into(),
+                last_scan: None,
+                file_count: 0,
+                error: None,
+            })
+            .collect();
+        let mut settings = AppConfig::default();
+        settings.indexing.poll_interval_secs = 1;
+        let now = Instant::now();
+        let completed = HashMap::from([
+            ("large".into(), now),
+            ("small".into(), now - Duration::from_secs(2)),
+        ]);
+        let mut pending = HashMap::new();
+        enqueue_periodic(&mut pending, &roots, &settings, &completed, now, false);
+        assert!(!pending.contains_key("large"));
+        assert!(pending.contains_key("small"));
+        let scheduled = pending["small"].due;
+        enqueue_periodic(&mut pending, &roots, &settings, &completed, now, false);
+        assert_eq!(pending["small"].due, scheduled);
+        pending.clear();
+        enqueue_periodic(
+            &mut pending,
+            &roots,
+            &settings,
+            &completed,
+            now + Duration::from_secs(1),
+            false,
+        );
+        assert_eq!(pending.len(), 2);
+        pending.clear();
+        enqueue_periodic(&mut pending, &roots, &settings, &completed, now, true);
+        assert_eq!(pending.len(), 2);
     }
 
     #[test]
@@ -348,6 +477,59 @@ mod tests {
         });
         engine.remove_root(&root.id)?;
         assert_eq!(engine.status()?.documents, 0);
+        drop(monitor);
+        Ok(())
+    }
+
+    #[test]
+    fn resuming_monitoring_reconciles_changes_made_while_paused() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let file = folder.path().join("paused.md");
+        fs::write(&file, "初始索引内容")?;
+        let engine = Arc::new(Engine::open(data.path())?);
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+        let mut settings = AppConfig::default();
+        settings.indexing.watch_enabled = false;
+        settings.indexing.poll_interval_secs = 3600;
+        let config = Arc::new(RwLock::new(settings));
+        let monitor = spawn_monitor(engine.clone(), config.clone())?;
+        wait_until(|| engine.list_roots().unwrap()[0].status == "ready");
+        fs::write(&file, "恢复监听后查询数据库")?;
+        config.write().unwrap().indexing.watch_enabled = true;
+        monitor.refresh();
+        wait_until(|| {
+            engine
+                .keyword_search(
+                    &SearchRequest {
+                        query: "数据库".into(),
+                        ..Default::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .len()
+                == 1
+        });
+        engine.set_root_watch(&root.id, false)?;
+        monitor.refresh();
+        wait_until(|| !engine.status().unwrap().watcher_running);
+        fs::write(&file, "目录恢复监听后的机器学习资料")?;
+        engine.set_root_watch(&root.id, true)?;
+        monitor.refresh();
+        wait_until(|| {
+            engine
+                .keyword_search(
+                    &SearchRequest {
+                        query: "机器学习".into(),
+                        ..Default::default()
+                    },
+                    10,
+                )
+                .unwrap()
+                .len()
+                == 1
+        });
         drop(monitor);
         Ok(())
     }

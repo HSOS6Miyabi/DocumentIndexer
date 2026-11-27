@@ -257,12 +257,9 @@ fn extract_workbook(bytes: &[u8]) -> Result<String> {
 fn html_text(html: &str) -> String {
     let mut out = String::new();
     let mut rest = html;
-    let mut hidden: Option<String> = None;
     while !rest.is_empty() {
         if let Some(at) = rest.find('<') {
-            if hidden.is_none() {
-                out.push_str(&decode_entities(&rest[..at]));
-            }
+            out.push_str(&decode_entities(&rest[..at]));
             rest = &rest[at..];
             if rest.starts_with("<!--") {
                 if let Some(end) = rest.find("-->") {
@@ -271,7 +268,18 @@ fn html_text(html: &str) -> String {
                 }
                 break;
             }
-            let Some(end) = rest.find('>') else {
+            let after_open = &rest.as_bytes()[1..];
+            let is_tag = after_open.first().is_some_and(u8::is_ascii_alphabetic)
+                || matches!(after_open.first(), Some(b'!' | b'?'))
+                || after_open.first() == Some(&b'/')
+                    && after_open.get(1).is_some_and(u8::is_ascii_alphabetic);
+            if !is_tag {
+                out.push('<');
+                rest = &rest[1..];
+                continue;
+            }
+            let Some(end) = html_tag_end(rest) else {
+                out.push_str(&decode_entities(rest));
                 break;
             };
             let tag = rest[1..end].trim().to_ascii_lowercase();
@@ -280,40 +288,62 @@ fn html_text(html: &str) -> String {
                 .next()
                 .unwrap_or("")
                 .trim_end_matches('/');
+            rest = &rest[end + 1..];
             if matches!(name, "script" | "style" | "noscript") {
-                hidden = Some(name.into());
-            } else if hidden
-                .as_deref()
-                .is_some_and(|name| tag.starts_with(&format!("/{name}")))
-            {
-                hidden = None;
-            } else if hidden.is_none()
-                && matches!(
-                    name,
-                    "br" | "hr"
-                        | "/p"
-                        | "/div"
-                        | "/li"
-                        | "/tr"
-                        | "/h1"
-                        | "/h2"
-                        | "/h3"
-                        | "/h4"
-                        | "/section"
-                        | "/article"
-                )
-            {
+                let closing = format!("</{name}");
+                let Some(at) =
+                    rest.as_bytes()
+                        .windows(closing.len())
+                        .enumerate()
+                        .find_map(|(at, bytes)| {
+                            (bytes.eq_ignore_ascii_case(closing.as_bytes())
+                                && rest.as_bytes().get(at + closing.len()).is_some_and(|b| {
+                                    b.is_ascii_whitespace() || matches!(b, b'>' | b'/')
+                                }))
+                            .then_some(at)
+                        })
+                else {
+                    break;
+                };
+                rest = &rest[at..];
+            } else if matches!(
+                name,
+                "br" | "hr"
+                    | "/p"
+                    | "/div"
+                    | "/li"
+                    | "/tr"
+                    | "/h1"
+                    | "/h2"
+                    | "/h3"
+                    | "/h4"
+                    | "/section"
+                    | "/article"
+            ) {
                 out.push('\n');
             }
-            rest = &rest[end + 1..];
         } else {
-            if hidden.is_none() {
-                out.push_str(&decode_entities(rest));
-            }
+            out.push_str(&decode_entities(rest));
             break;
         }
     }
     out
+}
+
+fn html_tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, byte) in tag.bytes().enumerate().skip(1) {
+        if quote == Some(byte) {
+            quote = None;
+        } else if quote.is_none() {
+            match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'>' => return Some(index),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn decode_entities(text: &str) -> String {
@@ -322,7 +352,14 @@ fn decode_entities(text: &str) -> String {
     while let Some(start) = rest.find('&') {
         result.push_str(&rest[..start]);
         rest = &rest[start..];
-        let Some(end) = rest.find(';').filter(|x| *x <= 16) else {
+        let Some(end) = rest
+            .bytes()
+            .enumerate()
+            .skip(1)
+            .take(16)
+            .take_while(|(_, byte)| *byte != b'&' && !byte.is_ascii_whitespace())
+            .find_map(|(index, byte)| (byte == b';').then_some(index))
+        else {
             result.push('&');
             rest = &rest[1..];
             continue;
@@ -413,6 +450,25 @@ mod tests {
         assert!(text.contains("正文中文 A"));
         assert!(!text.contains("password"));
         assert!(!text.contains(".x"));
+    }
+
+    #[test]
+    fn html_handles_quoted_attributes_and_raw_text_elements() {
+        let text = html_text(
+            "<div title=\"a > b\" data-note='x > y'>第一段</div><script>if (value < 3) { doWork(); }</ScRiPt><style>.x::before { content: '<'; }</style><p>第二段 &amp; 结束</p>",
+        );
+        assert_eq!(text, "第一段\n第二段 & 结束\n");
+        assert_eq!(html_text("<p>甲 < 3，乙 &lt; 4</p>"), "甲 < 3，乙 < 4\n");
+    }
+
+    #[test]
+    fn html_preserves_long_runs_of_literal_ampersands() {
+        assert_eq!(decode_entities("&& &amp; 中文"), "&& & 中文");
+        let literal = "&".repeat(100_000);
+        let result = html_text(&format!("<p>{literal} &amp; 中文</p>"));
+        let expected = format!("{literal} & 中文\n");
+        assert_eq!(result.len(), expected.len());
+        assert!(result == expected);
     }
 
     #[test]

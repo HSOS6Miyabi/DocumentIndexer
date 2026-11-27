@@ -1,4 +1,7 @@
-use crate::{providers::validate_model, types::AppConfig};
+use crate::{
+    providers::validate_model,
+    types::{AppConfig, ModelConfig},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashSet,
@@ -14,6 +17,7 @@ pub struct ConfigStore {
     path: PathBuf,
     pub current: std::sync::Arc<RwLock<AppConfig>>,
     write_lock: Mutex<()>,
+    embedding_updates: tokio::sync::watch::Sender<u64>,
 }
 
 impl ConfigStore {
@@ -27,10 +31,12 @@ impl ConfigStore {
             AppConfig::default()
         };
         validate(&config)?;
+        let (embedding_updates, _) = tokio::sync::watch::channel(0);
         Ok(Self {
             path,
             current: std::sync::Arc::new(RwLock::new(config)),
             write_lock: Mutex::new(()),
+            embedding_updates,
         })
     }
 
@@ -43,6 +49,15 @@ impl ConfigStore {
 
     pub fn redacted(&self) -> AppConfig {
         redact(self.get())
+    }
+
+    pub fn embedding_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.embedding_updates.subscribe()
+    }
+
+    pub fn restart_embeddings(&self) {
+        self.embedding_updates
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     pub fn save(&self, mut config: AppConfig) -> Result<AppConfig> {
@@ -74,10 +89,23 @@ impl ConfigStore {
             model.clear_api_key = false;
         }
         validate(&config)?;
+        let embedding_changed = selected_embedding(&old) != selected_embedding(&config);
         atomic_write(&self.path, &serde_json::to_vec_pretty(&config)?)?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
+        if embedding_changed {
+            self.restart_embeddings();
+        }
         Ok(redact(config))
     }
+}
+
+fn selected_embedding(config: &AppConfig) -> Option<&ModelConfig> {
+    config.rag.embedding_model_id.as_ref().and_then(|id| {
+        config
+            .models
+            .iter()
+            .find(|model| model.id == *id && model.kind == "embedding")
+    })
 }
 
 pub fn redact(mut config: AppConfig) -> AppConfig {

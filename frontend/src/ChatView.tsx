@@ -18,6 +18,7 @@ import {
 import type {
   AppConfig,
   Conversation,
+  DirectoryScope,
   Message,
   ModelConfig,
   Mode,
@@ -40,6 +41,7 @@ import {
   TextInput,
 } from './ui';
 import Markdown from './Markdown';
+import DirectoryScopeControl from './DirectoryScopeControl';
 function freshMessage(role: Message['role'], content: string): Message {
   return {
     id: newId(),
@@ -51,6 +53,7 @@ function freshMessage(role: Message['role'], content: string): Message {
     interrupted: false,
   };
 }
+const defaultOverrides = { effort: '', temperature: '', topP: '', maxTokens: '' };
 function overrideParameters(
   model: ModelConfig | undefined,
   effort: string,
@@ -85,7 +88,7 @@ function overrideParameters(
       parameters.output_config = Object.keys(output).length ? output : null;
     } else if (model?.protocol === 'ollama') {
       parameters.reasoning_effort = null;
-      parameters.think = effort === 'none' ? false : effort;
+      parameters.think = effort === 'none' ? false : effort === 'enabled' ? true : effort;
     } else parameters.reasoning_effort = effort;
   }
   return parameters;
@@ -95,6 +98,9 @@ export default function ChatView({
   roots,
   status,
   initialConversation,
+  directory,
+  onDirectoryChange,
+  onBrowseDirectory,
   onPreview,
   onSettings,
   onLibrary,
@@ -106,6 +112,9 @@ export default function ChatView({
   roots: SourceRoot[];
   status: Status;
   initialConversation: Conversation | null;
+  directory: DirectoryScope | null;
+  onDirectoryChange: (directory: DirectoryScope | null) => void;
+  onBrowseDirectory: (directory: DirectoryScope) => void;
   onPreview: (hit: SearchHit) => void;
   onSettings: () => void;
   onLibrary: () => void;
@@ -129,10 +138,14 @@ export default function ChatView({
   const [error, setError] = useState('');
   const [paramsOpen, setParamsOpen] = useState(false);
   const [scopeOpen, setScopeOpen] = useState(false);
-  const [effort, setEffort] = useState('');
-  const [temperature, setTemperature] = useState('');
-  const [topP, setTopP] = useState('');
-  const [maxTokens, setMaxTokens] = useState('');
+  const [modelOverrides, setModelOverrides] = useState<Record<string, typeof defaultOverrides>>({});
+  const { effort, temperature, topP, maxTokens } = modelOverrides[modelId] || defaultOverrides;
+  function changeOverride(key: keyof typeof defaultOverrides, value: string) {
+    setModelOverrides((current) => ({
+      ...current,
+      [modelId]: { ...defaultOverrides, ...current[modelId], [key]: value },
+    }));
+  }
   const controller = useRef<AbortController | null>(null);
   const mounted = useRef(true);
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -161,15 +174,33 @@ export default function ChatView({
   const selectedModel = llms.find((model) => model.id === modelId);
   const hasEmbedding = !!config.rag.embedding_model_id;
   const hasReranker = !!config.rag.reranker_model_id;
+  const removedRoots = rootIds.some((id) => !roots.some((root) => root.id === id));
+  const removedDirectory = !!directory && !roots.some((root) => root.id === directory.root_id);
+  useEffect(() => {
+    if (directory) setRootIds([directory.root_id]);
+  }, [directory?.root_id, directory?.path]);
+  function changeDirectory(next: DirectoryScope | null) {
+    if (!next) setRootIds([]);
+    onDirectoryChange(next);
+  }
   async function send() {
     const question = draft.trim();
     if (!question || sending) return;
+    if (Array.from(question).length > 16000) {
+      notify('问题不能超过 16000 个字符，请精简后发送。', 'error');
+      return;
+    }
     if (!modelId) {
       onSettings();
       return;
     }
     if (mode !== 'keyword' && !hasEmbedding) {
       notify('请先在模型与设置中选择嵌入模型。', 'error');
+      return;
+    }
+    if (removedRoots || removedDirectory) {
+      setScopeOpen(true);
+      setParamsOpen(false);
       return;
     }
     if (
@@ -218,7 +249,8 @@ export default function ChatView({
           message: question,
           model_id: modelId,
           mode,
-          root_ids: rootIds,
+          root_ids: directory ? [directory.root_id] : rootIds,
+          directory,
           rerank: rerank && hasReranker,
           parameters: overrideParameters(selectedModel, effort, temperature, topP, maxTokens),
         },
@@ -449,6 +481,15 @@ export default function ChatView({
         )}
       </div>
       <div className="composer-area">
+        {directory && (
+          <DirectoryScopeControl
+            directory={directory}
+            roots={roots}
+            onChange={changeDirectory}
+            onBrowse={onBrowseDirectory}
+            disabled={sending}
+          />
+        )}
         {warnings.length > 0 && (
           <div className="chat-warning" role="status">
             {warnings.join('；')}
@@ -472,8 +513,11 @@ export default function ChatView({
             </div>
             <div className="form-grid four">
               <Field label="思考强度">
-                <select value={effort} onChange={(e) => setEffort(e.target.value)}>
+                <select value={effort} onChange={(e) => changeOverride('effort', e.target.value)}>
                   <option value="">使用模型设置</option>
+                  {selectedModel?.protocol === 'ollama' && (
+                    <option value="enabled">开启（模型默认强度）</option>
+                  )}
                   {['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((value) => (
                     <option value={value} key={value}>
                       {value}
@@ -489,7 +533,7 @@ export default function ChatView({
                   step="0.1"
                   placeholder="模型默认"
                   value={temperature}
-                  onChange={(e) => setTemperature(e.target.value)}
+                  onChange={(e) => changeOverride('temperature', e.target.value)}
                 />
               </Field>
               <Field label="Top P">
@@ -500,7 +544,7 @@ export default function ChatView({
                   step="0.05"
                   placeholder="模型默认"
                   value={topP}
-                  onChange={(e) => setTopP(e.target.value)}
+                  onChange={(e) => changeOverride('topP', e.target.value)}
                 />
               </Field>
               <Field label="输出长度">
@@ -509,12 +553,12 @@ export default function ChatView({
                   min="1"
                   placeholder="模型默认"
                   value={maxTokens}
-                  onChange={(e) => setMaxTokens(e.target.value)}
+                  onChange={(e) => changeOverride('maxTokens', e.target.value)}
                 />
               </Field>
             </div>
             <p className="field-hint">
-              留空时使用已保存的模型设置。思考强度以所选模型支持的取值为准。
+              留空时使用已保存的模型设置。临时参数按模型分别保留，思考强度以模型支持的取值为准。
             </p>
           </div>
         )}
@@ -522,26 +566,47 @@ export default function ChatView({
           <div className="composer-panel scope-panel">
             <div className="section-label">
               <h3>检索范围</h3>
-              <button className="text-button" onClick={() => setRootIds([])}>
+              <button
+                className="text-button"
+                onClick={() => {
+                  setRootIds([]);
+                  onDirectoryChange(null);
+                }}
+              >
                 全部资料库
               </button>
             </div>
+            {(removedRoots || removedDirectory) && (
+              <p className="inline-error" role="alert">
+                所选资料库已被移除，请确认检索范围。
+              </p>
+            )}
             {roots.map((root) => (
               <label key={root.id}>
                 <input
                   type="checkbox"
                   checked={rootIds.includes(root.id)}
-                  onChange={(e) =>
-                    setRootIds((ids) =>
-                      e.target.checked ? [...ids, root.id] : ids.filter((id) => id !== root.id),
-                    )
-                  }
+                  onChange={(e) => {
+                    onDirectoryChange(null);
+                    setRootIds((ids) => {
+                      const current = ids.filter((id) => roots.some((item) => item.id === id));
+                      return e.target.checked
+                        ? [...current, root.id]
+                        : current.filter((id) => id !== root.id);
+                    });
+                  }}
                 />
                 <FolderOpen size={15} />
                 <span>{root.name}</span>
                 <small>{root.file_count} 个文件</small>
               </label>
             ))}
+            {roots.length > 0 && (
+              <button className="text-button scope-directory-choice" onClick={onLibrary}>
+                <FolderOpen size={14} />
+                选择目录
+              </button>
+            )}
             {roots.length === 0 && (
               <button className="text-button" onClick={onLibrary}>
                 添加资料文件夹
@@ -583,7 +648,15 @@ export default function ChatView({
                 aria-expanded={scopeOpen}
               >
                 <FolderOpen size={15} />
-                <span>{rootIds.length ? `${rootIds.length} 个资料库` : '全部资料库'}</span>
+                <span>
+                  {removedRoots || removedDirectory
+                    ? '更新检索范围'
+                    : directory
+                      ? '当前目录'
+                      : rootIds.length
+                        ? `${rootIds.length} 个资料库`
+                        : '全部资料库'}
+                </span>
                 <ChevronDown size={12} />
               </button>
               <span className="tool-separator" />
@@ -626,7 +699,7 @@ export default function ChatView({
           <label className="rerank-toggle">
             <Switch
               label="启用重排"
-              checked={rerank}
+              checked={rerank && hasReranker}
               onChange={setRerank}
               disabled={!hasReranker}
             />

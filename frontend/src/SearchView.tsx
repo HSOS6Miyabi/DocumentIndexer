@@ -9,10 +9,19 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react';
-import type { AppConfig, Mode, SearchHit, SearchResponse, SourceRoot, Status } from './types';
+import type {
+  AppConfig,
+  DirectoryScope,
+  Mode,
+  SearchHit,
+  SearchResponse,
+  SourceRoot,
+  Status,
+} from './types';
 import { modeDescriptions, modeLabels } from './types';
 import { api, errorText } from './api';
 import type { Notify } from './App';
+import DirectoryScopeControl from './DirectoryScopeControl';
 import {
   Button,
   EmptyState,
@@ -43,6 +52,9 @@ export default function SearchView({
   config,
   roots,
   status,
+  directory,
+  onDirectoryChange,
+  onBrowseDirectory,
   onPreview,
   onLibrary,
   onSettings,
@@ -51,6 +63,9 @@ export default function SearchView({
   config: AppConfig;
   roots: SourceRoot[];
   status: Status;
+  directory: DirectoryScope | null;
+  onDirectoryChange: (directory: DirectoryScope | null) => void;
+  onBrowseDirectory: (directory: DirectoryScope) => void;
   onPreview: (hit: SearchHit) => void;
   onLibrary: () => void;
   onSettings: () => void;
@@ -67,9 +82,25 @@ export default function SearchView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const controller = useRef<AbortController | null>(null);
+  const removedRoot = !!rootId && !roots.some((root) => root.id === rootId);
   useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => {
+    if (directory) setRootId(directory.root_id);
+    controller.current?.abort();
+    setBusy(false);
+    setResult(null);
+    setError('');
+  }, [directory?.root_id, directory?.path, directory?.recursive]);
+  function changeDirectory(next: DirectoryScope | null) {
+    if (!next) setRootId('');
+    onDirectoryChange(next);
+  }
   async function search() {
     if (!query.trim()) return;
+    if (removedRoot) {
+      notify('所选资料库已被移除，请重新选择检索范围。', 'error');
+      return;
+    }
     if (mode !== 'keyword' && !config.rag.embedding_model_id) {
       notify('请先配置嵌入模型，生成文档向量后即可使用语义检索。', 'error');
       return;
@@ -93,16 +124,17 @@ export default function SearchView({
           query: query.trim(),
           mode,
           top_k: top,
-          root_ids: rootId ? [rootId] : [],
+          root_ids: directory ? [directory.root_id] : rootId ? [rootId] : [],
+          directory,
           extensions: extensions
             .split(/[,，\s]+/)
             .map((extension) => extension.replace(/^\./, '').toLowerCase())
             .filter(Boolean),
-          rerank,
+          rerank: rerank && !!config.rag.reranker_model_id,
         }),
         signal: request.signal,
       });
-      setResult(response);
+      if (!request.signal.aborted && controller.current === request) setResult(response);
     } catch (error) {
       if (!request.signal.aborted) setError(errorText(error));
     } finally {
@@ -142,7 +174,7 @@ export default function SearchView({
           <label className="rerank-toggle">
             <Switch
               label="搜索结果重排"
-              checked={rerank}
+              checked={rerank && !!config.rag.reranker_model_id}
               onChange={setRerank}
               disabled={!config.rag.reranker_model_id}
             />
@@ -154,8 +186,20 @@ export default function SearchView({
             <Filter size={14} />
             筛选
           </span>
-          <Select label="资料库筛选" value={rootId} onChange={setRootId}>
+          <Select
+            label="资料库筛选"
+            value={rootId}
+            onChange={(value) => {
+              setRootId(value);
+              onDirectoryChange(null);
+            }}
+          >
             <option value="">全部资料库</option>
+            {removedRoot && (
+              <option value={rootId} disabled>
+                已移除的资料库
+              </option>
+            )}
             {roots.map((root) => (
               <option key={root.id} value={root.id}>
                 {root.name}
@@ -180,7 +224,20 @@ export default function SearchView({
             />
             条
           </label>
+          {!directory && (
+            <button className="text-button" onClick={onLibrary}>
+              选择目录
+            </button>
+          )}
         </div>
+        {directory && (
+          <DirectoryScopeControl
+            directory={directory}
+            roots={roots}
+            onChange={changeDirectory}
+            onBrowse={onBrowseDirectory}
+          />
+        )}
         {mode !== 'keyword' && !config.rag.embedding_model_id && (
           <div className="notice-card">
             <Sparkles size={18} />

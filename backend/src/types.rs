@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelConfig {
     pub id: String,
@@ -118,6 +118,7 @@ pub struct SearchRequest {
     pub mode: String,
     pub top_k: usize,
     pub root_ids: Vec<String>,
+    pub directory: Option<DirectoryScope>,
     pub extensions: Vec<String>,
     pub rerank: bool,
     pub embedding_model_id: Option<String>,
@@ -131,12 +132,52 @@ impl Default for SearchRequest {
             mode: "keyword".into(),
             top_k: 8,
             root_ids: vec![],
+            directory: None,
             extensions: vec![],
             rerank: false,
             embedding_model_id: None,
             reranker_model_id: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DirectoryScope {
+    #[schemars(description = "Source library ID returned by list_libraries")]
+    pub root_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Relative directory path using / separators; empty for the library root"
+    )]
+    pub path: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Include descendant directories; default false searches direct files only"
+    )]
+    pub recursive: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub path: String,
+    pub absolute_path: String,
+    pub kind: String,
+    pub document_id: Option<String>,
+    pub extension: String,
+    pub size: Option<u64>,
+    pub modified_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirectoryListing {
+    pub root_id: String,
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<DirectoryEntry>,
+    pub total: usize,
+    pub offset: usize,
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -265,6 +306,8 @@ pub struct Conversation {
     pub id: String,
     pub title: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub directory: Option<DirectoryScope>,
     #[serde(default)]
     pub messages: Vec<Message>,
 }

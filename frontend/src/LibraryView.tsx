@@ -33,12 +33,14 @@ export default function LibraryView({
   roots,
   jobs,
   status,
+  onBrowse,
   refresh,
   notify,
 }: {
   roots: SourceRoot[];
   jobs: IndexJob[];
   status: Status;
+  onBrowse: (root: SourceRoot) => void;
   refresh: () => Promise<void>;
   notify: Notify;
 }) {
@@ -218,6 +220,17 @@ export default function LibraryView({
                       <Trash2 size={16} />
                     </IconButton>
                   </div>
+                </div>
+                <div className="root-browse-actions">
+                  <button
+                    className="text-button"
+                    aria-label={`浏览目录 ${root.name}`}
+                    onClick={() => onBrowse(root)}
+                  >
+                    <FolderOpen size={15} />
+                    浏览目录
+                    <ArrowUpRight size={14} />
+                  </button>
                 </div>
                 {root.error && (
                   <div className="root-error" role="status">

@@ -26,6 +26,10 @@ pub async fn search(state: Arc<AppState>, mut request: SearchRequest) -> Result<
         request.root_ids.len() <= 100 && request.extensions.len() <= 100,
         "过滤条件过多"
     );
+    if let Some(directory) = request.directory.clone() {
+        let engine = state.engine.clone();
+        tokio::task::spawn_blocking(move || engine.validate_directory_scope(&directory)).await??;
+    }
     let config = state.config.get();
     let candidate_k = config.rag.candidate_k.max(request.top_k).min(500);
     let mut warnings = vec![];

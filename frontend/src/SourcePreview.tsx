@@ -9,24 +9,33 @@ import {
   RotateCw,
   X,
 } from 'lucide-react';
-import type { Document, SearchHit } from './types';
+import type { Document, PreviewTarget } from './types';
 import { api, errorText } from './api';
 import { Button, CopyButton, FileBadge, IconButton, formatDate } from './ui';
 
 const PAGE_SIZE = 50_000;
 
-export default function SourcePreview({ hit, onClose }: { hit: SearchHit; onClose: () => void }) {
+export default function SourcePreview({
+  target,
+  onClose,
+}: {
+  target: PreviewTarget;
+  onClose: () => void;
+}) {
+  const hit = target.type === 'source' ? target.hit : null;
+  const reference = target.type === 'source' ? target.hit : target.document;
+  const title = hit ? '来源预览' : '文档查看';
   const [pageRequest, setPageRequest] = useState({
-    documentId: hit.document_id,
+    documentId: reference.document_id,
     offset: 0,
     attempt: 0,
   });
   const [loaded, setLoaded] = useState<{ documentId: string; document: Document } | null>(null);
   const [requestState, setRequestState] = useState({ key: '', status: 'loading', error: '' });
   const sectionRef = useRef<HTMLElement>(null);
-  const requestedOffset = pageRequest.documentId === hit.document_id ? pageRequest.offset : 0;
-  const requestKey = `${hit.document_id}:${requestedOffset}:${pageRequest.attempt}`;
-  const document = loaded?.documentId === hit.document_id ? loaded.document : null;
+  const requestedOffset = pageRequest.documentId === reference.document_id ? pageRequest.offset : 0;
+  const requestKey = `${reference.document_id}:${requestedOffset}:${pageRequest.attempt}`;
+  const document = loaded?.documentId === reference.document_id ? loaded.document : null;
   const loading = requestState.key !== requestKey || requestState.status === 'loading';
   const error = requestState.key === requestKey ? requestState.error : '';
   const characterCount = useMemo(() => {
@@ -50,14 +59,14 @@ export default function SourcePreview({ hit, onClose }: { hit: SearchHit; onClos
     const controller = new AbortController();
     setRequestState({ key: requestKey, status: 'loading', error: '' });
     api<Document>(
-      `/documents/${encodeURIComponent(hit.document_id)}?offset=${requestedOffset}&limit=${PAGE_SIZE}`,
+      `/documents/${encodeURIComponent(reference.document_id)}?offset=${requestedOffset}&limit=${PAGE_SIZE}`,
       { signal: controller.signal },
     )
       .then((document) => {
         if (controller.signal.aborted) return;
-        setLoaded({ documentId: hit.document_id, document });
+        setLoaded({ documentId: reference.document_id, document });
         setRequestState({ key: requestKey, status: 'ready', error: '' });
-        if (pageRequest.documentId === hit.document_id && pageRequest.attempt > 0) {
+        if (pageRequest.documentId === reference.document_id && pageRequest.attempt > 0) {
           requestAnimationFrame(() => sectionRef.current?.scrollIntoView({ block: 'start' }));
         }
       })
@@ -67,7 +76,13 @@ export default function SourcePreview({ hit, onClose }: { hit: SearchHit; onClos
         }
       });
     return () => controller.abort();
-  }, [hit.document_id, requestedOffset, requestKey, pageRequest.documentId, pageRequest.attempt]);
+  }, [
+    reference.document_id,
+    requestedOffset,
+    requestKey,
+    pageRequest.documentId,
+    pageRequest.attempt,
+  ]);
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -79,34 +94,34 @@ export default function SourcePreview({ hit, onClose }: { hit: SearchHit; onClos
 
   function goToPage(offset: number) {
     setPageRequest((request) => ({
-      documentId: hit.document_id,
+      documentId: reference.document_id,
       offset,
       attempt: request.attempt + 1,
     }));
   }
 
   return (
-    <aside className="source-preview" aria-label="来源预览">
+    <aside className="source-preview" aria-label={title}>
       <header>
         <div>
           <FileText size={17} />
-          <strong>来源预览</strong>
+          <strong>{title}</strong>
         </div>
-        <IconButton label="关闭来源预览" onClick={onClose}>
+        <IconButton label={`关闭${title}`} onClick={onClose}>
           <X size={19} />
         </IconButton>
       </header>
       <div className="preview-scroll">
         <div className="preview-title">
-          <FileBadge extension={hit.extension} />
+          <FileBadge extension={reference.extension} />
           <div>
-            <h2>{hit.title}</h2>
-            <span>第 {hit.chunk_index + 1} 个片段</span>
+            <h2>{reference.title}</h2>
+            <span>{hit ? `第 ${hit.chunk_index + 1} 个片段` : '已索引文档'}</span>
           </div>
         </div>
-        <div className="source-path">{hit.path}</div>
+        <div className="source-path">{reference.path}</div>
         <div className="preview-actions">
-          <CopyButton text={hit.path} label="复制路径" />
+          <CopyButton text={reference.path} label="复制路径" />
           <button
             className="text-button"
             onClick={() => sectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
@@ -115,15 +130,19 @@ export default function SourcePreview({ hit, onClose }: { hit: SearchHit; onClos
             <ArrowDown size={13} />
           </button>
         </div>
-        <section className="quoted-source">
-          <span className="eyebrow">检索片段</span>
-          <p>{hit.text || hit.snippet}</p>
-        </section>
-        <div className="source-scores">
-          {hit.lexical_score != null && <span>BM25 {hit.lexical_score.toFixed(3)}</span>}
-          {hit.vector_score != null && <span>向量 {hit.vector_score.toFixed(3)}</span>}
-          {hit.rerank_score != null && <span>重排 {hit.rerank_score.toFixed(3)}</span>}
-        </div>
+        {hit && (hit.text || hit.snippet) && (
+          <section className="quoted-source">
+            <span className="eyebrow">检索片段</span>
+            <p>{hit.text || hit.snippet}</p>
+          </section>
+        )}
+        {hit && (
+          <div className="source-scores">
+            {hit.lexical_score != null && <span>BM25 {hit.lexical_score.toFixed(3)}</span>}
+            {hit.vector_score != null && <span>向量 {hit.vector_score.toFixed(3)}</span>}
+            {hit.rerank_score != null && <span>重排 {hit.rerank_score.toFixed(3)}</span>}
+          </div>
+        )}
         <section className="document-content" ref={sectionRef} aria-busy={loading}>
           <div className="section-label">
             <h3>文档正文</h3>
