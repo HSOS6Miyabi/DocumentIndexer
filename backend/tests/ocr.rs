@@ -1,6 +1,7 @@
 use axum::{body::Body, http::Request};
 use document_indexer::{
     app::{AppState, router},
+    core::Engine,
     types::SearchRequest,
 };
 use http_body_util::BodyExt;
@@ -44,8 +45,8 @@ async fn ocr_configuration_indexes_images_and_mixed_pdf_and_removes_disabled_con
         assert!(std::env::var_os("DOCUMENT_INDEXER_TEST_OCR").is_none());
         return;
     }
-    let root = state
-        .engine
+    let engine = Engine::open(&directory.path().join("index")).unwrap();
+    let root = engine
         .add_root(source.to_str().unwrap(), None, false)
         .unwrap();
     let mut config = state.config.get();
@@ -61,12 +62,12 @@ async fn ocr_configuration_indexes_images_and_mixed_pdf_and_removes_disabled_con
         "eng".into()
     };
     config.indexing.ocr.max_pages = 1;
-    state.engine.scan(&root.id, &config).unwrap();
+    engine.scan(&root.id, &config).unwrap();
     let query = SearchRequest {
         query: "OCR SAMPLE ALPHA".into(),
         ..Default::default()
     };
-    let hits = state.engine.keyword_search(&query, 10).unwrap();
+    let hits = engine.keyword_search(&query, 10).unwrap();
     assert_eq!(hits.len(), 2, "{hits:?}");
     if config.indexing.ocr.languages.contains("chi_sim") {
         let query = SearchRequest {
@@ -74,11 +75,10 @@ async fn ocr_configuration_indexes_images_and_mixed_pdf_and_removes_disabled_con
             extensions: vec!["png".into()],
             ..Default::default()
         };
-        assert!(!state.engine.keyword_search(&query, 10).unwrap().is_empty());
+        assert!(!engine.keyword_search(&query, 10).unwrap().is_empty());
     }
-    let chunks = state.engine.pending_embeddings("ocr-test", 10).unwrap();
-    state
-        .engine
+    let chunks = engine.pending_embeddings("ocr-test", 10).unwrap();
+    engine
         .save_embeddings(
             "ocr-test",
             chunks
@@ -88,20 +88,19 @@ async fn ocr_configuration_indexes_images_and_mixed_pdf_and_removes_disabled_con
         )
         .unwrap();
     assert_eq!(
-        state
-            .engine
+        engine
             .vector_search(&query, "ocr-test", &[1.0, 0.0], 10)
             .unwrap()
             .len(),
         2
     );
     config.indexing.ocr.enabled = false;
-    state.engine.scan(&root.id, &config).unwrap();
-    assert!(state.engine.keyword_search(&query, 10).unwrap().is_empty());
-    assert_eq!(state.engine.embedding_count("ocr-test").unwrap(), 0);
+    engine.scan(&root.id, &config).unwrap();
+    assert!(engine.keyword_search(&query, 10).unwrap().is_empty());
+    assert_eq!(engine.embedding_count("ocr-test").unwrap(), 0);
     let original = SearchRequest {
         query: "Original PDF text page".into(),
         ..Default::default()
     };
-    assert_eq!(state.engine.keyword_search(&original, 10).unwrap().len(), 1);
+    assert_eq!(engine.keyword_search(&original, 10).unwrap().len(), 1);
 }

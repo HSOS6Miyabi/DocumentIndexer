@@ -22,6 +22,11 @@ pub(crate) fn hard_link_count(file: &File) -> io::Result<u64> {
     Ok(u64::from(info.nNumberOfLinks))
 }
 
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn hard_link_count(_file: &File) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;

@@ -1108,6 +1108,43 @@ async fn atomic_replacement_preserves_file_metadata() {
         fs::write(&stream, b"custom metadata").unwrap();
         stream
     };
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/usr/bin/setfacl").is_file() {
+        let acl = "user::rw-\nuser:65534:r--\ngroup::r--\nmask::r--\nother::---";
+        succeeded(
+            &app.operation(
+                &app.source,
+                json!({"action":"permissions","path":"metadata.txt","acl":acl}),
+            )
+            .await,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(windows)]
+    {
+        let (_, properties) = app
+            .json("GET", &app.source, "properties?path=metadata.txt", Value::Null)
+            .await;
+        let acl = properties["acl"].as_str().unwrap();
+        let (flags, entries) = acl.split_once('(').unwrap();
+        if !flags.contains('P') {
+            succeeded(
+                &app.operation(
+                    &app.source,
+                    json!({"action":"permissions","path":"metadata.txt","acl":format!("D:P({entries}")}),
+                )
+                .await,
+            );
+        }
+    }
     let (_, before) = app
         .json("GET", &app.source, "properties?path=metadata.txt", Value::Null)
         .await;

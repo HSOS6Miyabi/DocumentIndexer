@@ -72,6 +72,7 @@ impl Capabilities {
 pub(crate) struct Output {
     pub text: String,
     pub warnings: Vec<String>,
+    pub retry: bool,
 }
 
 impl Output {
@@ -79,6 +80,7 @@ impl Output {
         Self {
             text,
             warnings: Vec::new(),
+            retry: false,
         }
     }
 }
@@ -280,7 +282,20 @@ impl OcrRuntime {
         match probe {
             Ok(languages) => Capabilities {
                 image_ocr: true,
-                pdf_ocr: self.pdftoppm.is_some(),
+                pdf_ocr: self.pdftoppm.as_deref().is_some_and(|program| {
+                    workspace(data_dir).is_ok_and(|directory| {
+                        run(
+                            program,
+                            directory.path(),
+                            &["-v"],
+                            "stdout.txt",
+                            128 * 1024,
+                            Instant::now() + Duration::from_secs(10),
+                            shutdown,
+                        )
+                        .is_ok()
+                    })
+                }),
                 languages,
                 error: None,
             },
@@ -407,6 +422,7 @@ impl OcrRuntime {
                 match recognized {
                     Ok(text) => text,
                     Err(error) => {
+                        output.retry = true;
                         if output.warnings.len() < 10 {
                             output.warnings.push(format!(
                                 "PDF 第 {} 页 OCR 失败：{error}",
@@ -436,7 +452,12 @@ impl OcrRuntime {
         if output.text.trim().is_empty() && !output.warnings.is_empty() {
             bail!("{}", output.warnings.join("；"));
         }
-        output.text = output.text.trim().to_owned();
+        output.text = output
+            .text
+            .replace('\0', "")
+            .replace("\r\n", "\n")
+            .trim()
+            .to_owned();
         Ok(output)
     }
 }

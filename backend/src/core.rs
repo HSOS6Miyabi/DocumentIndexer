@@ -920,8 +920,12 @@ impl Engine {
                 );
                 continue;
             }
+            let mut chunk_spec = chunk_spec;
             let content = match extracted {
                 Ok(output) => {
+                    if output.retry {
+                        chunk_spec.push_str(":retry");
+                    }
                     for warning in output.warnings {
                         push_error(job, format!("{}: {warning}", path.display()));
                     }
@@ -961,7 +965,14 @@ impl Engine {
                 .into_iter()
                 .enumerate()
                 .map(|(i, text)| SearchHit {
-                    chunk_id: stable_id(&format!("{id}\0{hash}\0{chunk_spec}\0{i}")),
+                    chunk_id: if use_ocr {
+                        stable_id(&format!(
+                            "{id}\0{hash}\0{chunk_spec}\0{i}\0{}",
+                            blake3::hash(text.as_bytes()).to_hex()
+                        ))
+                    } else {
+                        stable_id(&format!("{id}\0{hash}\0{chunk_spec}\0{i}"))
+                    },
                     document_id: id.clone(),
                     root_id: root.id.clone(),
                     title: title.clone(),
@@ -1642,11 +1653,20 @@ fn exclusion_set(patterns: &[String]) -> Result<GlobSet> {
 }
 
 fn excluded(entry: &DirEntry, root: &Path, exclusions: &GlobSet) -> bool {
-    exclusions.is_match(entry.file_name())
+    entry
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".document-indexer-")
+        || exclusions.is_match(entry.file_name())
         || entry.path().strip_prefix(root).is_ok_and(|p| {
             exclusions.is_match(p)
                 || p.components()
-                    .any(|part| exclusions.is_match(Path::new(part.as_os_str())))
+                    .any(|part| {
+                        part.as_os_str()
+                            .to_string_lossy()
+                            .starts_with(".document-indexer-")
+                            || exclusions.is_match(Path::new(part.as_os_str()))
+                    })
         })
 }
 
