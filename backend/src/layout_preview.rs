@@ -69,7 +69,10 @@ impl LayoutStore {
     }
 
     fn find(&self, root: &str, extension: &str, revision: &str) -> Result<Option<LayoutTicket>> {
-        let mut sessions = self.sessions.lock().map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
         Self::prune(&mut sessions);
         if let Some(index) = sessions.iter().position(|s| {
             s.root == root && s.extension == extension && s.ticket.revision == revision
@@ -84,11 +87,25 @@ impl LayoutStore {
         Ok(None)
     }
 
-    fn insert(&self, root: String, extension: String, revision: String, data: Vec<u8>) -> Result<LayoutTicket> {
-        let mut sessions = self.sessions.lock().map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
+    fn insert(
+        &self,
+        root: String,
+        extension: String,
+        revision: String,
+        data: Vec<u8>,
+    ) -> Result<LayoutTicket> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
         Self::prune(&mut sessions);
         while sessions.len() >= MAX_SESSIONS
-            || sessions.iter().map(|s| s.data.len()).sum::<usize>().saturating_add(data.len()) > MAX_CACHED
+            || sessions
+                .iter()
+                .map(|s| s.data.len())
+                .sum::<usize>()
+                .saturating_add(data.len())
+                > MAX_CACHED
         {
             let index = sessions
                 .iter()
@@ -113,7 +130,10 @@ impl LayoutStore {
     }
 
     fn read(&self, id: &str) -> Result<Option<(String, Bytes)>> {
-        let mut sessions = self.sessions.lock().map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
         Self::prune(&mut sessions);
         let Some(index) = sessions.iter().position(|s| s.ticket.id == id) else {
             return Ok(None);
@@ -126,7 +146,10 @@ impl LayoutStore {
     }
 
     fn release(&self, id: &str) -> Result<()> {
-        let mut sessions = self.sessions.lock().map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
         Self::prune(&mut sessions);
         if let Some(session) = sessions.iter_mut().find(|s| s.ticket.id == id) {
             session.clients = session.clients.saturating_sub(1);
@@ -164,9 +187,8 @@ fn filter(extension: &str) -> Option<&'static str> {
         "xls" | "xlt" | "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xlsb" | "ods" | "ots" => {
             Some("calc_pdf_Export")
         }
-        "ppt" | "pps" | "pot" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "odp" | "otp" => {
-            Some("impress_pdf_Export")
-        }
+        "ppt" | "pps" | "pot" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "odp"
+        | "otp" => Some("impress_pdf_Export"),
         _ => None,
     }
 }
@@ -174,23 +196,29 @@ fn filter(extension: &str) -> Option<&'static str> {
 fn read_limited(path: &FsPath, max: u64) -> Result<Vec<u8>> {
     let before = fs::symlink_metadata(path)?;
     ensure!(ordinary(&before) && before.is_file(), "只能预览普通文件");
-    ensure!(before.len() <= max, "文件超过 {} MiB 预览大小限制", max / (1024 * 1024));
+    ensure!(
+        before.len() <= max,
+        "文件超过 {} MiB 预览大小限制",
+        max / (1024 * 1024)
+    );
     let file = File::open(path)?;
     let mut bytes = Vec::with_capacity(before.len() as usize);
     file.take(max + 1).read_to_end(&mut bytes)?;
     let after = fs::symlink_metadata(path)?;
     ensure!(
-        bytes.len() as u64 <= max && before.len() == after.len()
-            && before.modified().ok() == after.modified().ok() && ordinary(&after),
+        bytes.len() as u64 <= max
+            && before.len() == after.len()
+            && before.modified().ok() == after.modified().ok()
+            && ordinary(&after),
         "文件读取期间发生变化，请重新打开预览"
     );
     Ok(bytes)
 }
 
 fn is_pdf(bytes: &[u8]) -> bool {
-    bytes.get(..bytes.len().min(1024)).is_some_and(|prefix| {
-        prefix.windows(5).any(|window| window == b"%PDF-")
-    })
+    bytes
+        .get(..bytes.len().min(1024))
+        .is_some_and(|prefix| prefix.windows(5).any(|window| window == b"%PDF-"))
 }
 
 // Use a fresh profile for each conversion. Never inherit the server's normal
@@ -237,9 +265,16 @@ fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn convert(renderer: &FsPath, data_directory: &FsPath, extension: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+fn convert(
+    renderer: &FsPath,
+    data_directory: &FsPath,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
     let filter = filter(extension).context("此文件格式不支持版式预览")?;
-    let temporary = tempfile::Builder::new().prefix("office-layout-").tempdir_in(data_directory)?;
+    let temporary = tempfile::Builder::new()
+        .prefix("office-layout-")
+        .tempdir_in(data_directory)?;
     let dir = temporary.path();
     crate::config::private_directory(dir)?;
     let profile = dir.join("profile");
@@ -256,7 +291,13 @@ fn convert(renderer: &FsPath, data_directory: &FsPath, extension: &str, bytes: &
         .env_clear()
         .current_dir(dir)
         .arg(format!("-env:UserInstallation={profile_url}"))
-        .args(["--headless", "--nologo", "--nodefault", "--norestore", "--convert-to"])
+        .args([
+            "--headless",
+            "--nologo",
+            "--nodefault",
+            "--norestore",
+            "--convert-to",
+        ])
         .arg(format!("pdf:{filter}"))
         .arg("--outdir")
         .arg(dir)
@@ -264,7 +305,20 @@ fn convert(renderer: &FsPath, data_directory: &FsPath, extension: &str, bytes: &
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for key in ["PATH", "SystemRoot", "WINDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL", "LC_CTYPE", "FONTCONFIG_PATH", "FONTCONFIG_FILE"] {
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "FONTCONFIG_PATH",
+        "FONTCONFIG_FILE",
+    ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
@@ -280,7 +334,9 @@ fn convert(renderer: &FsPath, data_directory: &FsPath, extension: &str, bytes: &
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command.spawn().context("无法启动本地 LibreOffice 版式转换程序")?;
+    let mut child = command
+        .spawn()
+        .context("无法启动本地 LibreOffice 版式转换程序")?;
     let start = Instant::now();
     let output = dir.join("source.pdf");
     loop {
@@ -319,7 +375,12 @@ async fn prepare(
         state.layout_preview.gate.clone().acquire_owned(),
     )
     .await
-    .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "版式预览繁忙，请稍后重试".into()))?
+    .map_err(|_| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "版式预览繁忙，请稍后重试".into(),
+        )
+    })?
     .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "版式预览服务不可用".into()))?;
     let ticket = blocking(move || {
         let _permit = permit;
@@ -332,12 +393,25 @@ async fn prepare(
                 )?;
                 (root_id, path)
             } else {
-                let (root_id, _) = state.engine.document_location(&id)?.context("索引文档不存在")?;
+                let (root_id, _) = state
+                    .engine
+                    .document_location(&id)?
+                    .context("索引文档不存在")?;
                 (root_id, indexed_path(&state.engine, &id)?)
             };
-            let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
-            ensure!(extension == "pdf" || filter(&extension).is_some(), "此文件格式不支持版式预览");
-            ensure!(extension == "pdf" || state.layout_preview.renderer.is_some(), "服务器尚未启用 LibreOffice 版式预览");
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            ensure!(
+                extension == "pdf" || filter(&extension).is_some(),
+                "此文件格式不支持版式预览"
+            );
+            ensure!(
+                extension == "pdf" || state.layout_preview.renderer.is_some(),
+                "服务器尚未启用 LibreOffice 版式预览"
+            );
             Ok((root_id, extension, read_limited(&path, MAX_INPUT)?))
         })?;
         let revision = blake3::hash(&bytes).to_hex().to_string();
@@ -349,13 +423,19 @@ async fn prepare(
             bytes
         } else {
             convert(
-                state.layout_preview.renderer.as_deref().context("版式转换程序未配置")?,
+                state
+                    .layout_preview
+                    .renderer
+                    .as_deref()
+                    .context("版式转换程序未配置")?,
                 state.engine.data_directory(),
                 &extension,
                 &bytes,
             )?
         };
-        state.layout_preview.insert(root_id, extension, revision, pdf)
+        state
+            .layout_preview
+            .insert(root_id, extension, revision, pdf)
     })
     .await?;
     Ok(Json(ticket))
@@ -381,7 +461,10 @@ pub(crate) async fn indexed(
 fn byte_range(value: &str, len: usize) -> Option<(usize, usize)> {
     let range = value.strip_prefix("bytes=")?;
     let (start, end) = range.split_once('-')?;
-    if len == 0 || !start.bytes().all(|b| b.is_ascii_digit()) || !end.bytes().all(|b| b.is_ascii_digit()) {
+    if len == 0
+        || !start.bytes().all(|b| b.is_ascii_digit())
+        || !end.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     if start.is_empty() {
@@ -421,30 +504,46 @@ pub(crate) async fn pdf(
     .ok_or_else(|| ApiError(StatusCode::GONE, "版式预览已失效，请重新打开文件".into()))?;
     let len = data.len();
     let mut response = if let Some(range) = headers.get(header::RANGE) {
-        let Some((start, end)) = range.to_str().ok().and_then(|value| byte_range(value, len)) else {
+        let Some((start, end)) = range.to_str().ok().and_then(|value| byte_range(value, len))
+        else {
             return Ok((
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 [(header::CONTENT_RANGE, format!("bytes */{len}"))],
                 Body::empty(),
-            ).into_response());
+            )
+                .into_response());
         };
         (
             StatusCode::PARTIAL_CONTENT,
             [
-                (header::CONTENT_RANGE, format!("bytes {start}-{}/{len}", end - 1)),
+                (
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{}/{len}", end - 1),
+                ),
                 (header::CONTENT_LENGTH, (end - start).to_string()),
             ],
             Body::from(data.slice(start..end)),
-        ).into_response()
+        )
+            .into_response()
     } else {
         (
             [(header::CONTENT_LENGTH, len.to_string())],
             Body::from(data),
-        ).into_response()
+        )
+            .into_response()
     };
-    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/pdf"));
-    response.headers_mut().insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
-    response.headers_mut().insert(header::CONTENT_DISPOSITION, header::HeaderValue::from_static("attachment; filename=\"preview.pdf\""));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/pdf"),
+    );
+    response.headers_mut().insert(
+        header::ACCEPT_RANGES,
+        header::HeaderValue::from_static("bytes"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        header::HeaderValue::from_static("attachment; filename=\"preview.pdf\""),
+    );
     Ok(response)
 }
 
@@ -466,7 +565,14 @@ mod tests {
         assert_eq!(byte_range("bytes=8-", 10), Some((8, 10)));
         assert_eq!(byte_range("bytes=-5", 10), Some((5, 10)));
         assert_eq!(byte_range("bytes=0-99", 10), Some((0, 10)));
-        for invalid in ["bytes=10-", "bytes=3-2", "bytes=-0", "bytes=0-1,2-3", "other=0-1", "bytes=+1-2"] {
+        for invalid in [
+            "bytes=10-",
+            "bytes=3-2",
+            "bytes=-0",
+            "bytes=0-1,2-3",
+            "other=0-1",
+            "bytes=+1-2",
+        ] {
             assert!(byte_range(invalid, 10).is_none(), "{invalid}");
         }
     }
@@ -474,10 +580,18 @@ mod tests {
     #[test]
     fn cached_sessions_are_reused_and_expire() -> Result<()> {
         let store = LayoutStore::new();
-        let first = store.insert("root".into(), "pdf".into(), "hash".into(), b"%PDF-test".to_vec())?;
+        let first = store.insert(
+            "root".into(),
+            "pdf".into(),
+            "hash".into(),
+            b"%PDF-test".to_vec(),
+        )?;
         let again = store.find("root", "pdf", "hash")?.unwrap();
         assert_eq!(first.id, again.id);
-        assert_eq!(store.read(&first.id)?.unwrap().1, Bytes::from_static(b"%PDF-test"));
+        assert_eq!(
+            store.read(&first.id)?.unwrap().1,
+            Bytes::from_static(b"%PDF-test")
+        );
         assert!(store.find("other", "pdf", "hash")?.is_none());
         store.release(&first.id)?;
         store.release(&again.id)?;
@@ -496,9 +610,18 @@ mod tests {
             ("doc", include_bytes!("../test-data/legacy.doc").as_slice()),
             ("xls", include_bytes!("../test-data/legacy.xls").as_slice()),
             ("ppt", include_bytes!("../test-data/legacy.ppt").as_slice()),
-            ("docx", include_bytes!("../test-data/sample.docx").as_slice()),
-            ("xlsx", include_bytes!("../test-data/sample.xlsx").as_slice()),
-            ("pptx", include_bytes!("../test-data/sample.pptx").as_slice()),
+            (
+                "docx",
+                include_bytes!("../test-data/sample.docx").as_slice(),
+            ),
+            (
+                "xlsx",
+                include_bytes!("../test-data/sample.xlsx").as_slice(),
+            ),
+            (
+                "pptx",
+                include_bytes!("../test-data/sample.pptx").as_slice(),
+            ),
         ] {
             let result = convert(&renderer, temporary.path(), extension, bytes)?;
             assert!(is_pdf(&result), "{extension}");

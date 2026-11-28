@@ -287,10 +287,22 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/roots/{id}/office",
             get(crate::office_preview::original),
         )
-        .route("/api/preview/capabilities", get(crate::layout_preview::capabilities))
-        .route("/api/roots/{id}/layout", post(crate::layout_preview::original))
-        .route("/api/documents/{id}/layout", post(crate::layout_preview::indexed))
-        .route("/api/layout/{id}", get(crate::layout_preview::pdf).delete(crate::layout_preview::release))
+        .route(
+            "/api/preview/capabilities",
+            get(crate::layout_preview::capabilities),
+        )
+        .route(
+            "/api/roots/{id}/layout",
+            post(crate::layout_preview::original),
+        )
+        .route(
+            "/api/documents/{id}/layout",
+            post(crate::layout_preview::indexed),
+        )
+        .route(
+            "/api/layout/{id}",
+            get(crate::layout_preview::pdf).delete(crate::layout_preview::release),
+        )
         .route("/api/providers/test", post(test_provider))
         .route("/api/embeddings/rebuild", post(rebuild_embeddings))
         .route(
