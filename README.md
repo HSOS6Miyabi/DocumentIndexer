@@ -35,9 +35,9 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 
 | 系统 | 压缩包 |
 | --- | --- |
-| Windows x64 | `document-indexer-0.1.6-windows-x64.zip` |
-| Linux x64 | `document-indexer-0.1.6-linux-x64.tar.gz` |
-| macOS Apple Silicon | `document-indexer-0.1.6-macos-arm64.tar.gz` |
+| Windows x64 | `document-indexer-0.1.7-windows-x64.zip` |
+| Linux x64 | `document-indexer-0.1.7-linux-x64.tar.gz` |
+| macOS Apple Silicon | `document-indexer-0.1.7-macos-arm64.tar.gz` |
 
 解压后即可运行其中的可执行文件。Linux 发布包在 Ubuntu 24.04 构建；容器镜像在 Debian Bookworm 构建。发布页面同时提供 `SHA256SUMS.txt`，可用于核对下载文件。
 

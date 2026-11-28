@@ -72,6 +72,16 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     let session: Ticket | undefined;
     let task: PDFDocumentLoadingTask | undefined;
     let disposed = false;
+    function disposeSession() {
+      const current = session;
+      session = undefined;
+      const loading = task;
+      task = undefined;
+      if (loading) {
+        void loading.destroy().catch(() => {});
+      }
+      if (current) release(current);
+    }
     setPdf(null);
     setTicket(null);
     setError('');
@@ -89,6 +99,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
           session = undefined;
           return;
         }
+        setTicket(session);
         task = getDocument({
           url: pdfUrl(session),
           httpHeaders: authHeaders(),
@@ -116,11 +127,13 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
           passwordCallback.current = null;
           setPasswordPrompt('');
           setPdf(document);
-          setTicket(session);
           setStatus('正在绘制页面…');
         }
       } catch (error) {
         if (!disposed) {
+          passwordCallback.current = null;
+          disposeSession();
+          setTicket(null);
           setError(errorText(error));
           setStatus('');
           setPasswordPrompt('');
@@ -133,13 +146,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     return () => {
       disposed = true;
       passwordCallback.current = null;
-      const current = session;
-      session = undefined;
-      if (task) {
-        void task.destroy().catch(() => {}).finally(() => { if (current) release(current); });
-      } else if (current) {
-        release(current);
-      }
+      disposeSession();
     };
   }, [url, refresh, attempt]);
 
@@ -230,7 +237,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     stage.current?.scrollTo(0, 0);
   }
   async function savePdf() {
-    if (!ticket || exporting) return;
+    if (!pdf || !ticket || exporting) return;
     setExporting(true);
     try {
       const response = await fetch(pdfUrl(ticket), { headers: authHeaders() });
@@ -266,7 +273,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
         <IconButton label="放大 PDF" disabled={!pdf || (typeof zoom === 'number' && zoom >= 300)} onClick={() => setZoom(Math.min(300, Math.max(25, Math.round((typeof zoom === 'number' ? zoom : currentScale * 100) / 25) * 25 + 25)))}><Plus size={16} /></IconButton>
         <IconButton label="适应页面" disabled={!pdf} onClick={() => setZoom('page')}><Maximize2 size={15} /></IconButton>
         <IconButton label="旋转 PDF" disabled={!pdf} onClick={() => setRotation((value) => (value + 90) % 360)}><RotateCw size={16} /></IconButton>
-        <IconButton label="下载预览 PDF" disabled={!ticket || exporting} onClick={() => void savePdf()}><Download size={17} /></IconButton>
+        <IconButton label="下载预览 PDF" disabled={!pdf || !ticket || exporting} onClick={() => void savePdf()}><Download size={17} /></IconButton>
       </div>
     </div>
     {error && <div className="office-error" role="alert"><AlertCircle size={18} /><span>{error}</span><Button variant="secondary" onClick={() => setAttempt((value) => value + 1)}>重新读取版式</Button>{onStructured && <Button variant="secondary" onClick={onStructured}>结构化预览</Button>}</div>}

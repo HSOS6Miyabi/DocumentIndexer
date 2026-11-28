@@ -494,7 +494,7 @@ async fn delete_root(
 ) -> ApiResult<StatusCode> {
     blocking(move || {
         state.engine.remove_root(&id)?;
-        state.layout_preview.invalidate_root(&id);
+        state.layout_preview.prune_idle();
         Ok(())
     })
     .await?;

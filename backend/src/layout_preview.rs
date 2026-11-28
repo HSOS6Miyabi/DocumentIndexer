@@ -18,7 +18,10 @@ use std::{
     io::{Read, Write},
     path::{Path as FsPath, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -40,6 +43,7 @@ pub(crate) struct LayoutTicket {
 struct Session {
     revision: String,
     root: String,
+    access: Arc<AtomicBool>,
     extension: String,
     data: Bytes,
     accessed: Instant,
@@ -89,18 +93,14 @@ impl LayoutStore {
                 .leases
                 .retain(|_, accessed| accessed.elapsed() < IDLE_LIMIT);
         }
-        sessions.retain(|session| session.accessed.elapsed() < IDLE_LIMIT);
+        sessions.retain(|session| {
+            session.access.load(Ordering::Acquire) && session.accessed.elapsed() < IDLE_LIMIT
+        });
     }
 
     pub(crate) fn prune_idle(&self) {
         if let Ok(mut sessions) = self.sessions.lock() {
             Self::prune(&mut sessions);
-        }
-    }
-
-    pub(crate) fn invalidate_root(&self, root: &str) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.retain(|session| session.root != root);
         }
     }
 
@@ -128,7 +128,9 @@ impl LayoutStore {
         extension: String,
         revision: String,
         data: Vec<u8>,
+        access: Arc<AtomicBool>,
     ) -> Result<LayoutTicket> {
+        ensure!(access.load(Ordering::Acquire), "资料库已移除，请重新打开文档");
         let mut sessions = self
             .sessions
             .lock()
@@ -151,6 +153,7 @@ impl LayoutStore {
         let mut session = Session {
             revision,
             root,
+            access,
             extension,
             data: Bytes::from(data),
             accessed: Instant::now(),
@@ -440,7 +443,7 @@ async fn prepare(
     .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "版式预览服务不可用".into()))?;
     let ticket = blocking(move || {
         let _permit = permit;
-        let (root_id, extension, bytes) = state.engine.with_file_read(|| {
+        let (root_id, extension, bytes, access) = state.engine.with_file_read(|| {
             let (root_id, path) = if let Some(root_id) = root {
                 let path = selected(
                     &state.engine,
@@ -468,10 +471,15 @@ async fn prepare(
                 extension == "pdf" || state.layout_preview.renderer.is_some(),
                 "服务器尚未启用 LibreOffice 版式预览"
             );
-            Ok((root_id, extension, read_limited(&path, MAX_INPUT)?))
+            let access = state.engine.root_access_token(&root_id)?;
+            Ok((root_id, extension, read_limited(&path, MAX_INPUT)?, access))
         })?;
         let revision = blake3::hash(&bytes).to_hex().to_string();
-        if let Some(ticket) = state.layout_preview.find(&root_id, &extension, &revision)? {
+        let cached = state.engine.with_file_read(|| {
+            ensure!(access.load(Ordering::Acquire), "资料库已移除，请重新打开文档");
+            state.layout_preview.find(&root_id, &extension, &revision)
+        })?;
+        if let Some(ticket) = cached {
             return Ok(ticket);
         }
         let pdf = if extension == "pdf" {
@@ -490,9 +498,11 @@ async fn prepare(
                 &state.shutdown,
             )?
         };
-        state
-            .layout_preview
-            .insert(root_id, extension, revision, pdf)
+        state.engine.with_file_read(|| {
+            state
+                .layout_preview
+                .insert(root_id, extension, revision, pdf, access)
+        })
     })
     .await?;
     Ok(Json(ticket))
@@ -549,13 +559,15 @@ pub(crate) async fn pdf(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let data = blocking(move || {
-        let Some((root, data)) = state.layout_preview.read(&id)? else {
-            return Ok(None);
-        };
-        if !state.engine.list_roots()?.iter().any(|r| r.id == root) {
-            return Ok(None);
-        }
-        Ok(Some(data))
+        state.engine.with_file_read(|| {
+            let Some((root, data)) = state.layout_preview.read(&id)? else {
+                return Ok(None);
+            };
+            if !state.engine.list_roots()?.iter().any(|r| r.id == root) {
+                return Ok(None);
+            }
+            Ok(Some(data))
+        })
     })
     .await?
     .ok_or_else(|| ApiError(StatusCode::GONE, "版式预览已失效，请重新打开文件".into()))?;
@@ -642,6 +654,7 @@ mod tests {
             "pdf".into(),
             "hash".into(),
             b"%PDF-test".to_vec(),
+            Arc::new(AtomicBool::new(true)),
         )?;
         let again = store.find("root", "pdf", "hash")?.unwrap();
         assert_ne!(first.id, again.id);
@@ -669,6 +682,7 @@ mod tests {
     #[test]
     fn active_leases_are_independent_and_expire() -> Result<()> {
         let store = LayoutStore::new();
+        let access = Arc::new(AtomicBool::new(true));
         let mut tickets = Vec::new();
         for i in 0..MAX_SESSIONS {
             tickets.push(store.insert(
@@ -676,6 +690,7 @@ mod tests {
                 "pdf".into(),
                 i.to_string(),
                 b"%PDF-test".to_vec(),
+                access.clone(),
             )?);
         }
         let first = &tickets[0];
@@ -684,18 +699,81 @@ mod tests {
         store.release(&first.id)?;
         assert!(
             store
-                .insert("root".into(), "pdf".into(), "new".into(), vec![1])
+                .insert(
+                    "root".into(),
+                    "pdf".into(),
+                    "new".into(),
+                    vec![1],
+                    access.clone(),
+                )
                 .is_err()
         );
         store.release(&another.id)?;
         assert!(
             store
-                .insert("root".into(), "pdf".into(), "new".into(), vec![1])
+                .insert(
+                    "root".into(),
+                    "pdf".into(),
+                    "new".into(),
+                    vec![1],
+                    access.clone(),
+                )
                 .is_ok()
         );
         assert!(store.read(&tickets[1].id)?.is_some());
-        store.invalidate_root("root");
+        access.store(false, Ordering::Release);
+        store.prune_idle();
         assert!(store.sessions.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn removed_registration_cannot_publish_a_late_preview() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let library = temporary.path().join("library");
+        fs::create_dir(&library)?;
+        let engine = crate::core::Engine::open(&temporary.path().join("data"))?;
+        let path = library.to_str().context("invalid test path")?;
+        let root = engine.add_root(path, None, false)?;
+        let old = engine.with_file_read(|| engine.root_access_token(&root.id))?;
+        let store = LayoutStore::new();
+        let ticket = store.insert(
+            root.id.clone(),
+            "pdf".into(),
+            "original".into(),
+            b"%PDF-test".to_vec(),
+            old.clone(),
+        )?;
+
+        // A conversion can still be running after the source registration is removed.
+        engine.remove_root(&root.id)?;
+        let added = engine.add_root(path, None, false)?;
+        assert_eq!(added.id, root.id);
+        let current = engine.with_file_read(|| engine.root_access_token(&added.id))?;
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert!(store.read(&ticket.id)?.is_none());
+        assert!(
+            store
+                .insert(
+                    root.id.clone(),
+                    "docx".into(),
+                    "late".into(),
+                    b"%PDF-old".to_vec(),
+                    old,
+                )
+                .is_err()
+        );
+        let ticket = store.insert(
+            added.id,
+            "docx".into(),
+            "late".into(),
+            b"%PDF-new".to_vec(),
+            current,
+        )?;
+        assert_eq!(
+            store.read(&ticket.id)?.unwrap().1,
+            Bytes::from_static(b"%PDF-new")
+        );
         Ok(())
     }
 

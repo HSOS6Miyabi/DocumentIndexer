@@ -9,7 +9,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard, RwLock,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -139,6 +139,7 @@ pub struct Engine {
     vectors: Mutex<HashMap<String, VectorCache>>,
     mutation: Mutex<()>,
     file_access: RwLock<()>,
+    root_access: Mutex<HashMap<String, Arc<AtomicBool>>>,
     text_dirty: AtomicBool,
     pub(crate) indexing: AtomicBool,
     pub(crate) watcher_running: AtomicBool,
@@ -194,6 +195,7 @@ impl Engine {
             vectors: Mutex::new(HashMap::new()),
             mutation: Mutex::new(()),
             file_access: RwLock::new(()),
+            root_access: Mutex::new(HashMap::new()),
             text_dirty: AtomicBool::new(marker != generation || !index_exists),
             indexing: AtomicBool::new(false),
             watcher_running: AtomicBool::new(false),
@@ -286,6 +288,9 @@ impl Engine {
         )?;
         tx.commit()?;
         drop(db);
+        if let Some(access) = lock(&self.root_access)?.remove(id) {
+            access.store(false, Ordering::Release);
+        }
         lock(&self.vectors)?.clear();
         let mut text = lock(&self.text)?;
         for id in ids {
@@ -595,6 +600,15 @@ impl Engine {
             .read()
             .map_err(|_| anyhow!("文件访问锁不可用"))?;
         operation()
+    }
+
+    // Call while holding file_access for a validated root. Each registration
+    // owns a distinct token even when its stable path-based ID is reused.
+    pub(crate) fn root_access_token(&self, id: &str) -> Result<Arc<AtomicBool>> {
+        Ok(lock(&self.root_access)?
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(AtomicBool::new(true)))
+            .clone())
     }
 
     pub(crate) fn data_directory(&self) -> &Path {

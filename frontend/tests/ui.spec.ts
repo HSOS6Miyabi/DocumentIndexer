@@ -1609,9 +1609,22 @@ test('encrypted PDF previews reject incorrect passwords and open with the correc
   await directorySetup(page);
   const fixture = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'encrypted.pdf'));
   const ticket = { id: 'encrypted-preview', length: fixture.length, revision: 'encrypted-fixture' };
+  let heartbeats = 0;
+  let released = 0;
+  await page.clock.install();
   await page.route('**/api/preview/capabilities', (route) => route.fulfill({ json: { pdf: true, office_layout: false, max_file_size_mb: 256 } }));
   await page.route('**/api/roots/root1/layout?**', (route) => route.fulfill({ json: ticket }));
-  await page.route('**/api/layout/encrypted-preview', (route) => route.request().method() === 'DELETE' ? route.fulfill({ status: 204 }) : route.fulfill({ contentType: 'application/pdf', body: fixture }));
+  await page.route('**/api/layout/encrypted-preview', (route) => {
+    if (route.request().method() === 'DELETE') {
+      released++;
+      return route.fulfill({ status: 204 });
+    }
+    if (route.request().method() === 'HEAD') {
+      heartbeats++;
+      return route.fulfill({ status: 200, contentType: 'application/pdf', headers: { 'content-length': String(fixture.length) } });
+    }
+    return route.fulfill({ contentType: 'application/pdf', body: fixture });
+  });
   await navigate(page, '资料库');
   await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
   await page.getByRole('button', { name: '加载更多', exact: true }).click();
@@ -1619,6 +1632,9 @@ test('encrypted PDF previews reject incorrect passwords and open with the correc
   const viewer = page.getByRole('dialog', { name: 'PDF 文档预览', exact: true });
   const password = viewer.getByLabel('PDF 密码', { exact: true });
   await expect(password).toBeVisible();
+  await expect(viewer.getByRole('button', { name: '下载预览 PDF', exact: true })).toBeDisabled();
+  await page.clock.fastForward(5 * 60 * 1000);
+  await expect.poll(() => heartbeats).toBeGreaterThan(0);
   await password.fill('incorrect-test-password');
   await viewer.getByRole('button', { name: '打开 PDF', exact: true }).click();
   await expect(viewer.getByText('密码错误，请重新输入。', { exact: true })).toBeVisible();
@@ -1629,4 +1645,31 @@ test('encrypted PDF previews reject incorrect passwords and open with the correc
   await expect(password).toHaveCount(0);
   await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
   await expect(viewer).toHaveCount(0);
+  await expect.poll(() => released).toBe(1);
+});
+
+
+test('failed PDF loading releases its preview session without closing the viewer', async ({ page }) => {
+  await directorySetup(page);
+  let released = 0;
+  await page.route('**/api/preview/capabilities', (route) => route.fulfill({ json: { pdf: true, office_layout: false, max_file_size_mb: 256 } }));
+  await page.route('**/api/roots/root1/layout?**', (route) => route.fulfill({ json: { id: 'broken-preview', length: 12, revision: 'broken' } }));
+  await page.route('**/api/layout/broken-preview', (route) => {
+    if (route.request().method() === 'DELETE') {
+      released++;
+      return route.fulfill({ status: 204 });
+    }
+    return route.fulfill({ status: 410, contentType: 'text/plain', body: 'expired' });
+  });
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
+  await page.getByRole('button', { name: '加载更多', exact: true }).click();
+  await page.getByRole('button', { name: '查看文档 待索引.pdf', exact: true }).click();
+  const viewer = page.getByRole('dialog', { name: 'PDF 文档预览', exact: true });
+  await expect(viewer.getByRole('button', { name: '重新读取版式', exact: true })).toBeVisible();
+  await expect.poll(() => released).toBe(1);
+  await expect(viewer.getByRole('button', { name: '下载预览 PDF', exact: true })).toBeDisabled();
+  await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
+  await expect(viewer).toHaveCount(0);
+  expect(released).toBe(1);
 });
