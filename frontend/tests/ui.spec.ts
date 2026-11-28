@@ -1,4 +1,6 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { emptyConfig } from '../src/types';
 import type { AppConfig, Conversation, ModelConfig } from '../src/types';
 const llm: ModelConfig = {
@@ -77,7 +79,7 @@ async function setup(page: Page, populated = true) {
       route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
     if (path === '/api/status')
       return json({
-        version: '0.1.1',
+        version: '0.1.2',
         documents: populated ? 12 : 0,
         chunks: populated ? 48 : 0,
         embedded_chunks: populated ? 48 : 0,
@@ -1194,5 +1196,80 @@ test('file management creates, renames, edits, transfers and confirms deletion',
   await page.getByRole('button', { name: '确认永久删除', exact: true }).click();
   await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'delete', paths: ['项目/子目录/详细说明.txt'] });
   await expect(page.getByRole('dialog')).toHaveCount(0);
+  await noOverflow(page);
+});
+
+
+test('file manager handles cross-library selection, directory upload, replacement and batch download', async ({ page }, info) => {
+  await directorySetup(page);
+  const operations: Record<string, unknown>[] = [];
+  const uploads: { path: string | null; replace: string | null; body: Buffer | null }[] = [];
+  let archivePaths: string[] = [];
+  const report = (path: string) => ({ items: [{ path, error: null }], index_errors: [] });
+  await page.route('**/api/roots/*/operations', async (route) => {
+    const body = route.request().postDataJSON();
+    operations.push(body);
+    return route.fulfill({ json: report(body.name || body.path || body.paths[0]) });
+  });
+  await page.route('**/api/roots/root2/entries?**', async (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path') || '';
+    return route.fulfill({
+      json: {
+        root_id: 'root2', path, parent: path ? '' : null, offset: 0, next_offset: null,
+        entries: path ? [] : [{ name: '接收目录', path: '接收目录', absolute_path: '/other/接收目录', kind: 'directory', document_id: null, extension: '', size: null, modified_at: null }],
+        total: path ? 0 : 1,
+      },
+    });
+  });
+  await page.route('**/api/roots/root1/file?**', async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    uploads.push({ path: params.get('path'), replace: params.get('replace'), body: route.request().postDataBuffer() });
+    return route.fulfill({ json: report(params.get('path') || '') });
+  });
+  await page.route('**/api/roots/root1/archive', async (route) => {
+    archivePaths = route.request().postDataJSON().paths;
+    return route.fulfill({ body: Buffer.from('zip content'), contentType: 'application/octet-stream' });
+  });
+  await openProjectDirectory(page);
+  const manager = page.getByRole('region', { name: '文件管理' });
+  for (const [label, move] of [['复制到…', false], ['移动到…', true]] as const) {
+    await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+    await manager.getByRole('button', { name: label, exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('目标资料库', { exact: true }).selectOption('root2');
+    await dialog.getByRole('button', { name: '接收目录', exact: true }).click();
+    await dialog.getByRole('button', { name: '确认', exact: true }).click();
+    await expect.poll(() => operations.at(-1)).toMatchObject({
+      action: 'transfer', destination_root: 'root2', directory: '接收目录', paths: ['项目/方案.md'], move_files: move,
+    });
+    await expect(dialog).toHaveCount(0);
+  }
+  await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+  await manager.getByRole('button', { name: '替换文件', exact: true }).click();
+  await page.getByRole('dialog').locator('input[type=file]').setInputFiles({
+    name: 'replacement.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([0, 255, 32]),
+  });
+  await page.getByRole('button', { name: '确认替换', exact: true }).click();
+  await expect.poll(() => uploads.at(-1)?.path).toBe('项目/方案.md');
+  expect(uploads.at(-1)?.replace).toBe('true');
+  expect(uploads.at(-1)?.body).toEqual(Buffer.from([0, 255, 32]));
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+
+  const folder = info.outputPath('upload-folder');
+  await mkdir(join(folder, 'nested'), { recursive: true });
+  await writeFile(join(folder, 'nested', 'sample.txt'), 'folder upload');
+  await page.getByLabel('选择上传文件夹', { exact: true }).setInputFiles(folder);
+  await expect.poll(() => uploads.at(-1)?.path).toBe('项目/upload-folder/nested/sample.txt');
+  expect(uploads.at(-1)?.replace).toBe('false');
+  expect(operations).toContainEqual({ action: 'create', directory: '项目', name: 'upload-folder', folder: true });
+  expect(operations).toContainEqual({ action: 'create', directory: '项目/upload-folder', name: 'nested', folder: true });
+  await expect(manager.getByRole('button', { name: '新建文件', exact: true })).toBeEnabled();
+
+  await manager.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
+  await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
+  const downloading = page.waitForEvent('download');
+  await manager.getByRole('button', { name: '下载', exact: true }).click();
+  expect((await downloading).suggestedFilename()).toBe('files.zip');
+  expect(archivePaths).toEqual(['项目/子目录', '项目/方案.md']);
   await noOverflow(page);
 });
