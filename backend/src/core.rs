@@ -413,7 +413,7 @@ impl Engine {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error).context("无法读取文件信息"),
             };
-            if metadata.file_type().is_symlink() || (!metadata.is_dir() && !metadata.is_file()) {
+            if !metadata.file_type().is_symlink() && !crate::file_manager::ordinary(&metadata) {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -434,13 +434,19 @@ impl Engine {
                 name,
                 path: child,
                 absolute_path: display_path(absolute_path),
-                kind: if metadata.is_dir() {
+                kind: if metadata.file_type().is_symlink() {
+                    "symlink"
+                } else if metadata.is_dir() {
                     "directory"
                 } else {
                     "file"
                 }
                 .into(),
-                document_id: documents.get(absolute_path).cloned(),
+                document_id: if metadata.file_type().is_symlink() {
+                    None
+                } else {
+                    documents.get(absolute_path).cloned()
+                },
                 extension: if metadata.is_file() {
                     path.extension()
                         .and_then(|s| s.to_str())

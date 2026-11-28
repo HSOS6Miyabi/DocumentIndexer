@@ -5,6 +5,7 @@ pub mod conversations;
 pub mod core;
 pub mod extract;
 mod file_manager;
+mod file_properties;
 pub mod mcp;
 pub mod monitor;
 pub mod providers;

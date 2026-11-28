@@ -46,6 +46,28 @@ pub(crate) enum Operation {
     Delete {
         paths: Vec<String>,
     },
+    Recycle {
+        paths: Vec<String>,
+    },
+    Restore {
+        ids: Vec<String>,
+        directory: Option<String>,
+    },
+    Purge {
+        ids: Vec<String>,
+    },
+    Link {
+        directory: String,
+        name: String,
+        target: String,
+        hard: bool,
+    },
+    Permissions {
+        path: String,
+        readonly: Option<bool>,
+        mode: Option<u32>,
+        acl: Option<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -106,7 +128,7 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn ordinary(metadata: &Metadata) -> bool {
+pub(crate) fn ordinary(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return false;
     }
@@ -185,6 +207,16 @@ fn selected(engine: &Engine, id: &str, path: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn selected_entry(engine: &Engine, id: &str, path: &str) -> Result<PathBuf> {
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let entry = destination(&directory(engine, id, parent)?, name)?;
+    let metadata = fs::symlink_metadata(&entry)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(entry);
+    }
+    selected(engine, id, path)
+}
+
 fn directory(engine: &Engine, id: &str, path: &str) -> Result<PathBuf> {
     let path = resolve(engine, id, path)?;
     ensure!(path.is_dir(), "请选择文件夹");
@@ -204,11 +236,13 @@ fn absent(path: &FsPath) -> Result<()> {
     }
 }
 
-fn validate_tree(engine: &Engine, path: &FsPath) -> Result<()> {
+fn validate_tree(engine: &Engine, path: &FsPath, allow_links: bool) -> Result<()> {
     for entry in WalkDir::new(path).follow_links(false) {
         let entry = entry?;
         ensure!(
-            ordinary(&fs::symlink_metadata(entry.path())?) && !engine.is_data_path(entry.path()),
+            (ordinary(&fs::symlink_metadata(entry.path())?)
+                || allow_links && entry.file_type().is_symlink())
+                && !engine.is_data_path(entry.path()),
             "目录包含特殊文件或应用数据：{}",
             entry.path().display()
         );
@@ -217,6 +251,9 @@ fn validate_tree(engine: &Engine, path: &FsPath) -> Result<()> {
 }
 
 fn protect_registered_roots(engine: &Engine, path: &FsPath) -> Result<()> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Ok(());
+    }
     for root in engine.list_roots()? {
         let stored = PathBuf::from(root.path);
         let canonical = fs::canonicalize(&stored).unwrap_or(stored);
@@ -252,8 +289,38 @@ fn copy_file(source: &FsPath, target: &FsPath) -> Result<()> {
     Ok(())
 }
 
+fn create_symbolic_link(target: &FsPath, link: &FsPath, _directory: bool) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link)?;
+    #[cfg(windows)]
+    if _directory {
+        std::os::windows::fs::symlink_dir(target, link)?;
+    } else {
+        std::os::windows::fs::symlink_file(target, link)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    bail!("当前系统不支持符号链接");
+    Ok(())
+}
+
+fn copy_link(source: &FsPath, target: &FsPath) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    #[cfg(windows)]
+    let directory = {
+        use std::os::windows::fs::FileTypeExt;
+        metadata.file_type().is_symlink_dir()
+    };
+    #[cfg(not(windows))]
+    let directory = metadata.is_dir();
+    create_symbolic_link(&fs::read_link(source)?, target, directory)
+}
+
 fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
-    if source.is_file() {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return copy_link(source, target);
+    }
+    if metadata.is_file() {
         return copy_file(source, target);
     }
     fs::create_dir(target)?;
@@ -263,8 +330,10 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
             let path = entry.path();
             let output = target.join(path.strip_prefix(source)?);
             let metadata = fs::symlink_metadata(path)?;
-            ensure!(ordinary(&metadata), "目录包含特殊文件");
-            if metadata.is_dir() {
+            ensure!(ordinary(&metadata) || metadata.file_type().is_symlink(), "目录包含特殊文件");
+            if metadata.file_type().is_symlink() {
+                copy_link(path, &output)?;
+            } else if metadata.is_dir() {
                 fs::create_dir(output)?;
             } else {
                 copy_file(path, &output)?;
@@ -279,7 +348,16 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
 }
 
 fn remove(path: &FsPath) -> Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if metadata.file_type().is_symlink_dir() {
+            fs::remove_dir(path)?;
+            return Ok(());
+        }
+    }
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
         fs::remove_dir_all(path)?;
     } else {
         fs::remove_file(path)?;
@@ -373,11 +451,12 @@ fn move_new(source: &FsPath, target: &FsPath) -> Result<()> {
 
 fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> Result<()> {
     ensure!(
-        !contains_path(source, target)?,
+        fs::symlink_metadata(source)?.file_type().is_symlink()
+            || !contains_path(source, target)?,
         "不能将文件或目录复制或移动到自身内部"
     );
     absent(target)?;
-    validate_tree(engine, source)?;
+    validate_tree(engine, source, true)?;
     if moving {
         protect_registered_roots(engine, source)?;
         move_new(source, target)
@@ -409,17 +488,19 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
         }
         Operation::Rename { path, name } => {
             let result = (|| -> Result<()> {
-                let source = selected(engine, id, &path)?;
+                let source = selected_entry(engine, id, &path)?;
                 let target = destination(source.parent().context("没有上级目录")?, &name)?;
                 if source == target {
                     return Ok(());
                 }
                 protect_registered_roots(engine, &source)?;
-                validate_tree(engine, &source)?;
+                validate_tree(engine, &source, true)?;
                 let alias = match fs::symlink_metadata(&target) {
                     Ok(metadata) => {
                         ensure!(
-                            ordinary(&metadata) && same_file::is_same_file(&source, &target)?,
+                            ordinary(&metadata)
+                                && ordinary(&fs::symlink_metadata(&source)?)
+                                && same_file::is_same_file(&source, &target)?,
                             "目标已存在"
                         );
                         for entry in fs::read_dir(source.parent().context("没有上级目录")?)? {
@@ -455,7 +536,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
             let parent = directory(engine, &destination_root, &parent)?;
             for path in paths {
                 let result = (|| -> Result<()> {
-                    let source = selected(engine, id, &path)?;
+                    let source = selected_entry(engine, id, &path)?;
                     let filename = match &name {
                         Some(name) => name.as_str(),
                         None => source
@@ -470,13 +551,62 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 report.record(path, result);
             }
         }
+        Operation::Recycle { paths } => {
+            ensure!(!paths.is_empty(), "请选择需要删除的文件");
+            for path in paths {
+                let result = recycle(engine, id, &path, &mut report.changed);
+                report.record(path, result);
+            }
+        }
+        Operation::Restore { ids, directory: parent } => {
+            ensure!(!ids.is_empty(), "请选择需要恢复的文件");
+            for entry in ids {
+                let result = restore(engine, id, &entry, parent.as_deref(), &mut report.changed);
+                report.record(entry, result);
+            }
+        }
+        Operation::Purge { ids } => {
+            ensure!(!ids.is_empty(), "请选择需要清除的文件");
+            for entry in ids {
+                let result = (|| -> Result<()> {
+                    let (_, folder) = trash_record(engine, id, &entry)?;
+                    remove(&folder)
+                })();
+                report.record(entry, result);
+            }
+        }
+        Operation::Link { directory: parent, name, target, hard } => {
+            let result = (|| -> Result<()> {
+                let target = selected(engine, id, &target)?;
+                let link = destination(&directory(engine, id, &parent)?, &name)?;
+                absent(&link)?;
+                if hard {
+                    ensure!(target.is_file(), "硬链接的目标必须是普通文件");
+                    fs::hard_link(&target, &link)?;
+                } else {
+                    create_symbolic_link(&target, &link, target.is_dir())?;
+                }
+                report.changed.push(link);
+                Ok(())
+            })();
+            report.record(name, result);
+        }
+        Operation::Permissions { path, readonly, mode, acl } => {
+            let result = (|| -> Result<()> {
+                let source = selected(engine, id, &path)?;
+                crate::file_properties::set_permissions(&source, readonly, mode, acl.as_deref())?;
+                report.changed.push(source);
+                Ok(())
+            })();
+            report.record(path, result);
+        }
         Operation::Delete { paths } => {
             ensure!(!paths.is_empty(), "请选择需要删除的文件");
             for path in paths {
                 let result = (|| -> Result<()> {
-                    let source = selected(engine, id, &path)?;
+                    let source = selected_entry(engine, id, &path)?;
                     protect_registered_roots(engine, &source)?;
-                    validate_tree(engine, &source)?;
+                    validate_tree(engine, &source, true)?;
                     report.changed.push(source.clone());
                     remove(&source)
                 })();
@@ -485,6 +615,122 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct TrashEntry {
+    id: String,
+    root_id: String,
+    original_path: String,
+    original_name: String,
+    kind: String,
+    deleted_at: String,
+}
+
+fn trash_directory(engine: &Engine) -> Result<PathBuf> {
+    let path = engine.data_directory().join("recycle-bin");
+    match fs::create_dir(&path) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::symlink_metadata(&path)?;
+    ensure!(ordinary(&metadata) && metadata.is_dir(), "回收站不可访问");
+    Ok(path)
+}
+
+fn trash_record(engine: &Engine, root: &str, id: &str) -> Result<(TrashEntry, PathBuf)> {
+    let id = uuid::Uuid::parse_str(id)?.to_string();
+    let folder = trash_directory(engine)?.join(&id);
+    let metadata = fs::symlink_metadata(&folder)?;
+    ensure!(ordinary(&metadata) && metadata.is_dir(), "回收站条目不可访问");
+    let record: TrashEntry = serde_json::from_slice(&fs::read(folder.join("entry.json"))?)?;
+    ensure!(record.id == id && record.root_id == root, "回收站条目不存在");
+    Ok((record, folder))
+}
+
+fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) -> Result<()> {
+    let source = selected_entry(engine, root, path)?;
+    protect_registered_roots(engine, &source)?;
+    validate_tree(engine, &source, true)?;
+    let metadata = fs::symlink_metadata(&source)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let folder = trash_directory(engine)?.join(&id);
+    fs::create_dir(&folder)?;
+    let record = TrashEntry {
+        id,
+        root_id: root.to_owned(),
+        original_path: path.to_owned(),
+        original_name: source.file_name().and_then(|value| value.to_str()).context("文件名称无效")?.to_owned(),
+        kind: if metadata.file_type().is_symlink() { "symlink" } else if metadata.is_dir() { "directory" } else { "file" }.to_owned(),
+        deleted_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let content = folder.join("content");
+    let result = (|| -> Result<()> {
+        let mut info = File::create_new(folder.join("entry.json"))?;
+        serde_json::to_writer(&mut info, &record)?;
+        info.sync_all()?;
+        changed.push(source.clone());
+        move_new(&source, &content)
+    })();
+    if result.is_err() && fs::symlink_metadata(&content).is_err() {
+        let _ = fs::remove_dir_all(&folder);
+    }
+    result
+}
+
+fn restore(engine: &Engine, root: &str, id: &str, parent: Option<&str>, changed: &mut Vec<PathBuf>) -> Result<()> {
+    let (record, folder) = trash_record(engine, root, id)?;
+    let content = folder.join("content");
+    let original_parent = record.original_path.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let target = destination(&directory(engine, root, parent.unwrap_or(original_parent))?, &record.original_name)?;
+    absent(&target)?;
+    changed.push(target.clone());
+    move_new(&content, &target)?;
+    fs::remove_dir_all(folder)?;
+    Ok(())
+}
+
+pub(crate) async fn list_trash(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<TrashEntry>>> {
+    Ok(Json(blocking(move || {
+        state.engine.with_file_operation(|| {
+            ensure!(state.engine.list_roots()?.iter().any(|root| root.id == id), "资料库不存在");
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(trash_directory(&state.engine)?)? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str()
+                    && let Ok((record, folder)) = trash_record(&state.engine, &id, name)
+                    && fs::symlink_metadata(folder.join("content")).is_ok()
+                {
+                    entries.push(record);
+                }
+            }
+            entries.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+            Ok(entries)
+        })
+    }).await?))
+}
+
+pub(crate) async fn properties(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<FileRequest>,
+) -> ApiResult<Json<crate::file_properties::Properties>> {
+    Ok(Json(blocking(move || {
+        state.engine.with_file_operation(|| {
+            let path = selected_entry(&state.engine, &id, &request.path)?;
+            crate::file_properties::properties(&path)
+        })
+    }).await?))
 }
 
 fn update_indexes(state: &AppState, report: &mut Report) -> Result<()> {
@@ -728,7 +974,7 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
     ensure!(!paths.is_empty(), "请选择文件或目录");
     let mut names = HashSet::new();
     for path in paths {
-        validate_tree(engine, path)?;
+        validate_tree(engine, path, false)?;
         ensure!(
             names.insert(path.file_name().context("文件名称无效")?),
             "下载的文件名称重复"
