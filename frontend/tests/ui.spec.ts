@@ -1603,3 +1603,30 @@ test('Office layout mode is optional and can return to structured preview', asyn
   await viewer.getByRole('button', { name: '关闭 Office 预览', exact: true }).click();
   await noOverflow(page);
 });
+
+
+test('encrypted PDF previews reject incorrect passwords and open with the correct password', async ({ page }) => {
+  await directorySetup(page);
+  const fixture = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'encrypted.pdf'));
+  const ticket = { id: 'encrypted-preview', length: fixture.length, revision: 'encrypted-fixture' };
+  await page.route('**/api/preview/capabilities', (route) => route.fulfill({ json: { pdf: true, office_layout: false, max_file_size_mb: 256 } }));
+  await page.route('**/api/roots/root1/layout?**', (route) => route.fulfill({ json: ticket }));
+  await page.route('**/api/layout/encrypted-preview', (route) => route.request().method() === 'DELETE' ? route.fulfill({ status: 204 }) : route.fulfill({ contentType: 'application/pdf', body: fixture }));
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
+  await page.getByRole('button', { name: '加载更多', exact: true }).click();
+  await page.getByRole('button', { name: '查看文档 待索引.pdf', exact: true }).click();
+  const viewer = page.getByRole('dialog', { name: 'PDF 文档预览', exact: true });
+  const password = viewer.getByLabel('PDF 密码', { exact: true });
+  await expect(password).toBeVisible();
+  await password.fill('incorrect-test-password');
+  await viewer.getByRole('button', { name: '打开 PDF', exact: true }).click();
+  await expect(viewer.getByText('密码错误，请重新输入。', { exact: true })).toBeVisible();
+  await password.fill('layout-preview-password');
+  await viewer.getByRole('button', { name: '打开 PDF', exact: true }).click();
+  await expect(viewer.locator('.layout-canvas')).toBeVisible();
+  await expect(viewer.locator('.layout-text-layer')).toContainText('Protected preview verification');
+  await expect(password).toHaveCount(0);
+  await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
+  await expect(viewer).toHaveCount(0);
+});
