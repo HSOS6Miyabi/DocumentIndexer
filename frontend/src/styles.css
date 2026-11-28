@@ -5361,3 +5361,7 @@ select {
   color: var(--body);
   font: 12px/1.6 ui-monospace, monospace;
 }
+
+.batch-rename-entry { padding: 10px 12px; }
+.batch-rename-entry + .batch-rename-entry { border-top: 1px solid var(--line); }
+.batch-rename-entry .field { margin: 0; }

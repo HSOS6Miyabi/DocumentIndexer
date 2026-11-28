@@ -167,3 +167,13 @@ GET /api/roots/{id}/trash 返回回收站条目（id、original_path、original_
 ```
 
 恢复时省略 directory 或传入 null 表示原目录，传入空字符串表示资料库根目录。权限操作每次仅修改一种属性。mode 为 Unix 权限位的十进制整数（384 对应八进制 0600）。Windows ACL 使用 D: 开头的 DACL SDDL，Linux 使用 POSIX ACL，macOS 使用原生 ACE 列表。编辑时返回原始文本编码及内容版本；保存使用原编码。
+
+### 批量重命名与 ZIP 文件
+
+```json
+{"action":"batch_rename","entries":[{"path":"项目/旧方案.md","name":"新方案.md"}]}
+{"action":"compress","paths":["项目/方案.md"],"directory":"项目","name":"资料.zip"}
+{"action":"extract_archive","path":"项目/资料.zip","directory":"项目","name":"解压后的资料"}
+```
+
+ZIP 解压需要新建目标文件夹，拒绝绝对路径、父目录路径、符号链接和特殊文件；最多处理 100000 个条目和 8 GiB 解压数据。文件名冲突时保留已有文件。

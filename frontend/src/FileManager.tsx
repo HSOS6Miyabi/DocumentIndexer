@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine, ClipboardPaste, Copy, FilePlus2, FolderPlus, FolderOpen,
-  Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw,
+  Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw, FileArchive, FolderArchive,
 } from 'lucide-react';
 import type { DirectoryEntry, DirectoryEntries, FileClipboard, FileOperationReport, SourceRoot } from './types';
 import { api, authHeaders, errorText, post, requireOk } from './api';
 import { Button, Field, Modal, Select, TextInput, CopyButton } from './ui';
 
-type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties';
+type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties' | 'compress' | 'extract' | 'batchRename';
 type TextDocument = { content: string; revision: string; encoding?: string };
 type TrashEntry = { id: string; original_path: string; original_name: string; kind: string; deleted_at: string };
 type Properties = {
@@ -105,6 +105,9 @@ export default function FileManager(props: Props) {
   const [detailPath, setDetailPath] = useState('');
   const [permissionMode, setPermissionMode] = useState('');
   const [acl, setAcl] = useState('');
+  const [renameNames, setRenameNames] = useState<Record<string, string>>({});
+  const [renameSearch, setRenameSearch] = useState('');
+  const [renameReplace, setRenameReplace] = useState('');
   const [linkTarget, setLinkTarget] = useState('');
   const [hardLink, setHardLink] = useState(false);
   const [replacement, setReplacement] = useState<File | null>(null);
@@ -151,6 +154,11 @@ export default function FileManager(props: Props) {
 
   function open(next: Dialog) {
     setName(next === 'rename' && single ? single.name : next === 'duplicate' && single ? duplicateName(single) : '');
+    if (next === 'compress') setName(single ? single.name + '.zip' : '文件归档.zip');
+    if (next === 'extract' && single) setName(single.name.replace(/\.zip$/i, ''));
+    setRenameNames(Object.fromEntries(selected.map((entry) => [entry.path, entry.name])));
+    setRenameSearch('');
+    setRenameReplace('');
     setDestinationRoot(root.id);
     setDestinationPath(path);
     setText(null);
@@ -313,6 +321,12 @@ export default function FileManager(props: Props) {
         report = await transfer({ root_id: root.id, paths: [single.path], move: false }, root.id, path, name);
       } else if (dialog === 'delete' || dialog === 'recycle') {
         report = await post(operationUrl, { action: dialog, paths: selected.map((entry) => entry.path) });
+      } else if (dialog === 'compress') {
+        report = await post(operationUrl, { action: 'compress', paths: selected.map((entry) => entry.path), directory: path, name });
+      } else if (dialog === 'extract' && single) {
+        report = await post(operationUrl, { action: 'extract_archive', path: single.path, directory: path, name });
+      } else if (dialog === 'batchRename') {
+        report = await post(operationUrl, { action: 'batch_rename', entries: selected.map((entry) => ({ path: entry.path, name: renameNames[entry.path] })) });
       } else if (dialog === 'link') {
         report = await post(operationUrl, { action: 'link', directory: path, name, target: linkTarget, hard: hardLink });
       } else if (destinationDialog) {
@@ -357,9 +371,10 @@ export default function FileManager(props: Props) {
     file: '新建文件', folder: '新建文件夹', rename: '重命名', duplicate: '创建副本', delete: '永久删除',
     copy: '复制到目录', move: '移动到目录', edit: '编辑原始文本', replace: '替换原始文件',
     recycle: '移入回收站', trash: '回收站', link: '创建链接', properties: '文件属性与权限',
+    compress: '压缩为 ZIP', extract: '解压 ZIP', batchRename: '批量重命名',
   };
-  const requiresName = dialog === 'file' || dialog === 'folder' || dialog === 'rename' || dialog === 'duplicate' || dialog === 'link';
-  const invalid = requiresName && !name.trim() || dialog === 'link' && !linkTarget.trim() || dialog === 'edit' && !text ||
+  const requiresName = dialog === 'file' || dialog === 'folder' || dialog === 'rename' || dialog === 'duplicate' || dialog === 'link' || dialog === 'compress' || dialog === 'extract';
+  const invalid = requiresName && !name.trim() || dialog === 'batchRename' && selected.some((entry) => !renameNames[entry.path]?.trim()) || dialog === 'link' && !linkTarget.trim() || dialog === 'edit' && !text ||
     dialog === 'replace' && !replacement || destinationDialog && (!destinationEntries || destinationBusy);
 
   return (
@@ -403,6 +418,7 @@ export default function FileManager(props: Props) {
       {selected.length > 0 && (
         <div className="file-actions selection-actions">
           <Button variant="secondary" disabled={blocked || !single} onClick={() => open('rename')}><Pencil size={15} />重命名</Button>
+          {selected.length > 1 && <Button variant="secondary" disabled={blocked} onClick={() => open('batchRename')}><Pencil size={15} />批量重命名</Button>}
           <Button variant="secondary" disabled={blocked || !single} onClick={() => open('duplicate')}><Copy size={15} />创建副本</Button>
           <Button variant="secondary" disabled={blocked} onClick={() => setClipboard(false)}><Copy size={15} />复制</Button>
           <Button variant="secondary" disabled={blocked} onClick={() => setClipboard(true)}><Scissors size={15} />剪切</Button>
@@ -411,6 +427,8 @@ export default function FileManager(props: Props) {
           <Button variant="secondary" disabled={blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={download}><ArrowDownToLine size={15} />下载</Button>
           <Button variant="secondary" disabled={blocked || single?.kind !== 'file'} onClick={() => open('edit')}><FilePenLine size={15} />编辑文本</Button>
           <Button variant="secondary" disabled={blocked || single?.kind !== 'file'} onClick={() => open('replace')}><FileUp size={15} />替换文件</Button>
+          <Button variant="secondary" disabled={blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={() => open('compress')}><FileArchive size={15} />压缩为 ZIP</Button>
+          {single?.kind === 'file' && single.extension.toLowerCase() === 'zip' && <Button variant="secondary" disabled={blocked} onClick={() => open('extract')}><FolderArchive size={15} />解压 ZIP</Button>}
           <Button variant="secondary" disabled={blocked || !single} onClick={() => open('properties')}><Info size={15} />属性与权限</Button>
           <Button variant="secondary" disabled={blocked} onClick={() => open('recycle')}><ArchiveRestore size={15} />移入回收站</Button>
           <Button variant="danger" disabled={blocked} onClick={() => open('delete')}><Trash2 size={15} />删除</Button>
@@ -421,10 +439,29 @@ export default function FileManager(props: Props) {
       {!busy && message && <p role="status" className="file-operation-progress">{message}</p>}
       {!dialog && issues.length > 0 && <div className="error-card file-operation-errors" role="alert">{issues.map((issue, index) => <div key={index}>{issue}</div>)}</div>}
       {dialog && (
-        <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || destinationDialog}>
+        <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || dialog === 'batchRename' || destinationDialog}>
           <form onSubmit={(event) => { event.preventDefault(); if (!invalid && !busy && dialog !== 'trash' && dialog !== 'properties') void submit(); }}>
             {requiresName && <Field label="文件名称"><TextInput autoFocus value={name} disabled={busy} onChange={(event) => setName(event.target.value)} required /></Field>}
             {(dialog === 'delete' || dialog === 'recycle') && <div className="file-delete-confirmation"><p>{dialog === 'delete' ? '将永久删除' : '将移入回收站'}以下 {selected.length} 项及文件夹中的全部内容。</p><ul>{selected.map((entry) => <li key={entry.path}>{entry.name}</li>)}</ul></div>}
+            {dialog === 'batchRename' && (
+              <div className="file-advanced-fields">
+                <div className="permission-edit">
+                  <TextInput aria-label="查找名称中的文本" placeholder="查找文本" value={renameSearch} disabled={busy} onChange={(event) => setRenameSearch(event.target.value)} />
+                  <TextInput aria-label="替换为" placeholder="替换为" value={renameReplace} disabled={busy} onChange={(event) => setRenameReplace(event.target.value)} />
+                  <Button type="button" variant="secondary" disabled={busy || !renameSearch} onClick={() => setRenameNames(Object.fromEntries(selected.map((entry) => [entry.path, entry.name.replaceAll(renameSearch, renameReplace)])))}>应用替换</Button>
+                </div>
+                <div className="trash-list">{selected.map((entry) => (
+                  <div className="batch-rename-entry" key={entry.path}>
+                    <Field label={entry.name}>
+                      <TextInput aria-label={'新名称 ' + entry.name} value={renameNames[entry.path] || ''} disabled={busy} onChange={(event) => setRenameNames((previous) => ({ ...previous, [entry.path]: event.target.value }))} />
+                    </Field>
+                  </div>
+                ))}</div>
+                <p className="field-hint">每个文件单独处理；同名目标会保留原文件。</p>
+              </div>
+            )}
+            {dialog === 'compress' && <p className="field-hint">将所选文件和文件夹压缩到当前目录中的新 ZIP 文件。</p>}
+            {dialog === 'extract' && <p className="field-hint">将 ZIP 解压到当前目录中的新文件夹，保留归档内的目录结构。</p>}
             {dialog === 'link' && (
               <div className="file-advanced-fields">
                 <Field label="链接目标（资料库内相对路径）" hint="例如 项目/方案.md。符号链接不会被跟随或建立索引。">

@@ -1337,3 +1337,38 @@ test('recycle bin, links and file properties can be managed from the directory p
   await recycle.getByRole('button', { name: '关闭', exact: true }).last().click();
   await noOverflow(page);
 });
+
+
+test('file manager supports batch renaming and server-side ZIP operations', async ({ page }) => {
+  await directorySetup(page);
+  const requests: Record<string, unknown>[] = [];
+  await page.route('**/api/roots/root1/operations', async (route) => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ json: { items: [{ path: body.name || body.entries?.[0]?.path, error: null }], index_errors: [] } });
+  });
+  await openProjectDirectory(page);
+  const manager = page.getByRole('region', { name: '文件管理' });
+  await manager.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
+  await manager.getByRole('button', { name: '批量重命名', exact: true }).click();
+  const rename = page.getByRole('dialog', { name: '批量重命名' });
+  await rename.getByRole('textbox', { name: '查找名称中的文本' }).fill('方案');
+  await rename.getByRole('textbox', { name: '替换为' }).fill('新方案');
+  await rename.getByRole('button', { name: '应用替换' }).click();
+  await expect(rename.getByRole('textbox', { name: '新名称 方案.md' })).toHaveValue('新方案.md');
+  await rename.getByRole('button', { name: '确认', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({
+    action: 'batch_rename', entries: [{ path: '项目/子目录', name: '子目录' }, { path: '项目/方案.md', name: '新方案.md' }],
+  });
+  await expect(rename).toHaveCount(0);
+  await manager.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
+  await manager.getByRole('button', { name: '压缩为 ZIP', exact: true }).click();
+  const compress = page.getByRole('dialog', { name: '压缩为 ZIP' });
+  await compress.getByRole('textbox', { name: '文件名称' }).fill('资料.zip');
+  await compress.getByRole('button', { name: '确认', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({
+    action: 'compress', paths: ['项目/子目录', '项目/方案.md'], directory: '项目', name: '资料.zip',
+  });
+  await expect(compress).toHaveCount(0);
+  await noOverflow(page);
+});

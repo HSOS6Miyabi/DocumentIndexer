@@ -62,12 +62,31 @@ pub(crate) enum Operation {
         target: String,
         hard: bool,
     },
+    Compress {
+        paths: Vec<String>,
+        directory: String,
+        name: String,
+    },
+    ExtractArchive {
+        path: String,
+        directory: String,
+        name: String,
+    },
+    BatchRename {
+        entries: Vec<RenameItem>,
+    },
     Permissions {
         path: String,
         readonly: Option<bool>,
         mode: Option<u32>,
         acl: Option<String>,
     },
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RenameItem {
+    path: String,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -324,10 +343,12 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
         return copy_link(source, target);
     }
     if metadata.is_file() {
-        return copy_file(source, target);
+        copy_file(source, target)?;
+        return fs::set_permissions(target, metadata.permissions()).map_err(Into::into);
     }
     fs::create_dir(target)?;
     let result = (|| -> Result<()> {
+        let mut directories = vec![(target.to_owned(), metadata.permissions())];
         for entry in WalkDir::new(source)
             .min_depth(1)
             .follow_links(false)
@@ -344,10 +365,15 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
             if metadata.file_type().is_symlink() {
                 copy_link(path, &output)?;
             } else if metadata.is_dir() {
-                fs::create_dir(output)?;
+                fs::create_dir(&output)?;
+                directories.push((output, metadata.permissions()));
             } else {
                 copy_file(path, &output)?;
+                fs::set_permissions(&output, metadata.permissions())?;
             }
+        }
+        for (directory, permissions) in directories.into_iter().rev() {
+            fs::set_permissions(directory, permissions)?;
         }
         Ok(())
     })();
@@ -607,6 +633,60 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 Ok(())
             })();
             report.record(name, result);
+        }
+        Operation::Compress {
+            paths,
+            directory: parent,
+            name,
+        } => {
+            let result = (|| -> Result<()> {
+                ensure!(name.to_ascii_lowercase().ends_with(".zip"), "请使用 .zip 扩展名");
+                let target = destination(&directory(engine, id, &parent)?, &name)?;
+                absent(&target)?;
+                let paths = paths
+                    .iter()
+                    .map(|path| selected(engine, id, path))
+                    .collect::<Result<Vec<_>>>()?;
+                let (temporary, file) = zip_paths(engine, &paths)?;
+                drop(file);
+                report.changed.push(target.clone());
+                copy_file(&temporary.0, &target)
+            })();
+            report.record(name, result);
+        }
+        Operation::ExtractArchive {
+            path,
+            directory: parent,
+            name,
+        } => {
+            let result = (|| -> Result<()> {
+                let source = selected(engine, id, &path)?;
+                let target = destination(&directory(engine, id, &parent)?, &name)?;
+                absent(&target)?;
+                report.changed.push(target.clone());
+                extract_zip(&source, &target)
+            })();
+            report.record(path, result);
+        }
+        Operation::BatchRename { entries } => {
+            ensure!(!entries.is_empty(), "请选择需要重命名的文件");
+            let mut seen = std::collections::HashSet::new();
+            for entry in entries {
+                if !seen.insert(entry.path.clone()) {
+                    report.record(entry.path, Err(anyhow::anyhow!("重复的源路径")));
+                    continue;
+                }
+                let result = apply(
+                    engine,
+                    id,
+                    Operation::Rename {
+                        path: entry.path,
+                        name: entry.name,
+                    },
+                )?;
+                report.items.extend(result.items);
+                report.changed.extend(result.changed);
+            }
         }
         Operation::Permissions {
             path,
@@ -915,7 +995,14 @@ struct Temporary(PathBuf);
 impl Temporary {
     fn create(parent: &FsPath) -> Result<(Self, File)> {
         let path = parent.join(format!(".document-indexer-{}", uuid::Uuid::new_v4()));
-        let file = File::create_new(&path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
         Ok((Self(path), file))
     }
 }
@@ -1098,7 +1185,9 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
     }
     let (temporary, file) = Temporary::create(engine.data_directory())?;
     let mut archive = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().large_file(true);
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(true);
     for path in paths {
         let parent = path.parent().context("没有上级目录")?;
         for entry in WalkDir::new(path)
@@ -1131,6 +1220,55 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
     drop(file);
     let file = File::open(&temporary.0)?;
     Ok((temporary, file))
+}
+
+fn extract_zip(source: &FsPath, target: &FsPath) -> Result<()> {
+    const MAX_ENTRIES: usize = 100_000;
+    const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    let mut archive = zip::ZipArchive::new(File::open(source)?)?;
+    ensure!(archive.len() <= MAX_ENTRIES, "ZIP 条目数量超过 100000");
+    fs::create_dir(target)?;
+    let result = (|| -> Result<()> {
+        let mut total = 0u64;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            let name = entry.name().trim_end_matches('/');
+            ensure!(!name.is_empty() && name.len() <= 4096, "ZIP 条目路径无效");
+            let mut output = target.to_owned();
+            for part in name.split('/') {
+                validate_name(part)?;
+                ensure!(!part.contains(':'), "ZIP 条目路径无效");
+                output.push(part);
+            }
+            if let Some(mode) = entry.unix_mode() {
+                let kind = mode & 0o170000;
+                ensure!(
+                    kind == 0 || kind == 0o100000 || kind == 0o040000,
+                    "ZIP 包含符号链接或特殊文件"
+                );
+            }
+            if entry.is_dir() {
+                fs::create_dir_all(&output)?;
+                continue;
+            }
+            let size = entry.size();
+            total = total.checked_add(size).context("ZIP 解压大小超出范围")?;
+            ensure!(total <= MAX_BYTES, "ZIP 解压后的文件超过 8 GiB");
+            fs::create_dir_all(output.parent().context("ZIP 条目缺少上级目录")?)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output)?;
+            let copied = io::copy(&mut (&mut entry).take(size + 1), &mut file)?;
+            ensure!(copied == size, "ZIP 条目的实际大小与声明不一致");
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(target);
+    }
+    result
 }
 
 fn attachment(name: &str) -> String {
