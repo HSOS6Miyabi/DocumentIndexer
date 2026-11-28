@@ -82,7 +82,7 @@ const provider = createServer(async (request, response) => {
     );
   } else if (request.url === '/vision') {
     const image = body.messages?.[0]?.content?.find((item) => item.type === 'image_url');
-    assert.match(image?.image_url?.url || '', /^data:image\/(png|jpeg);base64,/);
+    assert.match(image?.image_url?.url || '', /^data:image\/(png|jpeg|gif|webp);base64,/);
     assert.equal(body.stream, false);
     response.setHeader('Content-Type', 'application/json');
     response.end(JSON.stringify({ choices: [{ message: { content: '图片展示了示例图形和可辨认的文字。' }, finish_reason: 'stop' }] }));
