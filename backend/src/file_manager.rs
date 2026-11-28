@@ -287,6 +287,90 @@ fn remove(path: &FsPath) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn c_path(path: &FsPath) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+#[cfg(target_os = "linux")]
+fn rename_exclusive(source: &FsPath, target: &FsPath) -> io::Result<()> {
+    let source = c_path(source)?;
+    let target = c_path(target)?;
+    // Both paths are valid NUL-terminated strings throughout the syscall.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Err(error)
+}
+
+#[cfg(target_os = "macos")]
+fn rename_exclusive(source: &FsPath, target: &FsPath) -> io::Result<()> {
+    let source = c_path(source)?;
+    let target = c_path(target)?;
+    // Both paths remain valid and NUL-terminated throughout the call.
+    let result = unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Err(error)
+}
+
+#[cfg(windows)]
+fn rename_exclusive(source: &FsPath, target: &FsPath) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+    // The UTF-16 paths are NUL-terminated; zero flags disallow replacement.
+    let result = unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_exclusive(_source: &FsPath, _target: &FsPath) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn move_new(source: &FsPath, target: &FsPath) -> Result<()> {
+    match rename_exclusive(source, target) {
+        Ok(()) => return Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported
+            ) => {}
+        Err(error) => return Err(error.into()),
+    }
+    copy_tree(source, target)?;
+    remove(source).context("文件已复制，但未能完全删除源文件")
+}
+
 fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> Result<()> {
     ensure!(
         !contains_path(source, target)?,
@@ -296,17 +380,10 @@ fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> 
     validate_tree(engine, source)?;
     if moving {
         protect_registered_roots(engine, source)?;
-        match fs::rename(source, target) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
-            Err(error) => return Err(error.into()),
-        }
+        move_new(source, target)
+    } else {
+        copy_tree(source, target)
     }
-    copy_tree(source, target)?;
-    if moving {
-        remove(source).context("文件已复制，但未能完全删除源文件")?;
-    }
-    Ok(())
 }
 
 fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
@@ -339,19 +416,30 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 }
                 protect_registered_roots(engine, &source)?;
                 validate_tree(engine, &source)?;
-                match fs::symlink_metadata(&target) {
+                let alias = match fs::symlink_metadata(&target) {
                     Ok(metadata) => {
                         ensure!(
-                            ordinary(&metadata) && fs::canonicalize(&target)? == source,
+                            ordinary(&metadata) && same_file::is_same_file(&source, &target)?,
                             "目标已存在"
                         );
+                        for entry in fs::read_dir(source.parent().context("没有上级目录")?)? {
+                            ensure!(
+                                Some(entry?.file_name().as_os_str()) != target.file_name(),
+                                "目标已存在"
+                            );
+                        }
+                        true
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                     Err(error) => return Err(error.into()),
-                }
+                };
                 report.changed.extend([source.clone(), target.clone()]);
-                fs::rename(source, target)?;
-                Ok(())
+                if alias {
+                    fs::rename(source, target)?;
+                    Ok(())
+                } else {
+                    move_new(&source, &target)
+                }
             })();
             report.record(path, result);
         }
@@ -776,4 +864,26 @@ fn download_response(
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_never_replaces_an_existing_destination() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source.txt");
+        let target = directory.path().join("target.txt");
+        fs::write(&source, "source")?;
+        fs::write(&target, "target")?;
+        assert!(move_new(&source, &target).is_err());
+        assert_eq!(fs::read_to_string(&source)?, "source");
+        assert_eq!(fs::read_to_string(&target)?, "target");
+        fs::remove_file(&target)?;
+        move_new(&source, &target)?;
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&target)?, "source");
+        Ok(())
+    }
 }

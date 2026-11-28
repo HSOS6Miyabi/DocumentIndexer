@@ -1,6 +1,6 @@
 [package]
 name = "document-indexer"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 
@@ -39,6 +39,12 @@ schemars = "1"
 mime_guess = "2"
 fs2 = "0.4"
 subtle = "2"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3"

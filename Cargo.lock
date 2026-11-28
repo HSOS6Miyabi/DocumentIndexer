@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "document-indexer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -812,6 +812,7 @@ dependencies = [
  "futures-util",
  "globset",
  "http-body-util",
+ "libc",
  "mime_guess",
  "notify",
  "pdf-extract",
@@ -837,6 +838,7 @@ dependencies = [
  "usearch",
  "uuid",
  "walkdir",
+ "windows-sys 0.61.2",
  "zip 6.0.0",
 ]
 
