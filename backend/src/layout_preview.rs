@@ -564,9 +564,13 @@ pub(crate) async fn pdf(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let data = blocking(move || state.engine.with_file_read(|| state.layout_preview.read(&id)))
-        .await?
-        .ok_or_else(|| ApiError(StatusCode::GONE, "版式预览已失效，请重新打开文件".into()))?;
+    let data = blocking(move || {
+        state
+            .engine
+            .with_file_read(|| state.layout_preview.read(&id))
+    })
+    .await?
+    .ok_or_else(|| ApiError(StatusCode::GONE, "版式预览已失效，请重新打开文件".into()))?;
     let len = data.len();
     let mut response = if let Some(range) = headers.get(header::RANGE) {
         let Some((start, end)) = range.to_str().ok().and_then(|value| byte_range(value, len))

@@ -807,5 +807,8 @@ async fn removed_library_cannot_purge_recycle_bin_entries() {
         &app.operation(&added.id, json!({"action":"restore","ids":[id]}))
             .await,
     );
-    assert_eq!(fs::read(source.join("recover.txt")).unwrap(), b"recoverable");
+    assert_eq!(
+        fs::read(source.join("recover.txt")).unwrap(),
+        b"recoverable"
+    );
 }
