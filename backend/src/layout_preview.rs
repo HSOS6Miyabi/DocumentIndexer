@@ -321,7 +321,11 @@ fn terminate(child: &mut Child) {
 }
 
 #[cfg(target_os = "macos")]
-fn configure_macos_fonts(command: &mut Command, renderer: &FsPath, directory: &FsPath) -> Result<()> {
+fn configure_macos_fonts(
+    command: &mut Command,
+    renderer: &FsPath,
+    directory: &FsPath,
+) -> Result<()> {
     if std::env::var_os("FONTCONFIG_FILE").is_some() {
         return Ok(());
     }
