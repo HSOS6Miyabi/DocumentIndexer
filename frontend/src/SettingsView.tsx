@@ -66,6 +66,9 @@ export default function SettingsView({
     return () => request.abort();
   }, [tab, ocrRefresh]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(config);
+  const missingLanguages = draft.indexing.ocr.enabled && ocrCapabilities?.image_ocr
+    ? draft.indexing.ocr.languages.split('+').filter((language) => !ocrCapabilities.languages.includes(language))
+    : [];
   async function save(next: AppConfig, quiet = false) {
     setSaving(true);
     setError('');
@@ -180,6 +183,7 @@ export default function SettingsView({
           title="模型与设置"
           description="选择喜欢的模型，按自己的方式检索与思考。"
         />
+        <fieldset className="settings-fields" disabled={saving}>
         <div className="settings-tabs" role="tablist" aria-label="设置分类">
           {[
             { id: 'models', label: '模型服务', icon: BrainCircuit },
@@ -550,9 +554,7 @@ export default function SettingsView({
                 <Button variant="secondary" onClick={() => setOcrRefresh((value) => value + 1)}>重新检查</Button>
               </div>
               <div className="form-grid">
-                <Field label="OCR 语言" hint={ocrCapabilities?.languages.length
-                  ? '已安装：' + ocrCapabilities.languages.join(', ')
-                  : '语言代码使用 + 分隔，例如 chi_sim+eng'}>
+                <Field label="OCR 语言" hint="语言代码使用 + 分隔，例如 chi_sim+eng">
                   <TextInput
                     aria-label="OCR 语言"
                     value={draft.indexing.ocr.languages}
@@ -571,6 +573,13 @@ export default function SettingsView({
                   />
                 </Field>
               </div>
+              {!!ocrCapabilities?.languages.length && (
+                <details className="ocr-language-list">
+                  <summary>查看已安装语言（{ocrCapabilities.languages.length}）</summary>
+                  <div>{ocrCapabilities.languages.join(', ')}</div>
+                </details>
+              )}
+              {missingLanguages.length > 0 && <p className="ocr-language-missing" role="status">尚未安装：{missingLanguages.join(', ')}</p>}
               <div className="setting-row">
                 <div>
                   <strong>识别含文本层的 PDF 页面</strong>
@@ -588,12 +597,13 @@ export default function SettingsView({
           </>
         )}
         {tab === 'recovery' && <RecoveryPanel />}
+        </fieldset>
         {error && (
           <p className="error-card" role="alert">
             {error}
           </p>
         )}
-        <div className={`settings-save ${dirty ? 'dirty' : ''}`}>
+        {(tab !== 'recovery' || dirty) && <div className={`settings-save ${dirty ? 'dirty' : ''}`}>
           <span>{dirty ? '有尚未保存的设置' : '设置已同步'}</span>
           <div>
             <Button
@@ -625,7 +635,7 @@ export default function SettingsView({
               保存设置
             </Button>
           </div>
-        </div>
+        </div>}
       </div>
       {editing && (
         <ModelEditor

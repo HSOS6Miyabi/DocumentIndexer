@@ -105,7 +105,7 @@ jobs:
         working-directory: frontend
       - name: Upload native application test results
         uses: actions/upload-artifact@v4
-        if: failure()
+        if: always()
         with:
           name: live-test-report-${{ matrix.platform }}
           path: |
@@ -190,7 +190,7 @@ jobs:
           DOCUMENT_INDEXER_TEST_OCR: ${{ matrix.renderer == 1 && '1' || '' }}
       - name: Upload container application test results
         uses: actions/upload-artifact@v4
-        if: failure()
+        if: always()
         with:
           name: live-test-report-container-${{ matrix.renderer }}
           path: |

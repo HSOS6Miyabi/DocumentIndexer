@@ -88,25 +88,48 @@ export default function FileManager(props: Props) {
   const folderInput = useRef<HTMLInputElement>(null);
   const operationLock = useRef(false);
   const editorRequest = useRef<AbortController | null>(null);
+  const destinationRequest = useRef<AbortController | null>(null);
+  const selectAllRef = useRef<HTMLInputElement>(null);
   const all = entries.length > 0 && entries.every((entry) => selection.includes(entry.path));
   const blocked = disabled || busy || dialog !== null;
   const destinationDialog = dialog === 'copy' || dialog === 'move';
   useEffect(() => {
     folderInput.current?.setAttribute('webkitdirectory', '');
   }, []);
-  useEffect(() => () => editorRequest.current?.abort(), []);
+  useEffect(() => () => {
+    editorRequest.current?.abort();
+    destinationRequest.current?.abort();
+  }, []);
   useEffect(() => {
-    if (!destinationDialog) return;
+    if (selectAllRef.current) selectAllRef.current.indeterminate = selected.length > 0 && !all;
+  }, [selected.length, all]);
+  async function loadDestination(offset = 0) {
+    destinationRequest.current?.abort();
     const request = new AbortController();
-    setDestinationEntries(null);
+    destinationRequest.current = request;
+    if (!offset) setDestinationEntries(null);
     setDestinationError('');
     setDestinationBusy(true);
-    const query = new URLSearchParams({ path: destinationPath, offset: '0', limit: '200' });
-    api<DirectoryEntries>(endpoint(destinationRoot, 'entries?' + query), { signal: request.signal })
-      .then((value) => { if (!request.signal.aborted) setDestinationEntries(value); })
-      .catch((error) => { if (!request.signal.aborted) setDestinationError(errorText(error)); })
-      .finally(() => { if (!request.signal.aborted) setDestinationBusy(false); });
-    return () => request.abort();
+    try {
+      const query = new URLSearchParams({ path: destinationPath, offset: String(offset), limit: '200' });
+      const value = await api<DirectoryEntries>(endpoint(destinationRoot, 'entries?' + query), { signal: request.signal });
+      if (request.signal.aborted || destinationRequest.current !== request) return;
+      setDestinationEntries((previous) => {
+        if (!offset || previous?.root_id !== value.root_id || previous.path !== value.path) return value;
+        const entries = new Map(previous.entries.map((entry) => [entry.path, entry]));
+        for (const entry of value.entries) entries.set(entry.path, entry);
+        return { ...value, entries: [...entries.values()] };
+      });
+    } catch (error) {
+      if (!request.signal.aborted) setDestinationError(errorText(error));
+    } finally {
+      if (!request.signal.aborted && destinationRequest.current === request) setDestinationBusy(false);
+    }
+  }
+  useEffect(() => {
+    if (!destinationDialog) return;
+    void loadDestination();
+    return () => destinationRequest.current?.abort();
   }, [destinationDialog, destinationRoot, destinationPath]);
   useEffect(() => {
     setDialog(null);
@@ -374,7 +397,7 @@ export default function FileManager(props: Props) {
         }} />
       </div>
       <div className="file-selection-bar">
-        <label><input type="checkbox" checked={all} disabled={blocked || !entries.length} onChange={(event) => onSelection(event.target.checked ? entries.map((entry) => entry.path) : [])} />选择已显示的文件（{selected.length}）</label>
+        <label><input ref={selectAllRef} type="checkbox" checked={all} disabled={blocked || !entries.length} onChange={(event) => onSelection(event.target.checked ? entries.map((entry) => entry.path) : [])} />选择已显示的文件（{selected.length}）</label>
         {clipboard && (
           <div className="file-actions">
             <Button variant="secondary" disabled={blocked || !roots.some((item) => item.id === clipboard.root_id)} onClick={() => void run(async () => {
@@ -506,16 +529,11 @@ export default function FileManager(props: Props) {
                 <p className="destination-path">{roots.find((item) => item.id === destinationRoot)?.name} / {destinationPath}</p>
                 <Button type="button" variant="secondary" disabled={busy || !destinationPath} onClick={() => setDestinationPath(destinationPath.split('/').slice(0, -1).join('/'))}>上一级</Button>
                 {destinationBusy && <p role="status">正在读取目标目录…</p>}
-                {destinationError && <p role="alert" className="error-card">{destinationError}</p>}
+                {destinationError && <div className="error-card"><p role="alert">{destinationError}</p><Button type="button" variant="secondary" disabled={busy || destinationBusy} onClick={() => void loadDestination()}>重新读取目标目录</Button></div>}
                 <div className="file-destination-list">
                   {destinationEntries?.entries.filter((entry) => entry.kind === 'directory').map((entry) => <Button type="button" key={entry.path} variant="ghost" disabled={busy} onClick={() => setDestinationPath(entry.path)}><FolderOpen size={16} />{entry.name}</Button>)}
                 </div>
-                {destinationEntries?.next_offset != null && <Button type="button" variant="secondary" busy={destinationBusy} disabled={busy} onClick={() => {
-                  const previous = destinationEntries;
-                  setDestinationBusy(true);
-                  const query = new URLSearchParams({ path: destinationPath, offset: String(previous.next_offset), limit: '200' });
-                  void api<DirectoryEntries>(endpoint(destinationRoot, 'entries?' + query)).then((next) => setDestinationEntries((current) => current === previous ? { ...next, entries: [...previous.entries, ...next.entries] } : current)).catch((error) => setDestinationError(errorText(error))).finally(() => setDestinationBusy(false));
-                }}>加载更多目标目录</Button>}
+                {destinationEntries?.next_offset != null && <Button type="button" variant="secondary" busy={destinationBusy} disabled={busy} onClick={() => void loadDestination(destinationEntries.next_offset!)}>加载更多目标目录</Button>}
                 <p className="field-hint">同名目标会保留原有文件，并报告冲突。</p>
               </div>
             )}

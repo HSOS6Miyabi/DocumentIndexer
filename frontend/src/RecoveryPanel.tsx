@@ -18,8 +18,10 @@ interface RecoveryListing {
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return bytes + ' B';
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KiB';
-  return (bytes / (1024 * 1024)).toFixed(1) + ' MiB';
+  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + ' KiB';
+  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + ' MiB';
+  if (bytes < 1024 ** 4) return (bytes / 1024 ** 3).toFixed(1) + ' GiB';
+  return (bytes / 1024 ** 4).toFixed(1) + ' TiB';
 }
 
 export default function RecoveryPanel() {
@@ -32,6 +34,7 @@ export default function RecoveryPanel() {
   useEffect(() => {
     const request = new AbortController();
     setLoading(true);
+    setListing(null);
     setError('');
     api<RecoveryListing>('/recovery', { signal: request.signal })
       .then((value) => { if (!request.signal.aborted) setListing(value); })
@@ -61,7 +64,7 @@ export default function RecoveryPanel() {
       <p>查看硬链接文件写入中断后保留的原始内容。下载前校验备份完整性，下载操作不会修改原文件或删除备份。</p>
       <div className="setting-row">
         <div>
-          <strong>{loading ? '正在读取备份…' : (listing?.entries.length ?? 0) + ' 份恢复备份'}</strong>
+          <strong>{loading ? '正在读取备份…' : listing ? listing.entries.length + ' 份恢复备份' : '备份列表不可用'}</strong>
           <p>请确认下载的内容后，再决定如何恢复原文件。</p>
         </div>
         <Button variant="secondary" disabled={loading || downloading !== null} onClick={() => setRefresh((value) => value + 1)}>

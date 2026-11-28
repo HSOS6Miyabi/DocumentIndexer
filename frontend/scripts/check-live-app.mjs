@@ -308,6 +308,7 @@ try {
   await expect(manager).toBeVisible();
   await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
   await page.getByRole('checkbox', { name: '选择 当前目录.md', exact: true }).check();
+  await page.screenshot({ path: join(screenshots, 'file-manager-selection.png') });
   const downloadPromise = page.waitForEvent('download');
   await manager.getByRole('button', { name: '下载', exact: true }).click();
   const downloaded = await downloadPromise;
@@ -330,6 +331,7 @@ try {
     await page.getByRole('checkbox', { name: '选择 编辑.md', exact: true }).check();
     await manager.getByRole('button', { name: '编辑文本', exact: true }).click();
     await page.getByRole('textbox', { name: '原始文件内容' }).fill('FileManagementLive 原始文件编辑');
+    await page.screenshot({ path: join(screenshots, 'file-editor.png') });
     await page.getByRole('button', { name: '保存文件', exact: true }).click();
     await expect(page.getByRole('dialog')).toHaveCount(0);
     assert.equal(await readFile(join(folder, '研发', '文件管理测试', '编辑.md'), 'utf8'), 'FileManagementLive 原始文件编辑');
@@ -520,6 +522,17 @@ try {
     true,
   );
   await mobile.screenshot({ path: join(screenshots, 'mobile.png'), fullPage: true });
+  await mobile.setViewportSize({ width: 320, height: 568 });
+  await mobile.getByRole('button', { name: '打开导航' }).click();
+  await mobile.getByRole('navigation').getByRole('button', { name: '模型与设置', exact: true }).click();
+  await mobile.getByRole('tab', { name: '索引与监听', exact: true }).click();
+  await mobile.getByRole('switch', { name: '全局文件监听', exact: true }).scrollIntoViewIfNeeded();
+  await mobile.screenshot({ path: join(screenshots, 'settings-narrow.png') });
+  await mobile.getByRole('tab', { name: '文件恢复', exact: true }).click();
+  await expect(mobile.getByText('没有可下载的恢复备份。', { exact: true })).toBeVisible();
+  await mobile.screenshot({ path: join(screenshots, 'recovery-narrow.png') });
+  assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  await mobile.close();
   assert.deepEqual(pageErrors, []);
   const beforeRestart = await eventually(async () => {
     const status = await api('/status');

@@ -1715,9 +1715,81 @@ test('recovery panel lists backups and downloads verified original content', asy
   await expect(page.getByText('有 1 个备份目录无法读取，已保留供管理员检查。')).toBeVisible();
   await page.getByRole('button', { name: '刷新备份' }).click();
   await expect(page.getByRole('button', { name: '下载备份 报告.txt' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '保存设置', exact: true })).toHaveCount(0);
   await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
   const pending = page.waitForEvent('download');
   await page.getByRole('button', { name: '下载备份 报告.txt' }).click();
   expect((await pending).suggestedFilename()).toBe('报告.txt');
+  await noOverflow(page);
+});
+
+
+test('narrow settings retain visible controls, readable text and compact OCR language list', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await setup(page);
+  await page.route('**/api/ocr/capabilities', (route) => route.fulfill({
+    json: { image_ocr: true, pdf_ocr: true, languages: ['chi_sim', 'eng', ...Array.from({ length: 120 }, (_, i) => 'language_' + i)], error: null },
+  }));
+  await navigate(page, '模型与设置');
+  const tabs = page.getByRole('tablist', { name: '设置分类' });
+  for (const name of ['模型服务', '检索与 RAG', '索引与监听', '文件恢复']) {
+    const tab = tabs.getByRole('tab', { name, exact: true });
+    const box = await tab.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x + box!.width).toBeLessThanOrEqual(320);
+  }
+  const contrast = await page.evaluate(() => {
+    const style = getComputedStyle(document.documentElement);
+    const luminance = (hex: string) => {
+      const color = hex.trim().replace('#', '');
+      const channels = (color.length === 3 ? color.split('').map((c) => c + c) : color.match(/../g)!).map((c) => parseInt(c, 16) / 255);
+      return channels.reduce((sum, c, i) => sum + (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4) * [.2126, .7152, .0722][i], 0);
+    };
+    const foreground = luminance(style.getPropertyValue('--muted'));
+    return ['--bg', '--surface', '--sidebar', '--hover'].map((name) => {
+      const background = luminance(style.getPropertyValue(name));
+      return (Math.max(foreground, background) + .05) / (Math.min(foreground, background) + .05);
+    });
+  });
+  for (const ratio of contrast) expect(ratio).toBeGreaterThanOrEqual(4.5);
+  await tabs.getByRole('tab', { name: '索引与监听', exact: true }).click();
+  await expect(page.getByText('图片与 PDF OCR 可用', { exact: true })).toBeVisible();
+  await page.getByRole('switch', { name: '全局文件监听' }).click();
+  const save = page.getByRole('button', { name: '保存设置', exact: true });
+  await save.click();
+  const toast = page.getByText('设置已保存', { exact: true });
+  await expect(toast).toBeVisible();
+  const noticeBounds = await toast.boundingBox();
+  const saveBounds = await save.boundingBox();
+  expect(noticeBounds!.y + noticeBounds!.height).toBeLessThan(saveBounds!.y);
+  expect(saveBounds!.y + saveBounds!.height).toBeLessThanOrEqual(568);
+  await page.screenshot({ path: info.outputPath('settings-narrow-saved.png') });
+  const languageList = page.locator('.ocr-language-list');
+  await expect(languageList).toHaveJSProperty('open', false);
+  await languageList.locator('summary').click();
+  await expect(languageList).toHaveJSProperty('open', true);
+  await expect(languageList.getByText(/language_119/)).toBeVisible();
+  await languageList.locator('summary').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: info.outputPath('ocr-language-list.png') });
+  await noOverflow(page);
+});
+
+test('recovery loading errors are distinct from an empty recovery list', async ({ page }, info) => {
+  await setup(page);
+  let failing = true;
+  await page.route('**/api/recovery', (route) => failing
+    ? route.fulfill({ status: 503, json: { error: '无法读取恢复备份' } })
+    : route.fulfill({ json: { entries: [], unreadable: 0 } }));
+  await navigate(page, '模型与设置');
+  await page.getByRole('tab', { name: '文件恢复', exact: true }).click();
+  await expect(page.getByText('备份列表不可用', { exact: true })).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('无法读取恢复备份');
+  await expect(page.getByText('0 份恢复备份', { exact: true })).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath('recovery-error.png') });
+  failing = false;
+  await page.getByRole('button', { name: '刷新备份' }).click();
+  await expect(page.getByText('没有可下载的恢复备份。')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath('recovery-empty.png') });
   await noOverflow(page);
 });

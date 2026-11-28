@@ -367,6 +367,15 @@ export default function App() {
             <button onClick={() => void refresh(true)}>重新连接</button>
           </div>
         )}
+        {toast && (
+          <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
+            {toast.type === 'error' ? <AlertCircle size={19} /> : <CheckCircle2 size={19} />}
+            <span>{toast.message}</span>
+            <IconButton label="关闭通知" onClick={() => setToast(null)}>
+              <X size={15} />
+            </IconButton>
+          </div>
+        )}
         {loading ? (
           <div className="boot-loading">
             <span className="loading-orbit" />
@@ -479,15 +488,6 @@ export default function App() {
           } : undefined}
         />
       ) : preview ? <SourcePreview target={preview} onClose={() => setPreview(null)} /> : null}
-      {toast && (
-        <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
-          {toast.type === 'error' ? <AlertCircle size={19} /> : <CheckCircle2 size={19} />}
-          <span>{toast.message}</span>
-          <IconButton label="关闭通知" onClick={() => setToast(null)}>
-            <X size={15} />
-          </IconButton>
-        </div>
-      )}
       {authOpen && (
         <Modal
           title="连接认证"
