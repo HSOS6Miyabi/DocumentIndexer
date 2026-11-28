@@ -1643,7 +1643,9 @@ mod tests {
             let result = receiver.recv_timeout(std::time::Duration::from_secs(2));
             drop(mutation);
             assert_eq!(
-                result.expect("file read blocked by index mutation").unwrap(),
+                result
+                    .expect("file read blocked by index mutation")
+                    .unwrap(),
                 42
             );
         });
