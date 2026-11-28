@@ -124,11 +124,15 @@ pub(crate) fn internal_name(name: &std::ffi::OsStr) -> bool {
 }
 
 pub(crate) fn internal_path(path: &FsPath) -> bool {
-    path.components().any(|component| internal_name(component.as_os_str()))
+    path.components()
+        .any(|component| internal_name(component.as_os_str()))
 }
 
 fn validate_name(name: &str) -> Result<()> {
-    ensure!(!internal_name(name.as_ref()), "此文件名保留给程序的临时文件和恢复备份");
+    ensure!(
+        !internal_name(name.as_ref()),
+        "此文件名保留给程序的临时文件和恢复备份"
+    );
     ensure!(
         !name.is_empty()
             && !matches!(name, "." | "..")
@@ -427,7 +431,10 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
         if metadata.is_file() {
             return copy_file_into(source, content, true);
         }
-        ensure!(ordinary(&metadata) && metadata.is_dir(), "请选择普通文件或目录");
+        ensure!(
+            ordinary(&metadata) && metadata.is_dir(),
+            "请选择普通文件或目录"
+        );
         fs::create_dir(content)?;
         let mut directories = vec![(content.to_owned(), metadata.permissions())];
         for entry in WalkDir::new(source)
@@ -1675,17 +1682,23 @@ mod tests {
         assert_eq!(fs::read_to_string(&target)?, "completed");
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
         let other = directory.path().join("other.txt");
-        assert!(publish_new(&other, |content| {
-            fs::write(content, "unfinished")?;
-            bail!("simulated write failure")
-        }).is_err());
+        assert!(
+            publish_new(&other, |content| {
+                fs::write(content, "unfinished")?;
+                bail!("simulated write failure")
+            })
+            .is_err()
+        );
         assert!(!other.exists());
         assert_eq!(fs::read_dir(directory.path())?.count(), 1);
-        assert!(publish_new(&other, |content| {
-            fs::write(content, "new")?;
-            fs::write(&other, "concurrent")?;
-            Ok(())
-        }).is_err());
+        assert!(
+            publish_new(&other, |content| {
+                fs::write(content, "new")?;
+                fs::write(&other, "concurrent")?;
+                Ok(())
+            })
+            .is_err()
+        );
         assert_eq!(fs::read_to_string(&other)?, "concurrent");
         assert_eq!(fs::read_dir(directory.path())?.count(), 2);
         Ok(())
@@ -1698,7 +1711,10 @@ mod tests {
         let path = directory.path().join("test.txt");
         fs::write(&path, "first")?;
         let response = download_response(File::open(&path)?, None, "test.txt", 5);
-        OpenOptions::new().append(true).open(&path)?.write_all(b"extra")?;
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"extra")?;
         let bytes = response.into_body().collect().await?.to_bytes();
         assert_eq!(bytes.as_ref(), b"first");
         let response = download_response(File::open(&path)?, None, "test.txt", 10);

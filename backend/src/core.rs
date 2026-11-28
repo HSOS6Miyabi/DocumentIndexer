@@ -330,7 +330,10 @@ impl Engine {
             )
             .optional()?;
         let path = resolve_directory_path(Path::new(&root.context("资料库不存在")?), &relative)?;
-        ensure!(!crate::file_manager::internal_path(&path), "不能访问程序临时目录");
+        ensure!(
+            !crate::file_manager::internal_path(&path),
+            "不能访问程序临时目录"
+        );
         Ok(path)
     }
 

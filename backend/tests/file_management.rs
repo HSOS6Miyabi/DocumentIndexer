@@ -1228,7 +1228,6 @@ async fn atomic_replacement_preserves_file_metadata() {
     }
 }
 
-
 #[tokio::test]
 async fn copies_preserve_modes_and_program_staging_entries_are_private() {
     let app = App::new();
@@ -1241,28 +1240,85 @@ async fn copies_preserve_modes_and_program_staging_entries_are_private() {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(private.join("secret.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(
+            private.join("secret.txt"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
     let report = app.operation(&app.source, json!({"action":"transfer","paths":["private"],"destination_root":app.target,"directory":"","move_files":false})).await;
     succeeded(&report);
-    assert_eq!(fs::read(target.join("private/secret.txt")).unwrap(), b"private file");
+    assert_eq!(
+        fs::read(target.join("private/secret.txt")).unwrap(),
+        b"private file"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(target.join("private")).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(fs::metadata(target.join("private/secret.txt")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(target.join("private"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(target.join("private/secret.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
     let stage = source.join(".document-indexer-stage-test");
     fs::create_dir(&stage).unwrap();
     fs::write(stage.join("secret.txt"), "UnpublishedStagingMarker").unwrap();
     let (status, entries) = app.json("GET", &app.source, "entries", Value::Null).await;
     assert_eq!(status, 200);
-    assert!(entries["entries"].as_array().unwrap().iter().all(|entry| entry["name"] != ".document-indexer-stage-test"));
-    assert_eq!(app.request("GET", &app.source, "file?path=.document-indexer-stage-test%2Fsecret.txt", Body::empty(), false).await.0, 400);
-    assert_eq!(app.request("GET", &app.source, "entries?path=.document-indexer-stage-test", Body::empty(), false).await.0, 400);
-    assert!(app.state.engine.add_root(stage.to_str().unwrap(), None, false).is_err());
+    assert!(
+        entries["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["name"] != ".document-indexer-stage-test")
+    );
+    assert_eq!(
+        app.request(
+            "GET",
+            &app.source,
+            "file?path=.document-indexer-stage-test%2Fsecret.txt",
+            Body::empty(),
+            false
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        app.request(
+            "GET",
+            &app.source,
+            "entries?path=.document-indexer-stage-test",
+            Body::empty(),
+            false
+        )
+        .await
+        .0,
+        400
+    );
+    assert!(
+        app.state
+            .engine
+            .add_root(stage.to_str().unwrap(), None, false)
+            .is_err()
+    );
     let result = app.operation(&app.source, json!({"action":"create","directory":"","name":".document-indexer-stage-created","folder":true})).await;
     assert!(result["items"][0]["error"].is_string());
-    app.state.engine.scan(&app.source, &app.state.config.get()).unwrap();
+    app.state
+        .engine
+        .scan(&app.source, &app.state.config.get())
+        .unwrap();
     assert!(!app.has_text("UnpublishedStagingMarker"));
 }

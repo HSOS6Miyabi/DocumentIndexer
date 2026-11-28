@@ -522,12 +522,25 @@ try {
     true,
   );
   await mobile.screenshot({ path: join(screenshots, 'mobile.png'), fullPage: true });
+  await mobile.getByRole('button', { name: '打开导航' }).click();
+  await mobile.getByRole('navigation').getByRole('button', { name: '资料库', exact: true }).click();
+  await mobile.getByRole('button', { name: '浏览目录 项目资料', exact: true }).click();
+  await mobile.getByRole('button', { name: '打开目录 研发', exact: true }).click();
+  await mobile.getByRole('checkbox', { name: '选择 当前目录.md', exact: true }).check();
+  await mobile.getByRole('region', { name: '文件管理', exact: true }).scrollIntoViewIfNeeded();
+  await mobile.screenshot({ path: join(screenshots, 'file-manager-mobile.png') });
+  await mobile.getByRole('button', { name: '编辑文本', exact: true }).click();
+  await expect(mobile.getByRole('textbox', { name: '原始文件内容' })).toBeVisible();
+  await mobile.screenshot({ path: join(screenshots, 'file-editor-mobile.png') });
+  await mobile.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
   await mobile.setViewportSize({ width: 320, height: 568 });
   await mobile.getByRole('button', { name: '打开导航' }).click();
   await mobile.getByRole('navigation').getByRole('button', { name: '模型与设置', exact: true }).click();
   await mobile.getByRole('tab', { name: '索引与监听', exact: true }).click();
   await mobile.getByRole('switch', { name: '全局文件监听', exact: true }).scrollIntoViewIfNeeded();
   await mobile.screenshot({ path: join(screenshots, 'settings-narrow.png') });
+  await mobile.getByRole('switch', { name: '启用 OCR', exact: true }).scrollIntoViewIfNeeded();
+  await mobile.screenshot({ path: join(screenshots, 'ocr-settings-narrow.png') });
   await mobile.getByRole('tab', { name: '文件恢复', exact: true }).click();
   await expect(mobile.getByText('没有可下载的恢复备份。', { exact: true })).toBeVisible();
   await mobile.screenshot({ path: join(screenshots, 'recovery-narrow.png') });
