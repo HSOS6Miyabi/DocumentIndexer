@@ -31,7 +31,9 @@ async fn describe(State(model): State<Arc<Model>>, Json(body): Json<Value>) -> J
     if model.fail.load(Ordering::SeqCst) {
         Json(json!({"error":{"message":"unavailable"}}))
     } else {
-        Json(json!({"choices":[{"message":{"content":"雪山旁边的蓝色湖泊和森林。"},"finish_reason":"stop"}]}))
+        Json(
+            json!({"choices":[{"message":{"content":"雪山旁边的蓝色湖泊和森林。"},"finish_reason":"stop"}]}),
+        )
     }
 }
 
@@ -89,12 +91,14 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
     };
     let hits = engine.keyword_search(&query, 10).unwrap();
     assert_eq!(hits.len(), 2, "{hits:?}");
-    assert!(hits.iter().any(|hit| {
-        hit.visual_source.as_deref() == Some("原始图片")
-    }));
-    assert!(hits.iter().any(|hit| {
-        hit.visual_source.as_deref() == Some("Pictures/photo.png")
-    }));
+    assert!(
+        hits.iter()
+            .any(|hit| { hit.visual_source.as_deref() == Some("原始图片") })
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| { hit.visual_source.as_deref() == Some("Pictures/photo.png") })
+    );
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
 
     let chunks = engine.pending_embeddings("vision-test", 100).unwrap();

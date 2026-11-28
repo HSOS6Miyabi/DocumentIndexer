@@ -138,10 +138,7 @@ impl Write for LimitedBuffer {
 
 fn read_file(path: &FsPath) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        ordinary(&metadata) && metadata.is_file(),
-        "请选择普通文件"
-    );
+    ensure!(ordinary(&metadata) && metadata.is_file(), "请选择普通文件");
     ensure!(
         metadata.len() <= INPUT_LIMIT as u64,
         "原始文件预览支持最大 64 MiB 的文件"

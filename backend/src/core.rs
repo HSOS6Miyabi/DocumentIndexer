@@ -965,7 +965,7 @@ impl Engine {
                 continue;
             }
             let mut chunk_spec = chunk_spec;
-            let mut visual_offset = None;
+            let visual_offset;
             let mut visual_chunks = Vec::new();
             let content = match extracted {
                 Ok(output) => {
