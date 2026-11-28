@@ -69,7 +69,6 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
     let session: Ticket | undefined;
     let task: PDFDocumentLoadingTask | undefined;
     let disposed = false;
@@ -84,7 +83,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     setRotation(0);
     async function open() {
       try {
-        session = await api<Ticket>(url, { method: 'POST', signal: controller.signal });
+        session = await api<Ticket>(url, { method: 'POST' });
         if (disposed) {
           release(session);
           session = undefined;
@@ -128,10 +127,11 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
         }
       }
     }
-    void open();
+    // Defer preparation until this effect is committed. A closed viewer still
+    // receives its preparation ticket and releases it when conversion finishes.
+    queueMicrotask(() => { if (!disposed) void open(); });
     return () => {
       disposed = true;
-      controller.abort();
       passwordCallback.current = null;
       if (task) void task.destroy().catch(() => {});
       if (session) release(session);
