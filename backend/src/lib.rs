@@ -8,6 +8,7 @@ mod file_manager;
 mod file_properties;
 pub mod mcp;
 pub mod monitor;
+mod office_preview;
 pub mod providers;
 pub mod retrieval;
 pub mod types;

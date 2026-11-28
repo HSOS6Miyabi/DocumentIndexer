@@ -488,6 +488,16 @@ impl Engine {
         })
     }
 
+    pub(crate) fn document_location(&self, id: &str) -> Result<Option<(String, String)>> {
+        Ok(lock(&self.db)?
+            .query_row(
+                "SELECT root_id,path FROM documents WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn get_document(&self, id: &str) -> Result<Option<Document>> {
         Ok(lock(&self.db)?.query_row("SELECT id,root_id,title,path,extension,modified_at,content FROM documents WHERE id=?1", [id], |r| Ok(Document {
             id:r.get(0)?,root_id:r.get(1)?,title:r.get(2)?,path:display_path(&r.get::<_,String>(3)?),extension:r.get(4)?,modified_at:r.get(5)?,content:r.get(6)?,
@@ -701,7 +711,7 @@ impl Engine {
             .max_file_size_mb
             .clamp(1, 1024)
             .saturating_mul(1024 * 1024);
-        let chunk_spec = format!("3:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
+        let chunk_spec = format!("4:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
         let mut seen = HashSet::new();
         let mut complete_walk = true;
         let mut changed = false;

@@ -64,11 +64,16 @@ pub fn supported_extension(extension: &str) -> bool {
             | "rmd"
             | "pdf"
             | "doc"
+            | "dot"
             | "docx"
             | "docm"
             | "dotx"
             | "dotm"
             | "ppt"
+            | "pps"
+            | "pot"
+            | "potx"
+            | "potm"
             | "pptx"
             | "pptm"
             | "ppsx"
@@ -78,6 +83,8 @@ pub fn supported_extension(extension: &str) -> bool {
             | "xltx"
             | "xltm"
             | "xls"
+            | "xlt"
+            | "xlam"
             | "xlsb"
             | "ods"
             | "odt"
@@ -108,11 +115,12 @@ pub fn extract(path: &Path, bytes: &[u8]) -> Result<String> {
             }
             text
         }
-        "doc" | "docx" | "docm" | "dotx" | "dotm" | "ppt" | "pptx" | "pptm" | "ppsx" | "ppsm" => {
-            extract_office(bytes, &ext)?
-        }
+        "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "ppt" | "pps" | "pot"
+        | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => extract_office(bytes, &ext)?,
         "odt" | "odp" | "epub" => extract_archive(bytes, &ext)?,
-        "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb" | "ods" => extract_workbook(bytes)?,
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xls" | "xlt" | "xlsb" | "ods" => {
+            extract_workbook(bytes)?
+        }
         "html" | "htm" | "xhtml" => html_text(&decode_text(bytes)?),
         _ if supported_extension(&ext) => decode_text(bytes)?,
         _ => bail!("不支持此文件格式: {ext}"),
@@ -154,20 +162,7 @@ fn decode_text(bytes: &[u8]) -> Result<String> {
 }
 
 fn extract_office(bytes: &[u8], extension: &str) -> Result<String> {
-    use office_oxide::{Document, DocumentFormat, options::ParseOptions};
-
-    let format = match extension {
-        "doc" => DocumentFormat::Doc,
-        "ppt" => DocumentFormat::Ppt,
-        "pptx" | "pptm" | "ppsx" | "ppsm" => DocumentFormat::Pptx,
-        _ => DocumentFormat::Docx,
-    };
-    let mut options = ParseOptions::strict();
-    options.include_deleted_text = false;
-    options.include_hidden_text = false;
-    options.lazy_pictures = true;
-    let document = Document::from_reader_with(Cursor::new(bytes.to_vec()), format, &options)
-        .context("无法完整解析 Office 文档")?;
+    let document = crate::office_preview::open_office(bytes.to_vec(), extension, true)?;
     let text = document.plain_text();
     ensure_size(&text)?;
     Ok(text)

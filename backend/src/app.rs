@@ -40,6 +40,7 @@ pub struct AppState {
     pub embedding_running: AtomicBool,
     pub embedding_error: Mutex<Option<String>>,
     pub embedding_lock: tokio::sync::Mutex<()>,
+    pub(crate) office_preview_slots: Arc<tokio::sync::Semaphore>,
     embedding_rebuilds: AtomicUsize,
     pub shutdown: CancellationToken,
     pub token: Option<String>,
@@ -67,6 +68,7 @@ impl AppState {
             embedding_running: AtomicBool::new(false),
             embedding_error: Mutex::new(None),
             embedding_lock: tokio::sync::Mutex::new(()),
+            office_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             embedding_rebuilds: AtomicUsize::new(0),
             shutdown: CancellationToken::new(),
             token,
@@ -275,6 +277,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/browse", get(browse))
         .route("/api/search", post(search))
         .route("/api/documents/{id}", get(document))
+        .route(
+            "/api/documents/{id}/office",
+            get(crate::office_preview::indexed),
+        )
+        .route(
+            "/api/roots/{id}/office",
+            get(crate::office_preview::original),
+        )
         .route("/api/providers/test", post(test_provider))
         .route("/api/embeddings/rebuild", post(rebuild_embeddings))
         .route(

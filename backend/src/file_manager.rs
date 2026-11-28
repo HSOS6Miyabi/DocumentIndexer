@@ -176,7 +176,7 @@ fn contains_path(ancestor: &FsPath, path: &FsPath) -> Result<bool> {
     Ok(false)
 }
 
-fn root_path(engine: &Engine, id: &str) -> Result<PathBuf> {
+pub(crate) fn root_path(engine: &Engine, id: &str) -> Result<PathBuf> {
     let root = engine
         .list_roots()?
         .into_iter()
@@ -216,7 +216,7 @@ fn resolve(engine: &Engine, id: &str, relative: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn selected(engine: &Engine, id: &str, path: &str) -> Result<PathBuf> {
+pub(crate) fn selected(engine: &Engine, id: &str, path: &str) -> Result<PathBuf> {
     ensure!(!path.is_empty(), "不能直接操作资料库根目录");
     let path = resolve(engine, id, path)?;
     ensure!(
