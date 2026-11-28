@@ -116,7 +116,19 @@ impl Report {
     }
 }
 
+pub(crate) fn internal_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.get(..".document-indexer-".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".document-indexer-"))
+    })
+}
+
+pub(crate) fn internal_path(path: &FsPath) -> bool {
+    path.components().any(|component| internal_name(component.as_os_str()))
+}
+
 fn validate_name(name: &str) -> Result<()> {
+    ensure!(!internal_name(name.as_ref()), "此文件名保留给程序的临时文件和恢复备份");
     ensure!(
         !name.is_empty()
             && !matches!(name, "." | "..")
@@ -193,6 +205,7 @@ pub(crate) fn root_path(engine: &Engine, id: &str) -> Result<PathBuf> {
         "资料库必须是普通目录"
     );
     let canonical = fs::canonicalize(path)?;
+    ensure!(!internal_path(&canonical), "不能访问程序临时目录");
     ensure!(
         !contains_path(engine.data_directory(), &canonical)?,
         "无法访问应用数据目录"
@@ -211,6 +224,7 @@ fn resolve(engine: &Engine, id: &str, relative: &str) -> Result<PathBuf> {
             ensure!(ordinary(&metadata), "不支持符号链接或特殊文件");
             path = fs::canonicalize(&path)?;
             ensure!(path.starts_with(&root), "文件超出资料库范围");
+            ensure!(!internal_path(&path), "不能访问程序临时目录");
             ensure!(
                 !contains_path(engine.data_directory(), &path)?,
                 "无法访问应用数据目录"
@@ -268,8 +282,9 @@ fn validate_tree(engine: &Engine, path: &FsPath, allow_links: bool) -> Result<()
         ensure!(
             (ordinary(&fs::symlink_metadata(entry.path())?)
                 || allow_links && entry.file_type().is_symlink())
-                && !engine.is_data_path(entry.path()),
-            "目录包含特殊文件或应用数据：{}",
+                && !engine.is_data_path(entry.path())
+                && !internal_name(entry.file_name()),
+            "目录包含特殊文件、应用数据或程序临时文件：{}",
             entry.path().display()
         );
     }
@@ -291,28 +306,90 @@ fn protect_registered_roots(engine: &Engine, path: &FsPath) -> Result<()> {
     Ok(())
 }
 
-fn copy_file(source: &FsPath, target: &FsPath) -> Result<()> {
+fn copy_file_into(source: &FsPath, target: &FsPath, preserve_permissions: bool) -> Result<()> {
     let mut input = File::open(source)?;
+    let metadata = input.metadata()?;
+    ensure!(metadata.is_file(), "请选择普通文件");
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)?;
-    let result = (|| -> io::Result<()> {
-        let metadata = input.metadata()?;
-        io::copy(&mut input, &mut output)?;
-        let mut times = fs::FileTimes::new();
-        if let Ok(modified) = metadata.modified() {
-            times = times.set_modified(modified);
-        }
-        output.set_times(times)?;
-        output.sync_all()
-    })();
-    drop(output);
-    if let Err(error) = result {
-        let _ = fs::remove_file(target);
-        return Err(error.into());
+    let copied = io::copy(
+        &mut (&mut input).take(metadata.len().saturating_add(1)),
+        &mut output,
+    )?;
+    let current = fs::symlink_metadata(source)?;
+    let after = input.metadata()?;
+    ensure!(
+        ordinary(&current)
+            && current.is_file()
+            && copied == metadata.len()
+            && after.len() == metadata.len()
+            && after.modified()? == metadata.modified()?
+            && same_file::Handle::from_file(input.try_clone()?)?
+                == same_file::Handle::from_path(source)?,
+        "源文件在复制期间发生变化，请重试"
+    );
+    let mut times = fs::FileTimes::new();
+    if let Ok(modified) = metadata.modified() {
+        times = times.set_modified(modified);
     }
+    output.set_times(times)?;
+    if preserve_permissions {
+        output.set_permissions(metadata.permissions())?;
+    }
+    output.sync_all()?;
     Ok(())
+}
+
+fn prepare_cleanup(path: &FsPath) {
+    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        if entry.file_type().is_dir() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(windows)]
+        if let Ok(metadata) = entry.metadata() {
+            let mut permissions = metadata.permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(entry.path(), permissions);
+            }
+        }
+    }
+}
+
+fn publish_new(target: &FsPath, build: impl FnOnce(&FsPath) -> Result<()>) -> Result<()> {
+    absent(target)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".document-indexer-stage-")
+        .tempdir_in(target.parent().context("没有上级目录")?)?;
+    crate::config::private_directory(stage.path())?;
+    let content = stage.path().join("content");
+    let result = (|| -> Result<()> {
+        build(&content)?;
+        match rename_exclusive(&content, target) {
+            Ok(()) => Ok(()),
+            #[cfg(unix)]
+            Err(error) if error.kind() == io::ErrorKind::Unsupported && content.is_file() => {
+                fs::hard_link(&content, target)?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    })();
+    if result.is_err() {
+        prepare_cleanup(stage.path());
+    }
+    result
+}
+
+fn copy_file(source: &FsPath, target: &FsPath) -> Result<()> {
+    publish_new(target, |content| copy_file_into(source, content, false))
 }
 
 fn create_symbolic_link(target: &FsPath, link: &FsPath, _directory: bool) -> Result<()> {
@@ -346,13 +423,13 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
     if metadata.file_type().is_symlink() {
         return copy_link(source, target);
     }
-    if metadata.is_file() {
-        copy_file(source, target)?;
-        return fs::set_permissions(target, metadata.permissions()).map_err(Into::into);
-    }
-    fs::create_dir(target)?;
-    let result = (|| -> Result<()> {
-        let mut directories = vec![(target.to_owned(), metadata.permissions())];
+    publish_new(target, |content| {
+        if metadata.is_file() {
+            return copy_file_into(source, content, true);
+        }
+        ensure!(ordinary(&metadata) && metadata.is_dir(), "请选择普通文件或目录");
+        fs::create_dir(content)?;
+        let mut directories = vec![(content.to_owned(), metadata.permissions())];
         for entry in WalkDir::new(source)
             .min_depth(1)
             .follow_links(false)
@@ -360,11 +437,12 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
         {
             let entry = entry?;
             let path = entry.path();
-            let output = target.join(path.strip_prefix(source)?);
+            let output = content.join(path.strip_prefix(source)?);
             let metadata = fs::symlink_metadata(path)?;
             ensure!(
-                ordinary(&metadata) || metadata.file_type().is_symlink(),
-                "目录包含特殊文件"
+                (ordinary(&metadata) || metadata.file_type().is_symlink())
+                    && !internal_name(entry.file_name()),
+                "目录包含特殊文件或程序临时文件"
             );
             if metadata.file_type().is_symlink() {
                 copy_link(path, &output)?;
@@ -372,19 +450,14 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
                 fs::create_dir(&output)?;
                 directories.push((output, metadata.permissions()));
             } else {
-                copy_file(path, &output)?;
-                fs::set_permissions(&output, metadata.permissions())?;
+                copy_file_into(path, &output, true)?;
             }
         }
         for (directory, permissions) in directories.into_iter().rev() {
             fs::set_permissions(directory, permissions)?;
         }
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(target);
-    }
-    result
+    })
 }
 
 fn remove(path: &FsPath) -> Result<()> {
@@ -1415,6 +1488,10 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
 }
 
 fn extract_zip(source: &FsPath, target: &FsPath) -> Result<()> {
+    publish_new(target, |content| extract_zip_into(source, content))
+}
+
+fn extract_zip_into(source: &FsPath, target: &FsPath) -> Result<()> {
     const MAX_ENTRIES: usize = 100_000;
     const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
     let mut archive = zip::ZipArchive::new(File::open(source)?)?;
@@ -1543,17 +1620,26 @@ fn download_response(
     length: u64,
 ) -> Response {
     let file = tokio::fs::File::from_std(file);
-    let stream = stream::try_unfold((file, temporary), |(mut file, temporary)| async move {
-        let mut bytes = vec![0; 64 * 1024];
-        let read = file.read(&mut bytes).await?;
-        if read == 0 {
-            drop(file);
-            drop(temporary);
-            return Ok::<_, io::Error>(None);
-        }
-        bytes.truncate(read);
-        Ok(Some((bytes, (file, temporary))))
-    });
+    let stream = stream::try_unfold(
+        (file, temporary, length),
+        |(mut file, temporary, remaining)| async move {
+            if remaining == 0 {
+                drop(file);
+                drop(temporary);
+                return Ok::<_, io::Error>(None);
+            }
+            let mut bytes = vec![0; remaining.min(64 * 1024) as usize];
+            let read = file.read(&mut bytes).await?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "下载期间文件长度发生变化",
+                ));
+            }
+            bytes.truncate(read);
+            Ok(Some((bytes, (file, temporary, remaining - read as u64))))
+        },
+    );
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
@@ -1568,6 +1654,58 @@ fn download_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_files_are_published_without_exposing_partial_data() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("target.txt");
+        publish_new(&target, |content| {
+            assert!(!target.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let parent = content.parent().unwrap();
+                assert_eq!(fs::metadata(parent)?.permissions().mode() & 0o777, 0o700);
+            }
+            fs::write(content, "first")?;
+            assert!(!target.exists());
+            fs::write(content, "completed")?;
+            Ok(())
+        })?;
+        assert_eq!(fs::read_to_string(&target)?, "completed");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        let other = directory.path().join("other.txt");
+        assert!(publish_new(&other, |content| {
+            fs::write(content, "unfinished")?;
+            bail!("simulated write failure")
+        }).is_err());
+        assert!(!other.exists());
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        assert!(publish_new(&other, |content| {
+            fs::write(content, "new")?;
+            fs::write(&other, "concurrent")?;
+            Ok(())
+        }).is_err());
+        assert_eq!(fs::read_to_string(&other)?, "concurrent");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streamed_download_enforces_the_advertised_length() -> Result<()> {
+        use http_body_util::BodyExt;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("test.txt");
+        fs::write(&path, "first")?;
+        let response = download_response(File::open(&path)?, None, "test.txt", 5);
+        OpenOptions::new().append(true).open(&path)?.write_all(b"extra")?;
+        let bytes = response.into_body().collect().await?.to_bytes();
+        assert_eq!(bytes.as_ref(), b"first");
+        let response = download_response(File::open(&path)?, None, "test.txt", 10);
+        OpenOptions::new().write(true).open(&path)?.set_len(3)?;
+        assert!(response.into_body().collect().await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn move_never_replaces_an_existing_destination() -> Result<()> {

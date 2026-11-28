@@ -247,8 +247,8 @@ impl Engine {
         if !path.is_dir() {
             bail!("请选择文件夹");
         }
-        if path.starts_with(&self.data_dir) {
-            bail!("不能索引应用数据目录");
+        if path.starts_with(&self.data_dir) || crate::file_manager::internal_path(&path) {
+            bail!("不能索引应用数据目录或程序临时目录");
         }
         let path_string = path
             .to_str()
@@ -329,7 +329,9 @@ impl Engine {
                 |row| row.get(0),
             )
             .optional()?;
-        resolve_directory_path(Path::new(&root.context("资料库不存在")?), &relative)
+        let path = resolve_directory_path(Path::new(&root.context("资料库不存在")?), &relative)?;
+        ensure!(!crate::file_manager::internal_path(&path), "不能访问程序临时目录");
+        Ok(path)
     }
 
     pub fn validate_directory_scope(&self, scope: &DirectoryScope) -> Result<()> {
@@ -430,7 +432,7 @@ impl Engine {
         for entry in fs::read_dir(&directory).context("无法读取当前目录")? {
             let entry = entry.context("无法读取目录条目")?;
             let path = entry.path();
-            if self.is_data_path(&path) {
+            if self.is_data_path(&path) || crate::file_manager::internal_name(&entry.file_name()) {
                 continue;
             }
             let metadata = match fs::symlink_metadata(&path) {
@@ -1534,6 +1536,7 @@ fn normalize_directory_path(path: &str) -> Result<String> {
         path.split('/').all(|part| !part.is_empty()
             && part != "."
             && part != ".."
+            && !crate::file_manager::internal_name(part.as_ref())
             && Path::new(part)
                 .components()
                 .all(|component| matches!(component, std::path::Component::Normal(_)))),
@@ -1701,17 +1704,12 @@ fn exclusion_set(patterns: &[String]) -> Result<GlobSet> {
 }
 
 fn excluded(entry: &DirEntry, root: &Path, exclusions: &GlobSet) -> bool {
-    entry
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".document-indexer-")
+    crate::file_manager::internal_name(entry.file_name())
         || exclusions.is_match(entry.file_name())
         || entry.path().strip_prefix(root).is_ok_and(|p| {
             exclusions.is_match(p)
                 || p.components().any(|part| {
-                    part.as_os_str()
-                        .to_string_lossy()
-                        .starts_with(".document-indexer-")
+                    crate::file_manager::internal_name(part.as_os_str())
                         || exclusions.is_match(Path::new(part.as_os_str()))
                 })
         })
