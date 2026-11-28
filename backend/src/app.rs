@@ -261,6 +261,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/status", get(status))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ocr/capabilities", get(ocr_capabilities))
+        .route("/api/recovery", get(crate::recovery::list))
+        .route("/api/recovery/{id}", get(crate::recovery::download))
         .route("/api/roots", get(roots).post(add_root))
         .route(
             "/api/roots/{id}",

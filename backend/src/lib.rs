@@ -13,5 +13,6 @@ pub mod monitor;
 mod ocr;
 mod office_preview;
 pub mod providers;
+mod recovery;
 pub mod retrieval;
 pub mod types;

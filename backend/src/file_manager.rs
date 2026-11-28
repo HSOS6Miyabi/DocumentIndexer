@@ -1129,7 +1129,10 @@ fn replace_linked_file(
     manifest.sync_all()?;
     drop(manifest);
     #[cfg(unix)]
-    File::open(recovery.path())?.sync_all()?;
+    {
+        File::open(recovery.path())?.sync_all()?;
+        File::open(data_dir)?.sync_all()?;
+    }
     expected.verify(path)?;
     if let Err(error) = overwrite_contents(source, target) {
         if let Err(restore_error) = overwrite_contents(&mut backup, target) {
@@ -1527,6 +1530,10 @@ pub(crate) async fn archive(
         "files.zip",
         length,
     ))
+}
+
+pub(crate) fn download_recovery(file: File, name: &str, length: u64) -> Response {
+    download_response(file, None, name, length)
 }
 
 fn download_response(
