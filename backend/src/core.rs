@@ -826,7 +826,17 @@ impl Engine {
             };
             let id = stable_id(&format!("{}\0{}", root.id, path_string));
             job.scanned += 1;
-            let metadata = match entry.metadata() {
+            // Windows directory entries can retain obsolete size and write times
+            // for a hard-link alias. Obtain metadata from the actual open file.
+            let mut file = match fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) => {
+                    seen.insert(id);
+                    push_error(job, format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            let metadata = match file.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     seen.insert(id);
@@ -860,7 +870,7 @@ impl Engine {
                     continue;
                 }
             }
-            let bytes = match read_bounded(path, max_bytes) {
+            let bytes = match read_bounded(&mut file, max_bytes) {
                 Ok(bytes) if bytes.len() as u64 <= max_bytes => bytes,
                 Ok(_) => {
                     job.skipped += 1;
@@ -901,19 +911,18 @@ impl Engine {
                 extract::extract(path, &bytes).map(crate::ocr::Output::plain)
             };
             ensure!(!self.shutdown.is_cancelled(), "服务正在停止");
-            let after = match fs::symlink_metadata(path) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    push_error(job, format!("{}: {error}", path.display()));
-                    continue;
-                }
-            };
-            if !crate::file_manager::ordinary(&after)
-                || !after.is_file()
-                || after.len() != metadata.len()
-                || bytes.len() as u64 != metadata.len()
-                || after.modified().ok() != metadata.modified().ok()
-            {
+            let stable = (|| -> std::io::Result<bool> {
+                let current = fs::symlink_metadata(path)?;
+                let after = file.metadata()?;
+                Ok(crate::file_manager::ordinary(&current)
+                    && current.is_file()
+                    && after.len() == metadata.len()
+                    && bytes.len() as u64 == metadata.len()
+                    && after.modified().ok() == metadata.modified().ok()
+                    && same_file::Handle::from_file(file.try_clone()?)?
+                        == same_file::Handle::from_path(path)?)
+            })();
+            if !stable.unwrap_or(false) {
                 push_error(
                     job,
                     format!("{}: 文件仍在修改，等待下次更新", path.display()),
@@ -1588,8 +1597,7 @@ fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
     })
 }
 
-fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+fn read_bounded(file: &mut fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;

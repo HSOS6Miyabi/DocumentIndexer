@@ -1012,6 +1012,7 @@ async fn replacing_hard_linked_files_preserves_identity_and_updates_all_indexes(
         )
         .await;
     succeeded(&report);
+    assert_eq!(report["index_errors"], json!([]), "{report}");
     assert!(same_file::is_same_file(&original, &alias).unwrap());
     assert_eq!(fs::read(&alias).unwrap(), b"EditedLinkedMarker");
     assert!(!app.has_text("OriginalLinkedMarker"));
@@ -1026,7 +1027,9 @@ async fn replacing_hard_linked_files_preserves_identity_and_updates_all_indexes(
         )
         .await;
     assert_eq!(status, 200);
-    succeeded(&serde_json::from_slice(&bytes).unwrap());
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    succeeded(&report);
+    assert_eq!(report["index_errors"], json!([]), "{report}");
     assert!(same_file::is_same_file(&original, &alias).unwrap());
     assert_eq!(fs::read(&original).unwrap(), b"ReplacedLinkedMarker");
     assert!(!app.has_text("EditedLinkedMarker"));
