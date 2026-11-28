@@ -237,7 +237,10 @@ fn absent(path: &FsPath) -> Result<()> {
 }
 
 fn validate_tree(engine: &Engine, path: &FsPath, allow_links: bool) -> Result<()> {
-    for entry in WalkDir::new(path).follow_links(false).follow_root_links(false) {
+    for entry in WalkDir::new(path)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
         let entry = entry?;
         ensure!(
             (ordinary(&fs::symlink_metadata(entry.path())?)
@@ -325,12 +328,19 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
     }
     fs::create_dir(target)?;
     let result = (|| -> Result<()> {
-        for entry in WalkDir::new(source).min_depth(1).follow_links(false).follow_root_links(false) {
+        for entry in WalkDir::new(source)
+            .min_depth(1)
+            .follow_links(false)
+            .follow_root_links(false)
+        {
             let entry = entry?;
             let path = entry.path();
             let output = target.join(path.strip_prefix(source)?);
             let metadata = fs::symlink_metadata(path)?;
-            ensure!(ordinary(&metadata) || metadata.file_type().is_symlink(), "目录包含特殊文件");
+            ensure!(
+                ordinary(&metadata) || metadata.file_type().is_symlink(),
+                "目录包含特殊文件"
+            );
             if metadata.file_type().is_symlink() {
                 copy_link(path, &output)?;
             } else if metadata.is_dir() {
@@ -451,8 +461,7 @@ fn move_new(source: &FsPath, target: &FsPath) -> Result<()> {
 
 fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> Result<()> {
     ensure!(
-        fs::symlink_metadata(source)?.file_type().is_symlink()
-            || !contains_path(source, target)?,
+        fs::symlink_metadata(source)?.file_type().is_symlink() || !contains_path(source, target)?,
         "不能将文件或目录复制或移动到自身内部"
     );
     absent(target)?;
@@ -558,7 +567,10 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 report.record(path, result);
             }
         }
-        Operation::Restore { ids, directory: parent } => {
+        Operation::Restore {
+            ids,
+            directory: parent,
+        } => {
             ensure!(!ids.is_empty(), "请选择需要恢复的文件");
             for entry in ids {
                 let result = restore(engine, id, &entry, parent.as_deref(), &mut report.changed);
@@ -575,7 +587,12 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 report.record(entry, result);
             }
         }
-        Operation::Link { directory: parent, name, target, hard } => {
+        Operation::Link {
+            directory: parent,
+            name,
+            target,
+            hard,
+        } => {
             let result = (|| -> Result<()> {
                 let target = selected(engine, id, &target)?;
                 let link = destination(&directory(engine, id, &parent)?, &name)?;
@@ -591,7 +608,12 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
             })();
             report.record(name, result);
         }
-        Operation::Permissions { path, readonly, mode, acl } => {
+        Operation::Permissions {
+            path,
+            readonly,
+            mode,
+            acl,
+        } => {
             let result = (|| -> Result<()> {
                 let source = selected(engine, id, &path)?;
                 crate::file_properties::set_permissions(&source, readonly, mode, acl.as_deref())?;
@@ -649,9 +671,15 @@ fn trash_record(engine: &Engine, root: &str, id: &str) -> Result<(TrashEntry, Pa
     let id = uuid::Uuid::parse_str(id)?.to_string();
     let folder = trash_directory(engine)?.join(&id);
     let metadata = fs::symlink_metadata(&folder)?;
-    ensure!(ordinary(&metadata) && metadata.is_dir(), "回收站条目不可访问");
+    ensure!(
+        ordinary(&metadata) && metadata.is_dir(),
+        "回收站条目不可访问"
+    );
     let record: TrashEntry = serde_json::from_slice(&fs::read(folder.join("entry.json"))?)?;
-    ensure!(record.id == id && record.root_id == root, "回收站条目不存在");
+    ensure!(
+        record.id == id && record.root_id == root,
+        "回收站条目不存在"
+    );
     Ok((record, folder))
 }
 
@@ -667,8 +695,19 @@ fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) 
         id,
         root_id: root.to_owned(),
         original_path: path.to_owned(),
-        original_name: source.file_name().and_then(|value| value.to_str()).context("文件名称无效")?.to_owned(),
-        kind: if metadata.file_type().is_symlink() { "symlink" } else if metadata.is_dir() { "directory" } else { "file" }.to_owned(),
+        original_name: source
+            .file_name()
+            .and_then(|value| value.to_str())
+            .context("文件名称无效")?
+            .to_owned(),
+        kind: if metadata.file_type().is_symlink() {
+            "symlink"
+        } else if metadata.is_dir() {
+            "directory"
+        } else {
+            "file"
+        }
+        .to_owned(),
         deleted_at: chrono::Utc::now().to_rfc3339(),
     };
     let content = folder.join("content");
@@ -685,11 +724,23 @@ fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) 
     result
 }
 
-fn restore(engine: &Engine, root: &str, id: &str, parent: Option<&str>, changed: &mut Vec<PathBuf>) -> Result<()> {
+fn restore(
+    engine: &Engine,
+    root: &str,
+    id: &str,
+    parent: Option<&str>,
+    changed: &mut Vec<PathBuf>,
+) -> Result<()> {
     let (record, folder) = trash_record(engine, root, id)?;
     let content = folder.join("content");
-    let original_parent = record.original_path.rsplit_once('/').map_or("", |(parent, _)| parent);
-    let target = destination(&directory(engine, root, parent.unwrap_or(original_parent))?, &record.original_name)?;
+    let original_parent = record
+        .original_path
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
+    let target = destination(
+        &directory(engine, root, parent.unwrap_or(original_parent))?,
+        &record.original_name,
+    )?;
     absent(&target)?;
     changed.push(target.clone());
     move_new(&content, &target)?;
@@ -701,23 +752,29 @@ pub(crate) async fn list_trash(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<TrashEntry>>> {
-    Ok(Json(blocking(move || {
-        state.engine.with_file_operation(|| {
-            ensure!(state.engine.list_roots()?.iter().any(|root| root.id == id), "资料库不存在");
-            let mut entries = Vec::new();
-            for entry in fs::read_dir(trash_directory(&state.engine)?)? {
-                let entry = entry?;
-                if let Some(name) = entry.file_name().to_str()
-                    && let Ok((record, folder)) = trash_record(&state.engine, &id, name)
-                    && fs::symlink_metadata(folder.join("content")).is_ok()
-                {
-                    entries.push(record);
+    Ok(Json(
+        blocking(move || {
+            state.engine.with_file_operation(|| {
+                ensure!(
+                    state.engine.list_roots()?.iter().any(|root| root.id == id),
+                    "资料库不存在"
+                );
+                let mut entries = Vec::new();
+                for entry in fs::read_dir(trash_directory(&state.engine)?)? {
+                    let entry = entry?;
+                    if let Some(name) = entry.file_name().to_str()
+                        && let Ok((record, folder)) = trash_record(&state.engine, &id, name)
+                        && fs::symlink_metadata(folder.join("content")).is_ok()
+                    {
+                        entries.push(record);
+                    }
                 }
-            }
-            entries.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
-            Ok(entries)
+                entries.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+                Ok(entries)
+            })
         })
-    }).await?))
+        .await?,
+    ))
 }
 
 pub(crate) async fn properties(
@@ -725,12 +782,15 @@ pub(crate) async fn properties(
     Path(id): Path<String>,
     Query(request): Query<FileRequest>,
 ) -> ApiResult<Json<crate::file_properties::Properties>> {
-    Ok(Json(blocking(move || {
-        state.engine.with_file_operation(|| {
-            let path = selected_entry(&state.engine, &id, &request.path)?;
-            crate::file_properties::properties(&path)
+    Ok(Json(
+        blocking(move || {
+            state.engine.with_file_operation(|| {
+                let path = selected_entry(&state.engine, &id, &request.path)?;
+                crate::file_properties::properties(&path)
+            })
         })
-    }).await?))
+        .await?,
+    ))
 }
 
 fn update_indexes(state: &AppState, report: &mut Report) -> Result<()> {
@@ -822,11 +882,18 @@ fn load_text(path: &FsPath) -> Result<TextDocument> {
         (text.into_owned(), "GB18030")
     };
     ensure!(
-        !content.chars().any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t')),
+        !content
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t')),
         "该文件不是普通文本文件"
     );
     let crlf = content.contains("\r\n") && !content.replace("\r\n", "").contains('\n');
-    Ok(TextDocument { content, revision, encoding: encoding.into(), crlf })
+    Ok(TextDocument {
+        content,
+        revision,
+        encoding: encoding.into(),
+        crlf,
+    })
 }
 
 pub(crate) async fn read_text(
@@ -903,9 +970,17 @@ pub(crate) async fn write_text(
                         "UTF-8 BOM" => [&[0xef, 0xbb, 0xbf], text.as_bytes()].concat(),
                         "UTF-16LE" | "UTF-16BE" => {
                             let little = current.encoding == "UTF-16LE";
-                            let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+                            let mut bytes = if little {
+                                vec![0xff, 0xfe]
+                            } else {
+                                vec![0xfe, 0xff]
+                            };
                             for unit in text.encode_utf16() {
-                                bytes.extend(if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+                                bytes.extend(if little {
+                                    unit.to_le_bytes()
+                                } else {
+                                    unit.to_be_bytes()
+                                });
                             }
                             bytes
                         }
@@ -1026,7 +1101,10 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
     let options = SimpleFileOptions::default().large_file(true);
     for path in paths {
         let parent = path.parent().context("没有上级目录")?;
-        for entry in WalkDir::new(path).follow_links(false).follow_root_links(false) {
+        for entry in WalkDir::new(path)
+            .follow_links(false)
+            .follow_root_links(false)
+        {
             let entry = entry?;
             let metadata = fs::symlink_metadata(entry.path())?;
             ensure!(ordinary(&metadata), "目录包含特殊文件");

@@ -367,7 +367,6 @@ async fn invalid_paths_collisions_and_root_protection() {
     }
 }
 
-
 #[tokio::test]
 async fn recycle_restore_purge_and_collision() {
     let app = App::new();
@@ -376,7 +375,12 @@ async fn recycle_restore_purge_and_collision() {
     let config = app.state.config.get();
     app.state.engine.scan(&app.source, &config).unwrap();
     assert!(app.has_text("RecycleRecoveryKeyword"));
-    let result = app.operation(&app.source, json!({"action":"recycle","paths":["recover.md"]})).await;
+    let result = app
+        .operation(
+            &app.source,
+            json!({"action":"recycle","paths":["recover.md"]}),
+        )
+        .await;
     succeeded(&result);
     assert!(!source.join("recover.md").exists());
     assert!(!app.has_text("RecycleRecoveryKeyword"));
@@ -387,20 +391,45 @@ async fn recycle_restore_purge_and_collision() {
     assert_eq!(entries[0]["original_path"], "recover.md");
     let (_, other) = app.json("GET", &app.target, "trash", Value::Null).await;
     assert!(other.as_array().unwrap().is_empty());
-    let forbidden = app.operation(&app.target, json!({"action":"restore","ids":[id]})).await;
+    let forbidden = app
+        .operation(&app.target, json!({"action":"restore","ids":[id]}))
+        .await;
     assert!(forbidden["items"][0]["error"].is_string());
     fs::write(source.join("recover.md"), "collision").unwrap();
-    let conflict = app.operation(&app.source, json!({"action":"restore","ids":[id]})).await;
+    let conflict = app
+        .operation(&app.source, json!({"action":"restore","ids":[id]}))
+        .await;
     assert!(conflict["items"][0]["error"].is_string());
-    assert_eq!(fs::read_to_string(source.join("recover.md")).unwrap(), "collision");
+    assert_eq!(
+        fs::read_to_string(source.join("recover.md")).unwrap(),
+        "collision"
+    );
     fs::create_dir(source.join("restored")).unwrap();
-    succeeded(&app.operation(&app.source, json!({"action":"restore","ids":[id],"directory":"restored"})).await);
-    assert_eq!(fs::read_to_string(source.join("restored/recover.md")).unwrap(), "RecycleRecoveryKeyword");
+    succeeded(
+        &app.operation(
+            &app.source,
+            json!({"action":"restore","ids":[id],"directory":"restored"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        fs::read_to_string(source.join("restored/recover.md")).unwrap(),
+        "RecycleRecoveryKeyword"
+    );
     assert!(app.has_text("RecycleRecoveryKeyword"));
-    succeeded(&app.operation(&app.source, json!({"action":"recycle","paths":["restored"]})).await);
+    succeeded(
+        &app.operation(
+            &app.source,
+            json!({"action":"recycle","paths":["restored"]}),
+        )
+        .await,
+    );
     let (_, entries) = app.json("GET", &app.source, "trash", Value::Null).await;
     let id = entries[0]["id"].as_str().unwrap();
-    succeeded(&app.operation(&app.source, json!({"action":"purge","ids":[id]})).await);
+    succeeded(
+        &app.operation(&app.source, json!({"action":"purge","ids":[id]}))
+            .await,
+    );
     let (_, entries) = app.json("GET", &app.source, "trash", Value::Null).await;
     assert!(entries.as_array().unwrap().is_empty());
     assert!(!app.has_text("RecycleRecoveryKeyword"));
@@ -414,26 +443,74 @@ async fn hard_links_properties_and_readonly_permissions() {
     fs::write(&path, "hard link").unwrap();
     succeeded(&app.operation(&app.source, json!({"action":"link","directory":"","name":"hard.txt","target":"original.txt","hard":true})).await);
     assert!(same_file::is_same_file(&path, source.join("hard.txt")).unwrap());
-    let (status, properties) = app.json("GET", &app.source, "properties?path=original.txt", Value::Null).await;
+    let (status, properties) = app
+        .json(
+            "GET",
+            &app.source,
+            "properties?path=original.txt",
+            Value::Null,
+        )
+        .await;
     assert_eq!(status, 200);
     assert_eq!(properties["kind"], "file");
     assert_eq!(properties["size"], 9);
-    succeeded(&app.operation(&app.source, json!({"action":"permissions","path":"original.txt","readonly":true})).await);
+    succeeded(
+        &app.operation(
+            &app.source,
+            json!({"action":"permissions","path":"original.txt","readonly":true}),
+        )
+        .await,
+    );
     assert!(fs::metadata(&path).unwrap().permissions().readonly());
-    succeeded(&app.operation(&app.source, json!({"action":"permissions","path":"original.txt","readonly":false})).await);
+    succeeded(
+        &app.operation(
+            &app.source,
+            json!({"action":"permissions","path":"original.txt","readonly":false}),
+        )
+        .await,
+    );
     assert!(!fs::metadata(&path).unwrap().permissions().readonly());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(properties["hard_links"], 2);
-        succeeded(&app.operation(&app.source, json!({"action":"permissions","path":"original.txt","mode":384})).await);
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        succeeded(
+            &app.operation(
+                &app.source,
+                json!({"action":"permissions","path":"original.txt","mode":384}),
+            )
+            .await,
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
     // Round-trip the filesystem's ACL using the platform-native representation.
-    let (_, properties) = app.json("GET", &app.source, "properties?path=original.txt", Value::Null).await;
+    let (_, properties) = app
+        .json(
+            "GET",
+            &app.source,
+            "properties?path=original.txt",
+            Value::Null,
+        )
+        .await;
     if let Some(acl) = properties["acl"].as_str() {
-        succeeded(&app.operation(&app.source, json!({"action":"permissions","path":"original.txt","acl":acl})).await);
-        let (_, after) = app.json("GET", &app.source, "properties?path=original.txt", Value::Null).await;
+        succeeded(
+            &app.operation(
+                &app.source,
+                json!({"action":"permissions","path":"original.txt","acl":acl}),
+            )
+            .await,
+        );
+        let (_, after) = app
+            .json(
+                "GET",
+                &app.source,
+                "properties?path=original.txt",
+                Value::Null,
+            )
+            .await;
         assert_eq!(after["acl"], acl);
     } else {
         assert!(properties["acl_error"].is_string());
@@ -448,24 +525,75 @@ async fn symbolic_links_are_managed_without_following_targets() {
     let target = app.directory.path().join("target");
     fs::write(source.join("original.txt"), "target content").unwrap();
     succeeded(&app.operation(&app.source, json!({"action":"link","directory":"","name":"link.txt","target":"original.txt","hard":false})).await);
-    assert!(fs::symlink_metadata(source.join("link.txt")).unwrap().file_type().is_symlink());
-    let (status, properties) = app.json("GET", &app.source, "properties?path=link.txt", Value::Null).await;
+    assert!(
+        fs::symlink_metadata(source.join("link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let (status, properties) = app
+        .json("GET", &app.source, "properties?path=link.txt", Value::Null)
+        .await;
     assert_eq!(status, 200);
     assert_eq!(properties["kind"], "symlink");
-    assert!(properties["link_target"].as_str().unwrap().ends_with("original.txt"));
-    let (status, _) = app.request("GET", &app.source, "file?path=link.txt", Body::empty(), false).await;
+    assert!(
+        properties["link_target"]
+            .as_str()
+            .unwrap()
+            .ends_with("original.txt")
+    );
+    let (status, _) = app
+        .request(
+            "GET",
+            &app.source,
+            "file?path=link.txt",
+            Body::empty(),
+            false,
+        )
+        .await;
     assert_eq!(status, 400);
     succeeded(&app.operation(&app.source, json!({"action":"transfer","paths":["link.txt"],"destination_root":app.target,"directory":"","move_files":false})).await);
-    assert!(fs::symlink_metadata(target.join("link.txt")).unwrap().file_type().is_symlink());
-    succeeded(&app.operation(&app.target, json!({"action":"recycle","paths":["link.txt"]})).await);
+    assert!(
+        fs::symlink_metadata(target.join("link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    succeeded(
+        &app.operation(
+            &app.target,
+            json!({"action":"recycle","paths":["link.txt"]}),
+        )
+        .await,
+    );
     let (_, entries) = app.json("GET", &app.target, "trash", Value::Null).await;
-    succeeded(&app.operation(&app.target, json!({"action":"restore","ids":[entries[0]["id"]]})).await);
-    assert!(fs::symlink_metadata(target.join("link.txt")).unwrap().file_type().is_symlink());
-    succeeded(&app.operation(&app.target, json!({"action":"delete","paths":["link.txt"]})).await);
-    assert_eq!(fs::read_to_string(source.join("original.txt")).unwrap(), "target content");
+    succeeded(
+        &app.operation(
+            &app.target,
+            json!({"action":"restore","ids":[entries[0]["id"]]}),
+        )
+        .await,
+    );
+    assert!(
+        fs::symlink_metadata(target.join("link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    succeeded(
+        &app.operation(&app.target, json!({"action":"delete","paths":["link.txt"]}))
+            .await,
+    );
+    assert_eq!(
+        fs::read_to_string(source.join("original.txt")).unwrap(),
+        "target content"
+    );
     fs::create_dir(source.join("folder")).unwrap();
     std::os::unix::fs::symlink(&target, source.join("folder/external")).unwrap();
-    succeeded(&app.operation(&app.source, json!({"action":"delete","paths":["folder"]})).await);
+    succeeded(
+        &app.operation(&app.source, json!({"action":"delete","paths":["folder"]}))
+            .await,
+    );
     assert!(target.is_dir());
 }
 
@@ -478,7 +606,9 @@ async fn text_editor_preserves_unicode_bom_and_line_endings() {
         bytes.extend(unit.to_le_bytes());
     }
     fs::write(&path, bytes).unwrap();
-    let (_, document) = app.json("GET", &app.source, "text?path=utf16.txt", Value::Null).await;
+    let (_, document) = app
+        .json("GET", &app.source, "text?path=utf16.txt", Value::Null)
+        .await;
     assert_eq!(document["encoding"], "UTF-16LE");
     assert_eq!(document["content"], "中文\r\n第一行\r\n");
     let (_, report) = app.json("PUT", &app.source, "text", json!({"path":"utf16.txt","revision":document["revision"],"content":"新文本\n第二行\n"})).await;
@@ -490,9 +620,21 @@ async fn text_editor_preserves_unicode_bom_and_line_endings() {
     assert_eq!(fs::read(&path).unwrap(), expected);
     let gb = app.directory.path().join("source/gb.txt");
     fs::write(&gb, encoding_rs::GB18030.encode("原始文本").0.as_ref()).unwrap();
-    let (_, document) = app.json("GET", &app.source, "text?path=gb.txt", Value::Null).await;
+    let (_, document) = app
+        .json("GET", &app.source, "text?path=gb.txt", Value::Null)
+        .await;
     assert_eq!(document["encoding"], "GB18030");
-    let (_, report) = app.json("PUT", &app.source, "text", json!({"path":"gb.txt","revision":document["revision"],"content":"更新内容"})).await;
+    let (_, report) = app
+        .json(
+            "PUT",
+            &app.source,
+            "text",
+            json!({"path":"gb.txt","revision":document["revision"],"content":"更新内容"}),
+        )
+        .await;
     succeeded(&report);
-    assert_eq!(fs::read(gb).unwrap(), encoding_rs::GB18030.encode("更新内容").0.as_ref());
+    assert_eq!(
+        fs::read(gb).unwrap(),
+        encoding_rs::GB18030.encode("更新内容").0.as_ref()
+    );
 }

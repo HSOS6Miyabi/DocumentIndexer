@@ -1,11 +1,8 @@
-use anyhow::{Result, ensure};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::Context;
+use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::{
-    fs,
-    path::Path,
-};
+use std::{fs, path::Path};
 
 #[derive(Serialize)]
 pub(crate) struct Properties {
@@ -26,20 +23,33 @@ pub(crate) struct Properties {
 }
 
 fn time(value: std::io::Result<std::time::SystemTime>) -> Option<String> {
-    value.ok().map(|value| chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339())
+    value
+        .ok()
+        .map(|value| chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339())
 }
 
 pub(crate) fn properties(path: &Path) -> Result<Properties> {
     let metadata = fs::symlink_metadata(path)?;
     let link = metadata.file_type().is_symlink();
     let mut result = Properties {
-        kind: if link { "symlink" } else if metadata.is_dir() { "directory" } else { "file" }.into(),
+        kind: if link {
+            "symlink"
+        } else if metadata.is_dir() {
+            "directory"
+        } else {
+            "file"
+        }
+        .into(),
         size: metadata.len(),
         readonly: metadata.permissions().readonly(),
         created_at: time(metadata.created()),
         modified_at: time(metadata.modified()),
         accessed_at: time(metadata.accessed()),
-        link_target: if link { Some(fs::read_link(path)?.to_string_lossy().into_owned()) } else { None },
+        link_target: if link {
+            Some(fs::read_link(path)?.to_string_lossy().into_owned())
+        } else {
+            None
+        },
         mode: None,
         uid: None,
         gid: None,
@@ -68,12 +78,27 @@ pub(crate) fn properties(path: &Path) -> Result<Properties> {
     Ok(result)
 }
 
-pub(crate) fn set_permissions(path: &Path, readonly: Option<bool>, mode: Option<u32>, acl: Option<&str>) -> Result<()> {
-    ensure!(crate::file_manager::ordinary(&fs::symlink_metadata(path)?), "不能修改符号链接或特殊文件的权限");
+pub(crate) fn set_permissions(
+    path: &Path,
+    readonly: Option<bool>,
+    mode: Option<u32>,
+    acl: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        crate::file_manager::ordinary(&fs::symlink_metadata(path)?),
+        "不能修改符号链接或特殊文件的权限"
+    );
     // Apply one permission change at a time to avoid partial updates.
-    ensure!(usize::from(readonly.is_some()) + usize::from(mode.is_some()) + usize::from(acl.is_some()) == 1, "每次请选择一种权限修改方式");
+    ensure!(
+        usize::from(readonly.is_some()) + usize::from(mode.is_some()) + usize::from(acl.is_some())
+            == 1,
+        "每次请选择一种权限修改方式"
+    );
     if let Some(acl) = acl {
-        ensure!(acl.len() <= 64 * 1024 && !acl.contains('\0'), "访问控制列表无效或过长");
+        ensure!(
+            acl.len() <= 64 * 1024 && !acl.contains('\0'),
+            "访问控制列表无效或过长"
+        );
         return write_acl(path, acl);
     }
     let mut permissions = fs::metadata(path)?.permissions();
@@ -95,7 +120,11 @@ pub(crate) fn set_permissions(path: &Path, readonly: Option<bool>, mode: Option<
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = permissions.mode();
-            permissions.set_mode(if readonly { mode & !0o222 } else { mode | 0o200 });
+            permissions.set_mode(if readonly {
+                mode & !0o222
+            } else {
+                mode | 0o200
+            });
         }
         #[cfg(not(unix))]
         permissions.set_readonly(readonly);
@@ -106,19 +135,30 @@ pub(crate) fn set_permissions(path: &Path, readonly: Option<bool>, mode: Option<
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn command(program: &str, args: &[&str], path: &Path, input: Option<&str>) -> Result<String> {
-    use std::{io::Write, process::{Command, Stdio}};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
     let mut child = Command::new(program)
         .args(args)
         .arg(path)
         .env("LC_ALL", "C")
         .env_remove("POSIXLY_CORRECT")
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("无法启动 {program}，请确认系统已安装访问控制列表工具"))?;
     if let Some(input) = input {
-        let result = child.stdin.take().context("无法写入访问控制列表")?.write_all(input.as_bytes());
+        let result = child
+            .stdin
+            .take()
+            .context("无法写入访问控制列表")?
+            .write_all(input.as_bytes());
         if let Err(error) = result {
             let _ = child.kill();
             let _ = child.wait();
@@ -126,13 +166,22 @@ fn command(program: &str, args: &[&str], path: &Path, input: Option<&str>) -> Re
         }
     }
     let output = child.wait_with_output()?;
-    ensure!(output.status.success(), "访问控制列表操作失败：{}", String::from_utf8_lossy(&output.stderr).trim());
-    Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+    ensure!(
+        output.status.success(),
+        "访问控制列表操作失败：{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned())
 }
 
 #[cfg(target_os = "linux")]
 fn read_acl(path: &Path) -> Result<(&'static str, String)> {
-    Ok(("POSIX ACL", command("/usr/bin/getfacl", &["-c", "-n", "-E", "--"], path, None)?))
+    Ok((
+        "POSIX ACL",
+        command("/usr/bin/getfacl", &["-c", "-n", "-E", "--"], path, None)?,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -143,11 +192,16 @@ fn write_acl(path: &Path, acl: &str) -> Result<()> {
 #[cfg(target_os = "macos")]
 fn read_acl(path: &Path) -> Result<(&'static str, String)> {
     let text = command("/bin/ls", &["-lde", "-b"], path, None)?;
-    let entries = text.lines().skip(1).filter_map(|line| {
-        let (index, value) = line.trim_start().split_once(':')?;
-        index.parse::<usize>().ok()?;
-        Some(value.trim_start())
-    }).collect::<Vec<_>>().join("\n");
+    let entries = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (index, value) = line.trim_start().split_once(':')?;
+            index.parse::<usize>().ok()?;
+            Some(value.trim_start())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     Ok(("macOS ACL", entries))
 }
 
@@ -167,14 +221,15 @@ mod windows {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::{
-            ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorControl,
-            PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
-            SE_DACL_PROTECTED,
+            ACL,
             Authorization::{
                 ConvertSecurityDescriptorToStringSecurityDescriptorW,
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
                 SE_FILE_OBJECT, SetNamedSecurityInfoW,
             },
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+            UNPROTECTED_DACL_SECURITY_INFORMATION,
         },
     };
 
@@ -199,19 +254,39 @@ mod windows {
         let mut descriptor = ptr::null_mut();
         // All optional output pointers are null; Windows allocates descriptor.
         check(unsafe {
-            GetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut descriptor)
+            GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
         })?;
         let descriptor = Local(descriptor);
         let mut value = ptr::null_mut();
         let mut length = 0;
         // Windows supplies a NUL-terminated UTF-16 buffer and its length.
-        ensure!(unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor.0, 1, DACL_SECURITY_INFORMATION, &mut value, &mut length
-        ) } != 0, "{}", std::io::Error::last_os_error());
+        ensure!(
+            unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    descriptor.0,
+                    1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut value,
+                    &mut length,
+                )
+            } != 0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
         let allocation = Local(value.cast());
         let text = unsafe { std::slice::from_raw_parts(value, length as usize) };
-        let text = String::from_utf16_lossy(text).trim_end_matches('\0').to_owned();
+        let text = String::from_utf16_lossy(text)
+            .trim_end_matches('\0')
+            .to_owned();
         drop(allocation);
         Ok(("Windows SDDL (DACL)", text))
     }
@@ -222,23 +297,54 @@ mod windows {
         let acl: Vec<u16> = acl.encode_utf16().chain([0]).collect();
         let mut descriptor = ptr::null_mut();
         // SDDL is validated by the OS; Windows allocates the descriptor.
-        ensure!(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            acl.as_ptr(), 1, &mut descriptor, ptr::null_mut()
-        ) } != 0, "{}", std::io::Error::last_os_error());
+        ensure!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    acl.as_ptr(),
+                    1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            } != 0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
         let descriptor = Local(descriptor);
         let mut present = 0;
         let mut defaulted = 0;
         let mut dacl: *mut ACL = ptr::null_mut();
         // DACL remains valid as long as descriptor is retained.
-        ensure!(unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) } != 0, "{}", std::io::Error::last_os_error());
+        ensure!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
+            } != 0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
         ensure!(present != 0 && !dacl.is_null(), "不允许设置空指针 DACL");
         let mut control = 0;
         let mut revision = 0;
-        ensure!(unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } != 0, "{}", std::io::Error::last_os_error());
-        let inheritance = if control & SE_DACL_PROTECTED != 0 { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
-        check(unsafe { SetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | inheritance, ptr::null_mut(), ptr::null_mut(), dacl, ptr::null_mut()
-        ) })
+        ensure!(
+            unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } != 0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        let inheritance = if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        check(unsafe {
+            SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | inheritance,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        })
     }
 }
 

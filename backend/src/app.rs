@@ -263,8 +263,14 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .put(crate::file_manager::write_text)
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/api/roots/{id}/trash", get(crate::file_manager::list_trash))
-        .route("/api/roots/{id}/properties", get(crate::file_manager::properties))
+        .route(
+            "/api/roots/{id}/trash",
+            get(crate::file_manager::list_trash),
+        )
+        .route(
+            "/api/roots/{id}/properties",
+            get(crate::file_manager::properties),
+        )
         .route("/api/jobs", get(jobs))
         .route("/api/browse", get(browse))
         .route("/api/search", post(search))

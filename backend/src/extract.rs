@@ -108,8 +108,9 @@ pub fn extract(path: &Path, bytes: &[u8]) -> Result<String> {
             }
             text
         }
-        "doc" | "docx" | "docm" | "dotx" | "dotm" | "ppt" | "pptx" | "pptm" | "ppsx"
-        | "ppsm" => extract_office(bytes, &ext)?,
+        "doc" | "docx" | "docm" | "dotx" | "dotm" | "ppt" | "pptx" | "pptm" | "ppsx" | "ppsm" => {
+            extract_office(bytes, &ext)?
+        }
         "odt" | "odp" | "epub" => extract_archive(bytes, &ext)?,
         "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb" | "ods" => extract_workbook(bytes)?,
         "html" | "htm" | "xhtml" => html_text(&decode_text(bytes)?),
@@ -527,6 +528,21 @@ mod tests {
             xml_text("<p>A &amp; B &lt; C &#x4e2d;&#25991;</p>")?,
             "A & B < C 中文\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_office_binary_formats() -> Result<()> {
+        let doc = extract(
+            Path::new("legacy.doc"),
+            include_bytes!("../test-data/legacy.doc"),
+        )?;
+        let ppt = extract(
+            Path::new("legacy.ppt"),
+            include_bytes!("../test-data/legacy.ppt"),
+        )?;
+        assert!(!doc.trim().is_empty());
+        assert!(!ppt.trim().is_empty());
         Ok(())
     }
 
