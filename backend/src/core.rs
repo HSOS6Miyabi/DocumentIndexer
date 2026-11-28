@@ -551,6 +551,15 @@ impl Engine {
         }
     }
 
+    pub(crate) fn with_file_operation<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _mutation = lock(&self.mutation)?;
+        operation()
+    }
+
+    pub(crate) fn data_directory(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub(crate) fn is_data_path(&self, path: &Path) -> bool {
         path.starts_with(&self.data_dir)
     }

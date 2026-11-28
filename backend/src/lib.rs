@@ -4,6 +4,7 @@ pub mod config;
 pub mod conversations;
 pub mod core;
 pub mod extract;
+mod file_manager;
 pub mod mcp;
 pub mod monitor;
 pub mod providers;
