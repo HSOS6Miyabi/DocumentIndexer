@@ -301,14 +301,14 @@ try {
   await expect(
     documentViewer.getByText('青竹星河：当前目录中的项目方案。', { exact: false }),
   ).toBeVisible();
-  await page.screenshot({ path: join(screenshots, 'directory.png'), fullPage: true });
+  await page.screenshot({ animations: 'disabled', path: join(screenshots, 'directory.png'), fullPage: true });
   await page.getByRole('button', { name: '关闭文档查看', exact: true }).click();
   // Exercise the original file operations through the running application's UI.
   const manager = page.getByRole('region', { name: '文件管理', exact: true });
   await expect(manager).toBeVisible();
   await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
   await page.getByRole('checkbox', { name: '选择 当前目录.md', exact: true }).check();
-  await page.screenshot({ path: join(screenshots, 'file-manager-selection.png') });
+  await page.screenshot({ animations: 'disabled', path: join(screenshots, 'file-manager-selection.png') });
   const downloadPromise = page.waitForEvent('download');
   await manager.getByRole('button', { name: '下载', exact: true }).click();
   const downloaded = await downloadPromise;
@@ -331,7 +331,7 @@ try {
     await page.getByRole('checkbox', { name: '选择 编辑.md', exact: true }).check();
     await manager.getByRole('button', { name: '编辑文本', exact: true }).click();
     await page.getByRole('textbox', { name: '原始文件内容' }).fill('FileManagementLive 原始文件编辑');
-    await page.screenshot({ path: join(screenshots, 'file-editor.png') });
+    await page.screenshot({ animations: 'disabled', path: join(screenshots, 'file-editor.png') });
     await page.getByRole('button', { name: '保存文件', exact: true }).click();
     await expect(page.getByRole('dialog')).toHaveCount(0);
     assert.equal(await readFile(join(folder, '研发', '文件管理测试', '编辑.md'), 'utf8'), 'FileManagementLive 原始文件编辑');
@@ -467,7 +467,7 @@ try {
     await page.getByRole('button', { name: '搜索', exact: true }).click();
     await expect(page.getByRole('heading', { name: '检索方案.md' })).toBeVisible();
   }
-  await page.screenshot({ path: join(screenshots, 'search.png'), fullPage: true });
+  await page.screenshot({ animations: 'disabled', path: join(screenshots, 'search.png'), fullPage: true });
   await page.getByRole('navigation').getByRole('button', { name: '文件对话', exact: true }).click();
   await page
     .getByRole('textbox', { name: '向资料库提问' })
@@ -479,7 +479,7 @@ try {
   await expect(page.getByRole('button', { name: '停止生成' })).toHaveCount(0);
   await page.getByRole('button', { name: '查看来源 1' }).click();
   await expect(page.getByRole('complementary', { name: '来源预览' })).toBeVisible();
-  await page.screenshot({ path: join(screenshots, 'conversation.png'), fullPage: true });
+  await page.screenshot({ animations: 'disabled', path: join(screenshots, 'conversation.png'), fullPage: true });
   await page.getByRole('button', { name: '关闭来源预览' }).click();
   await page.getByRole('textbox', { name: '向资料库提问' }).fill('慢速整理资料');
   await page.getByRole('button', { name: '发送问题' }).click();
@@ -503,7 +503,7 @@ try {
     .getByRole('button', { name: '模型与设置', exact: true })
     .click();
   await page.getByRole('button', { name: '切换深色模式' }).click();
-  await page.screenshot({ path: join(screenshots, 'models-dark.png'), fullPage: true });
+  await page.screenshot({ animations: 'disabled', path: join(screenshots, 'models-dark.png'), fullPage: true });
   const mobile = await browser.newPage({
     viewport: { width: 390, height: 844 },
     isMobile: true,
@@ -521,29 +521,29 @@ try {
     await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     true,
   );
-  await mobile.screenshot({ path: join(screenshots, 'mobile.png'), fullPage: true });
+  await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'mobile.png'), fullPage: true });
   await mobile.getByRole('button', { name: '打开导航' }).click();
   await mobile.getByRole('navigation').getByRole('button', { name: '资料库', exact: true }).click();
   await mobile.getByRole('button', { name: '浏览目录 项目资料', exact: true }).click();
   await mobile.getByRole('button', { name: '打开目录 研发', exact: true }).click();
   await mobile.getByRole('checkbox', { name: '选择 当前目录.md', exact: true }).check();
   await mobile.getByRole('region', { name: '文件管理', exact: true }).scrollIntoViewIfNeeded();
-  await mobile.screenshot({ path: join(screenshots, 'file-manager-mobile.png') });
+  await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'file-manager-mobile.png') });
   await mobile.getByRole('button', { name: '编辑文本', exact: true }).click();
   await expect(mobile.getByRole('textbox', { name: '原始文件内容' })).toBeVisible();
-  await mobile.screenshot({ path: join(screenshots, 'file-editor-mobile.png') });
+  await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'file-editor-mobile.png') });
   await mobile.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
   await mobile.setViewportSize({ width: 320, height: 568 });
   await mobile.getByRole('button', { name: '打开导航' }).click();
   await mobile.getByRole('navigation').getByRole('button', { name: '模型与设置', exact: true }).click();
   await mobile.getByRole('tab', { name: '索引与监听', exact: true }).click();
   await mobile.getByRole('switch', { name: '全局文件监听', exact: true }).scrollIntoViewIfNeeded();
-  await mobile.screenshot({ path: join(screenshots, 'settings-narrow.png') });
+  await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'settings-narrow.png') });
   await mobile.getByRole('switch', { name: '启用 OCR', exact: true }).scrollIntoViewIfNeeded();
-  await mobile.screenshot({ path: join(screenshots, 'ocr-settings-narrow.png') });
+  await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'ocr-settings-narrow.png') });
   await mobile.getByRole('tab', { name: '文件恢复', exact: true }).click();
   await expect(mobile.getByText('没有可下载的恢复备份。', { exact: true })).toBeVisible();
-  await mobile.screenshot({ path: join(screenshots, 'recovery-narrow.png') });
+  await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'recovery-narrow.png') });
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   await mobile.close();
   assert.deepEqual(pageErrors, []);
@@ -601,7 +601,7 @@ try {
           : viewer.locator('.office-slide-paper');
       await expect(surface).toBeVisible({ timeout: 30000 });
     } catch (error) {
-      await page.screenshot({ path: join(screenshots, 'office-error-' + name + '.png'), fullPage: true }).catch(() => {});
+      await page.screenshot({ animations: 'disabled', path: join(screenshots, 'office-error-' + name + '.png'), fullPage: true }).catch(() => {});
       console.error('Office preview failed:', name, await viewer.innerText().catch(() => ''), logs);
       throw error;
     }
@@ -626,7 +626,7 @@ try {
         await expect(viewer.getByLabel('幻灯片页码')).toContainText('2 /');
       }
     }
-    await page.screenshot({ path: join(screenshots, 'office-' + name + '.png'), fullPage: true });
+    await page.screenshot({ animations: 'disabled', path: join(screenshots, 'office-' + name + '.png'), fullPage: true });
     if (previewCapabilities.office_layout) {
       console.log('Rendering Office layout:', name);
       await viewer.getByRole('button', { name: '版式预览', exact: true }).click();
@@ -635,10 +635,10 @@ try {
         await expect(viewer.getByRole('alert')).toHaveCount(0);
       } catch (error) {
         console.error('Office layout failed:', name, await viewer.innerText().catch(() => ''), logs);
-        await page.screenshot({ path: join(screenshots, 'layout-error-' + name + '.png'), fullPage: true }).catch(() => {});
+        await page.screenshot({ animations: 'disabled', path: join(screenshots, 'layout-error-' + name + '.png'), fullPage: true }).catch(() => {});
         throw error;
       }
-      await page.screenshot({ path: join(screenshots, 'layout-' + name + '.png'), fullPage: true });
+      await page.screenshot({ animations: 'disabled', path: join(screenshots, 'layout-' + name + '.png'), fullPage: true });
       await viewer.getByRole('button', { name: '结构化预览', exact: true }).click();
     }
     await expect(viewer.getByRole('alert')).toHaveCount(0);
@@ -658,7 +658,7 @@ try {
       await viewer.getByRole('button', { name: '下一 PDF 页', exact: true }).click();
       await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '2');
     }
-    await page.screenshot({ path: join(screenshots, 'preview-' + name + '.png'), fullPage: true });
+    await page.screenshot({ animations: 'disabled', path: join(screenshots, 'preview-' + name + '.png'), fullPage: true });
     await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
   }
   const ocrCapabilities = await api('/ocr/capabilities');

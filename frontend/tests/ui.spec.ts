@@ -249,7 +249,7 @@ test('empty workspace guides setup and has no horizontal overflow', async ({ pag
   await setup(page, false);
   await expect(page.getByText('先添加一个文件夹，建立自己的知识库')).toBeVisible();
   await noOverflow(page);
-  await page.screenshot({ path: info.outputPath('welcome.png'), fullPage: true });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('welcome.png'), fullPage: true });
   await navigate(page, '模型与设置');
   await expect(page.getByRole('heading', { name: '模型与设置' })).toBeVisible();
   await noOverflow(page);
@@ -299,7 +299,7 @@ test('streamed conversation renders markdown and clickable citations', async ({ 
   await expect(page.getByRole('button', { name: '查看来源 1' })).toBeVisible();
   await page.getByRole('button', { name: '查看来源 1' }).click();
   await expect(page.getByRole('complementary', { name: '来源预览' })).toBeVisible();
-  await page.screenshot({ path: info.outputPath('conversation.png'), fullPage: true });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('conversation.png'), fullPage: true });
   await page.getByRole('button', { name: '关闭来源预览' }).click();
   await navigate(page, '模型与设置');
   await navigate(page, '文件对话');
@@ -381,7 +381,7 @@ test('dark theme, MCP configuration and indexing settings fit smaller screens', 
   await page.getByRole('button', { name: '保存设置' }).click();
   await expect(page.getByText('设置已保存', { exact: true })).toBeVisible();
   await noOverflow(page);
-  await page.screenshot({ path: info.outputPath('settings-dark.png'), fullPage: true });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('settings-dark.png'), fullPage: true });
 });
 
 test('model service failures are visible and do not insert a fabricated answer', async ({
@@ -1446,7 +1446,7 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await viewer.getByRole('button', { name: '上一阅读页' }).click();
   await expect(viewer.getByLabel('文档节', { exact: true })).toHaveValue('0');
   await viewer.getByRole('button', { name: '适应窗口' }).click();
-  await page.screenshot({ path: info.outputPath('office-word.png'), fullPage: true, animations: 'disabled' });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('office-word.png'), fullPage: true, animations: 'disabled' });
   await noOverflow(page);
   await page.keyboard.press('Escape');
   await expect(viewer).toHaveCount(0);
@@ -1463,7 +1463,7 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await viewer.getByRole('button', { name: '内容视图' }).click();
   await expect(viewer.locator('.office-flow-view')).toBeVisible();
   await viewer.getByRole('button', { name: '幻灯片视图' }).click();
-  await page.screenshot({ path: info.outputPath('office-slides.png'), fullPage: true, animations: 'disabled' });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('office-slides.png'), fullPage: true, animations: 'disabled' });
   await noOverflow(page);
   await viewer.getByRole('button', { name: '关闭 Office 预览' }).click();
 
@@ -1481,7 +1481,7 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await expect(viewer.locator('.office-formatted-sheet')).toContainText('表格内容');
   await viewer.getByRole('button', { name: '单元格视图' }).click();
   await expect(viewer.getByRole('table', { name: '工作表单元格' })).toBeVisible();
-  await page.screenshot({ path: info.outputPath('office-workbook.png'), fullPage: true, animations: 'disabled' });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('office-workbook.png'), fullPage: true, animations: 'disabled' });
   await noOverflow(page);
   await viewer.getByRole('button', { name: '关闭 Office 预览' }).click();
   for (const name of ['现代报告.docx', '现代预算.xlsx', '旧版演示.ppt']) {
@@ -1572,7 +1572,7 @@ test('PDF reader opens unindexed files, renders pages, selects text, rotates and
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe('待索引.pdf');
   expect(await readFile((await download.path())!)).toEqual(fixture);
-  await page.screenshot({ path: info.outputPath('pdf-reader.png'), fullPage: true, animations: 'disabled' });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('pdf-reader.png'), fullPage: true, animations: 'disabled' });
   await noOverflow(page);
   await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
   await expect(viewer).toHaveCount(0);
@@ -1763,14 +1763,14 @@ test('narrow settings retain visible controls, readable text and compact OCR lan
   const saveBounds = await save.boundingBox();
   expect(noticeBounds!.y + noticeBounds!.height).toBeLessThan(saveBounds!.y);
   expect(saveBounds!.y + saveBounds!.height).toBeLessThanOrEqual(568);
-  await page.screenshot({ path: info.outputPath('settings-narrow-saved.png') });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('settings-narrow-saved.png') });
   const languageList = page.locator('.ocr-language-list');
   await expect(languageList).toHaveJSProperty('open', false);
   await languageList.locator('summary').click();
   await expect(languageList).toHaveJSProperty('open', true);
   await expect(languageList.getByText(/language_119/)).toBeVisible();
   await languageList.locator('summary').scrollIntoViewIfNeeded();
-  await page.screenshot({ path: info.outputPath('ocr-language-list.png') });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('ocr-language-list.png') });
   await noOverflow(page);
 });
 
@@ -1785,11 +1785,11 @@ test('recovery loading errors are distinct from an empty recovery list', async (
   await expect(page.getByText('备份列表不可用', { exact: true })).toBeVisible();
   await expect(page.getByRole('alert')).toContainText('无法读取恢复备份');
   await expect(page.getByText('0 份恢复备份', { exact: true })).toHaveCount(0);
-  await page.screenshot({ path: info.outputPath('recovery-error.png') });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('recovery-error.png') });
   failing = false;
   await page.getByRole('button', { name: '刷新备份' }).click();
   await expect(page.getByText('没有可下载的恢复备份。')).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await page.screenshot({ path: info.outputPath('recovery-empty.png') });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('recovery-empty.png') });
   await noOverflow(page);
 });

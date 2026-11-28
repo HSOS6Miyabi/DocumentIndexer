@@ -62,7 +62,7 @@ export default function RecoveryPanel() {
     <section className="settings-section" aria-label="异常写入恢复备份">
       <h2><ArchiveRestore size={18} />异常写入恢复备份</h2>
       <p>查看硬链接文件写入中断后保留的原始内容。下载前校验备份完整性，下载操作不会修改原文件或删除备份。</p>
-      <div className="setting-row">
+      <div className="setting-row recovery-toolbar">
         <div>
           <strong>{loading ? '正在读取备份…' : listing ? listing.entries.length + ' 份恢复备份' : '备份列表不可用'}</strong>
           <p>请确认下载的内容后，再决定如何恢复原文件。</p>

@@ -346,6 +346,8 @@ fn copy_file_into(source: &FsPath, target: &FsPath, preserve_permissions: bool) 
     Ok(())
 }
 
+// On Windows, clearing readonly removes the DOS attribute from staging files.
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
 fn prepare_cleanup(path: &FsPath) {
     for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
         if entry.file_type().is_symlink() {
