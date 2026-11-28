@@ -518,7 +518,13 @@ async fn hard_links_properties_and_readonly_permissions() {
             let (flags, entries) = acl.split_once('(').unwrap();
             if !flags.contains('P') {
                 let protected = format!("D:P({entries}");
-                succeeded(&app.operation(&app.source, json!({"action":"permissions","path":"original.txt","acl":protected})).await);
+                succeeded(
+                    &app.operation(
+                        &app.source,
+                        json!({"action":"permissions","path":"original.txt","acl":protected}),
+                    )
+                    .await,
+                );
                 let (_, changed) = app
                     .json(
                         "GET",
