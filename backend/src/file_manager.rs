@@ -14,7 +14,7 @@ use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path as FsPath, PathBuf},
     sync::{Arc, atomic::Ordering},
 };
@@ -103,6 +103,8 @@ pub(crate) struct Report {
     index_errors: Vec<String>,
     #[serde(skip)]
     changed: Vec<PathBuf>,
+    #[serde(skip)]
+    rescan_all: bool,
 }
 
 impl Report {
@@ -899,10 +901,15 @@ fn update_indexes(state: &AppState, report: &mut Report) -> Result<()> {
             .filter(|path| path.starts_with(&stored))
             .cloned()
             .collect();
-        if paths.is_empty() {
+        if paths.is_empty() && !report.rescan_all {
             continue;
         }
-        match state.engine.scan_paths(&root.id, &paths, &config) {
+        let result = if report.rescan_all {
+            state.engine.scan(&root.id, &config)
+        } else {
+            state.engine.scan_paths(&root.id, &paths, &config)
+        };
+        match result {
             Ok(job) => report.index_errors.extend(job.errors),
             Err(error) => report.index_errors.push(format!("{error:#}")),
         }
@@ -1079,20 +1086,97 @@ impl ReplacementVersion {
     }
 }
 
+fn overwrite_contents(source: &mut File, target: &mut File) -> Result<()> {
+    source.seek(SeekFrom::Start(0))?;
+    target.seek(SeekFrom::Start(0))?;
+    let count = io::copy(source, target)?;
+    target.set_len(count)?;
+    target.sync_all()?;
+    Ok(())
+}
+
+fn replace_linked_file(
+    path: &FsPath,
+    expected: &ReplacementVersion,
+    data_dir: &FsPath,
+    source: &mut File,
+    target: &mut File,
+) -> Result<()> {
+    let recovery = tempfile::Builder::new()
+        .prefix("hardlink-recovery-")
+        .tempdir_in(data_dir)?;
+    crate::config::private_directory(recovery.path())?;
+    let mut backup = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(recovery.path().join("original"))?;
+    target.seek(SeekFrom::Start(0))?;
+    io::copy(target, &mut backup)?;
+    backup.sync_all()?;
+    backup.seek(SeekFrom::Start(0))?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut backup)?;
+    ensure!(
+        hash.finalize() == expected.hash,
+        "文件已发生变化，请重新打开后再修改"
+    );
+    let mut manifest = File::create_new(recovery.path().join("entry.json"))?;
+    serde_json::to_writer(
+        &mut manifest,
+        &serde_json::json!({"path":path,"blake3":expected.hash.to_hex().as_str()}),
+    )?;
+    manifest.sync_all()?;
+    drop(manifest);
+    #[cfg(unix)]
+    File::open(recovery.path())?.sync_all()?;
+    expected.verify(path)?;
+    if let Err(error) = overwrite_contents(source, target) {
+        if let Err(restore_error) = overwrite_contents(&mut backup, target) {
+            drop(backup);
+            let directory = recovery.keep();
+            bail!(
+                "文件写入失败：{error:#}；恢复失败：{restore_error:#}；原始内容备份：{}",
+                directory.display()
+            );
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn replace_file(
     path: &FsPath,
     expected: ReplacementVersion,
+    data_dir: &FsPath,
+    report: &mut Report,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
     let (temporary, mut file) = Temporary::create(path.parent().context("没有上级目录")?)?;
     write(&mut file)?;
     file.sync_all()?;
     expected.verify(path)?;
-    let metadata = fs::symlink_metadata(path)?;
-    file.set_permissions(metadata.permissions())?;
-    drop(file);
-    drop(expected);
-    fs::rename(&temporary.0, path)?;
+    let mut original = OpenOptions::new().read(true).write(true).open(path)?;
+    ensure!(
+        same_file::Handle::from_file(original.try_clone()?)? == expected.identity,
+        "文件已发生变化，请重新打开后再修改"
+    );
+    if crate::file_metadata::hard_link_count(&original)? > 1 {
+        report.rescan_all = true;
+        replace_linked_file(path, &expected, data_dir, &mut file, &mut original)?;
+    } else {
+        crate::file_metadata::prepare_replacement(&original, &file)?;
+        file.sync_all()?;
+        expected.verify(path)?;
+        ensure!(
+            crate::file_metadata::hard_link_count(&original)? == 1,
+            "文件的硬链接数量已发生变化，请重新保存"
+        );
+        drop(original);
+        drop(file);
+        drop(expected);
+        crate::file_metadata::replace(path, &temporary.0)?;
+    }
     Ok(())
 }
 
@@ -1163,10 +1247,16 @@ pub(crate) async fn write_text(
                     if blake3::hash(&bytes) == expected.hash {
                         return Ok(());
                     }
-                    replace_file(&path, expected, |file| {
-                        file.write_all(&bytes)?;
-                        Ok(())
-                    })?;
+                    replace_file(
+                        &path,
+                        expected,
+                        state.engine.data_directory(),
+                        &mut report,
+                        |file| {
+                            file.write_all(&bytes)?;
+                            Ok(())
+                        },
+                    )?;
                     report.changed.push(path);
                     Ok(())
                 })();
@@ -1233,10 +1323,16 @@ pub(crate) async fn upload(
                     let target = destination(&directory(&state.engine, &id, &parent)?, &name)?;
                     if let Some(expected) = expected {
                         let target = selected(&state.engine, &id, &request.path)?;
-                        replace_file(&target, expected, |output| {
-                            io::copy(&mut File::open(&temporary.0)?, output)?;
-                            Ok(())
-                        })?;
+                        replace_file(
+                            &target,
+                            expected,
+                            state.engine.data_directory(),
+                            &mut report,
+                            |output| {
+                                io::copy(&mut File::open(&temporary.0)?, output)?;
+                                Ok(())
+                            },
+                        )?;
                         report.changed.push(target);
                     } else {
                         absent(&target)?;

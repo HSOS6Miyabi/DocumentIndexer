@@ -66,6 +66,12 @@ pub(crate) fn properties(path: &Path) -> Result<Properties> {
         result.gid = Some(metadata.gid());
         result.hard_links = Some(metadata.nlink());
     }
+    #[cfg(windows)]
+    if !link && metadata.is_file() {
+        result.hard_links = fs::File::open(path)
+            .and_then(|file| crate::file_metadata::hard_link_count(&file))
+            .ok();
+    }
     if !link {
         match read_acl(path) {
             Ok((format, acl)) => {

@@ -989,3 +989,187 @@ async fn folder_upload_reuses_existing_directories_without_overwriting_files() {
         assert!(report["items"][0]["error"].is_string());
     }
 }
+
+
+#[tokio::test]
+async fn replacing_hard_linked_files_preserves_identity_and_updates_all_indexes() {
+    let app = App::new();
+    let original = app.directory.path().join("source/linked.txt");
+    let alias = app.directory.path().join("target/alias.txt");
+    fs::write(&original, "OriginalLinkedMarker").unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+    let config = app.state.config.get();
+    app.state.engine.scan(&app.source, &config).unwrap();
+    app.state.engine.scan(&app.target, &config).unwrap();
+    let (_, document) = app
+        .json("GET", &app.source, "text?path=linked.txt", Value::Null)
+        .await;
+    let (_, report) = app
+        .json(
+            "PUT",
+            &app.source,
+            "text",
+            json!({"path":"linked.txt","revision":document["revision"],"content":"EditedLinkedMarker"}),
+        )
+        .await;
+    succeeded(&report);
+    assert!(same_file::is_same_file(&original, &alias).unwrap());
+    assert_eq!(fs::read(&alias).unwrap(), b"EditedLinkedMarker");
+    assert!(!app.has_text("OriginalLinkedMarker"));
+    assert!(app.has_text("EditedLinkedMarker"));
+    let (status, bytes) = app
+        .request(
+            "PUT",
+            &app.target,
+            "file?path=alias.txt&replace=true",
+            Body::from("ReplacedLinkedMarker"),
+            false,
+        )
+        .await;
+    assert_eq!(status, 200);
+    succeeded(&serde_json::from_slice(&bytes).unwrap());
+    assert!(same_file::is_same_file(&original, &alias).unwrap());
+    assert_eq!(fs::read(&original).unwrap(), b"ReplacedLinkedMarker");
+    assert!(!app.has_text("EditedLinkedMarker"));
+    assert!(app.has_text("ReplacedLinkedMarker"));
+    let hits = app
+        .state
+        .engine
+        .keyword_search(
+            &SearchRequest {
+                query: "ReplacedLinkedMarker".into(),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(
+        fs::read_dir(app.directory.path().join("data"))
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hardlink-recovery-"))
+    );
+}
+
+#[tokio::test]
+async fn atomic_replacement_preserves_file_metadata() {
+    let app = App::new();
+    let path = app.directory.path().join("source/metadata.txt");
+    fs::write(&path, "original").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(&path).unwrap();
+        let value = b"custom metadata";
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    c"user.document_indexer_test".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            },
+            0
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(&path).unwrap();
+        let value = b"custom metadata";
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    c"com.documentindexer.test".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            },
+            0
+        );
+    }
+    #[cfg(windows)]
+    let stream = {
+        let stream = format!("{}:document_indexer_test", path.display());
+        fs::write(&stream, b"custom metadata").unwrap();
+        stream
+    };
+    let (_, before) = app
+        .json("GET", &app.source, "properties?path=metadata.txt", Value::Null)
+        .await;
+    let (status, bytes) = app
+        .request(
+            "PUT",
+            &app.source,
+            "file?path=metadata.txt&replace=true",
+            Body::from("replacement"),
+            false,
+        )
+        .await;
+    assert_eq!(status, 200);
+    succeeded(&serde_json::from_slice(&bytes).unwrap());
+    let (_, after) = app
+        .json("GET", &app.source, "properties?path=metadata.txt", Value::Null)
+        .await;
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert_eq!(before["mode"], after["mode"]);
+    assert_eq!(before["acl"], after["acl"]);
+    #[cfg(unix)]
+    {
+        assert_eq!(before["uid"], after["uid"]);
+        assert_eq!(before["gid"], after["gid"]);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(&path).unwrap();
+        let mut value = [0u8; 32];
+        let count = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                c"user.document_indexer_test".as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        assert_eq!(count, 15);
+        assert_eq!(&value[..count as usize], b"custom metadata");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(&path).unwrap();
+        let mut value = [0u8; 32];
+        let count = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                c"com.documentindexer.test".as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(count, 15);
+        assert_eq!(&value[..count as usize], b"custom metadata");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(fs::read(stream).unwrap(), b"custom metadata");
+        assert_eq!(before["created_at"], after["created_at"]);
+    }
+}
