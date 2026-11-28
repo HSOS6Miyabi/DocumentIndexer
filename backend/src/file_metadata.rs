@@ -1,6 +1,6 @@
+use anyhow::Result;
 #[cfg(target_os = "linux")]
 use anyhow::ensure;
-use anyhow::Result;
 use std::{fs::File, io, path::Path};
 
 #[cfg(unix)]
@@ -56,17 +56,17 @@ mod linux {
         };
         let mut names = vec![0u8; size];
         if size > 0 {
-            let count = checked(unsafe {
-                libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len())
-            })?;
+            let count =
+                checked(unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len()) })?;
             names.truncate(count);
         }
         let mut result = BTreeMap::new();
-        for name in names.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+        for name in names
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+        {
             let key = CString::new(name)?;
-            let size = checked(unsafe {
-                libc::fgetxattr(fd, key.as_ptr(), ptr::null_mut(), 0)
-            })?;
+            let size = checked(unsafe { libc::fgetxattr(fd, key.as_ptr(), ptr::null_mut(), 0) })?;
             let mut value = vec![0u8; size];
             let count = checked(unsafe {
                 libc::fgetxattr(fd, key.as_ptr(), value.as_mut_ptr().cast(), value.len())
@@ -103,9 +103,8 @@ mod linux {
                 continue;
             }
             let name = CString::new(name.as_slice())?;
-            if unsafe {
-                libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0)
-            } != 0
+            if unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) }
+                != 0
             {
                 return Err(io::Error::last_os_error().into());
             }
@@ -172,9 +171,7 @@ pub(crate) fn replace(path: &Path, temporary: &Path) -> Result<()> {
         .prefix(".document-indexer-recovery-")
         .tempdir_in(path.parent().context("没有上级目录")?)?;
     let backup_path = backup.path().join("original");
-    let wide = |value: &Path| -> Vec<u16> {
-        value.as_os_str().encode_wide().chain([0]).collect()
-    };
+    let wide = |value: &Path| -> Vec<u16> { value.as_os_str().encode_wide().chain([0]).collect() };
     let result = unsafe {
         ReplaceFileW(
             wide(path).as_ptr(),

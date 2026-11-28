@@ -239,7 +239,11 @@ fn read_text(path: &Path) -> Result<String> {
         .take(MAX_EXTRACTED_BYTES as u64 + 1)
         .read_to_string(&mut text)?;
     ensure!(text.len() <= MAX_EXTRACTED_BYTES, "OCR 文本超过 32 MiB");
-    Ok(text.replace('\0', "").replace("\r\n", "\n").trim().to_owned())
+    Ok(text
+        .replace('\0', "")
+        .replace("\r\n", "\n")
+        .trim()
+        .to_owned())
 }
 
 impl OcrRuntime {
@@ -334,7 +338,16 @@ impl OcrRuntime {
         run(
             program,
             directory,
-            &[input, "recognized", "-l", languages, "--oem", "1", "--psm", "3"],
+            &[
+                input,
+                "recognized",
+                "-l",
+                languages,
+                "--oem",
+                "1",
+                "--psm",
+                "3",
+            ],
             "recognized.txt",
             MAX_EXTRACTED_BYTES as u64,
             deadline,
@@ -402,8 +415,16 @@ impl OcrRuntime {
                     renderer,
                     directory,
                     &[
-                        "-f", &number, "-l", &number, "-singlefile", "-scale-to", "2400",
-                        "-png", "input.pdf", "page",
+                        "-f",
+                        &number,
+                        "-l",
+                        &number,
+                        "-singlefile",
+                        "-scale-to",
+                        "2400",
+                        "-png",
+                        "input.pdf",
+                        "page",
                     ],
                     "page.png",
                     MAX_RENDER_BYTES,
@@ -411,23 +432,16 @@ impl OcrRuntime {
                     shutdown,
                 )
                 .and_then(|()| {
-                    self.recognize(
-                        directory,
-                        "page.png",
-                        &config.languages,
-                        deadline,
-                        shutdown,
-                    )
+                    self.recognize(directory, "page.png", &config.languages, deadline, shutdown)
                 });
                 match recognized {
                     Ok(text) => text,
                     Err(error) => {
                         output.retry = true;
                         if output.warnings.len() < 10 {
-                            output.warnings.push(format!(
-                                "PDF 第 {} 页 OCR 失败：{error}",
-                                index + 1
-                            ));
+                            output
+                                .warnings
+                                .push(format!("PDF 第 {} 页 OCR 失败：{error}", index + 1));
                         }
                         continue;
                     }

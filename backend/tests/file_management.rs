@@ -990,7 +990,6 @@ async fn folder_upload_reuses_existing_directories_without_overwriting_files() {
     }
 }
 
-
 #[tokio::test]
 async fn replacing_hard_linked_files_preserves_identity_and_updates_all_indexes() {
     let app = App::new();
@@ -1131,7 +1130,12 @@ async fn atomic_replacement_preserves_file_metadata() {
     #[cfg(windows)]
     {
         let (_, properties) = app
-            .json("GET", &app.source, "properties?path=metadata.txt", Value::Null)
+            .json(
+                "GET",
+                &app.source,
+                "properties?path=metadata.txt",
+                Value::Null,
+            )
             .await;
         let acl = properties["acl"].as_str().unwrap();
         let (flags, entries) = acl.split_once('(').unwrap();
@@ -1146,7 +1150,12 @@ async fn atomic_replacement_preserves_file_metadata() {
         }
     }
     let (_, before) = app
-        .json("GET", &app.source, "properties?path=metadata.txt", Value::Null)
+        .json(
+            "GET",
+            &app.source,
+            "properties?path=metadata.txt",
+            Value::Null,
+        )
         .await;
     let (status, bytes) = app
         .request(
@@ -1160,7 +1169,12 @@ async fn atomic_replacement_preserves_file_metadata() {
     assert_eq!(status, 200);
     succeeded(&serde_json::from_slice(&bytes).unwrap());
     let (_, after) = app
-        .json("GET", &app.source, "properties?path=metadata.txt", Value::Null)
+        .json(
+            "GET",
+            &app.source,
+            "properties?path=metadata.txt",
+            Value::Null,
+        )
         .await;
     assert_eq!(fs::read(&path).unwrap(), b"replacement");
     assert_eq!(before["mode"], after["mode"]);
