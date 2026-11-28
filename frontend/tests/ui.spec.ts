@@ -91,6 +91,7 @@ async function setup(page: Page, populated = true) {
       });
     if (path === '/api/ocr/capabilities')
       return json({ image_ocr: true, pdf_ocr: true, languages: ['chi_sim', 'eng'], error: null });
+    if (path === '/api/recovery') return json({ entries: [], unreadable: 0 });
     if (path === '/api/config') {
       if (method === 'PUT') {
         config = body;
@@ -1686,9 +1687,37 @@ test('OCR settings check installed engines and persist languages and page limits
   await page.getByRole('textbox', { name: 'OCR 语言', exact: true }).fill('eng');
   await page.getByRole('spinbutton', { name: /PDF OCR 页数上限/ }).fill('12');
   await page.getByRole('button', { name: '保存设置', exact: true }).click();
-  await expect.poll(() => state.config().indexing.ocr).toEqual({ enabled: true, languages: 'eng', max_pages: 12 });
+  await expect.poll(() => state.config().indexing.ocr).toEqual({ enabled: true, languages: 'eng', max_pages: 12, pdf_all_pages: false });
   await expect(page.getByRole('switch', { name: '启用 OCR', exact: true })).toBeChecked();
+  await page.getByRole('switch', { name: '识别含文本层的 PDF 页面', exact: true }).click();
+  await page.getByRole('button', { name: '保存设置', exact: true }).click();
+  await expect.poll(() => state.config().indexing.ocr.pdf_all_pages).toBe(true);
   await page.getByRole('button', { name: '重新检查', exact: true }).click();
   await expect(page.getByText('图片与 PDF OCR 可用', { exact: true })).toBeVisible();
+  await noOverflow(page);
+});
+
+
+test('recovery panel lists backups and downloads verified original content', async ({ page }) => {
+  await setup(page);
+  await page.route('**/api/recovery', (route) => route.fulfill({
+    json: {
+      entries: [{ id: 'hardlink-recovery-Valid1', original_path: '/documents/报告.txt', original_name: '报告.txt', size: 12, created_at: '2026-01-01T00:00:00Z' }],
+      unreadable: 1,
+    },
+  }));
+  await page.route('**/api/recovery/hardlink-recovery-Valid1', (route) => route.fulfill({
+    contentType: 'application/octet-stream', body: 'old contents',
+  }));
+  await navigate(page, '模型与设置');
+  await page.getByRole('tab', { name: '文件恢复', exact: true }).click();
+  await expect(page.getByText('/documents/报告.txt', { exact: true })).toBeVisible();
+  await expect(page.getByText('有 1 个备份目录无法读取，已保留供管理员检查。')).toBeVisible();
+  await page.getByRole('button', { name: '刷新备份' }).click();
+  await expect(page.getByRole('button', { name: '下载备份 报告.txt' })).toBeEnabled();
+  await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
+  const pending = page.waitForEvent('download');
+  await page.getByRole('button', { name: '下载备份 报告.txt' }).click();
+  expect((await pending).suggestedFilename()).toBe('报告.txt');
   await noOverflow(page);
 });

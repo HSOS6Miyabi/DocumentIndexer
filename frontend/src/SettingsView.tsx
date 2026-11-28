@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { AppConfig, ModelConfig, ModelKind } from './types';
 import { api, errorText, post } from './api';
+import RecoveryPanel from './RecoveryPanel';
 import type { Notify } from './App';
 import { Button, Field, IconButton, Modal, PageHeader, Switch, TextInput } from './ui';
 import ModelEditor, { kindLabels, newModel, protocolOptions } from './ModelEditor';
@@ -36,7 +37,7 @@ export default function SettingsView({
   onSaved: (config: AppConfig) => void;
   notify: Notify;
 }) {
-  const [tab, setTab] = useState<'models' | 'retrieval' | 'indexing'>('models');
+  const [tab, setTab] = useState<'models' | 'retrieval' | 'indexing' | 'recovery'>('models');
   const [draft, setDraft] = useState(config);
   const [editing, setEditing] = useState<ModelConfig | null>(null);
   const [deleting, setDeleting] = useState<ModelConfig | null>(null);
@@ -184,6 +185,7 @@ export default function SettingsView({
             { id: 'models', label: '模型服务', icon: BrainCircuit },
             { id: 'retrieval', label: '检索与 RAG', icon: Database },
             { id: 'indexing', label: '索引与监听', icon: Activity },
+            { id: 'recovery', label: '文件恢复', icon: Database },
           ].map((item) => (
             <button
               key={item.id}
@@ -527,7 +529,7 @@ export default function SettingsView({
               <div className="setting-row">
                 <div>
                   <strong>扫描文档和图片索引</strong>
-                  <p>识别图片及 PDF 中没有文本层的页面。识别在服务器本地完成。</p>
+                  <p>识别图片及 PDF 页面中的文字。识别在服务器本地完成。</p>
                 </div>
                 <Switch
                   label="启用 OCR"
@@ -569,10 +571,23 @@ export default function SettingsView({
                   />
                 </Field>
               </div>
+              <div className="setting-row">
+                <div>
+                  <strong>识别含文本层的 PDF 页面</strong>
+                  <p>补充同一页面内扫描图片中的文字，保留已有正文，并减少重复文本。优先识别无文本页。</p>
+                </div>
+                <Switch
+                  label="识别含文本层的 PDF 页面"
+                  checked={draft.indexing.ocr.pdf_all_pages}
+                  disabled={!draft.indexing.ocr.enabled || !ocrCapabilities?.pdf_ocr}
+                  onChange={(enabled) => indexing('ocr', { ...draft.indexing.ocr, pdf_all_pages: enabled })}
+                />
+              </div>
               <p>保存后重新检查所有资料库。OCR 需要服务器安装 Tesseract 和相应语言数据；扫描 PDF 另需 Poppler。</p>
             </section>
           </>
         )}
+        {tab === 'recovery' && <RecoveryPanel />}
         {error && (
           <p className="error-card" role="alert">
             {error}

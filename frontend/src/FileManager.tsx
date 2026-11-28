@@ -4,7 +4,7 @@ import {
   Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw, FileArchive, FolderArchive,
 } from 'lucide-react';
 import type { DirectoryEntry, DirectoryEntries, FileClipboard, FileOperationReport, SourceRoot } from './types';
-import { api, authHeaders, errorText, post, requireOk } from './api';
+import { api, authHeaders, errorText, post, requireOk, saveDownload } from './api';
 import { Button, Field, Modal, Select, TextInput, CopyButton } from './ui';
 
 type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties' | 'compress' | 'extract' | 'batchRename';
@@ -53,37 +53,6 @@ function errors(report: FileOperationReport) {
     ...report.items.filter((item) => item.error).map((item) => item.path + '：' + item.error),
     ...report.index_errors.map((error) => '索引更新：' + error),
   ];
-}
-
-type SavePicker = (options: { suggestedName: string }) => Promise<{
-  createWritable: () => Promise<WritableStream<Uint8Array>>;
-}>;
-
-async function saveDownload(name: string, fetchResponse: () => Promise<Response>) {
-  const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
-  if (picker) {
-    try {
-      const target = await picker.call(window, { suggestedName: name });
-      const response = await fetchResponse();
-      await requireOk(response);
-      if (!response.body) throw new Error('下载内容不可用');
-      await response.body.pipeTo(await target.createWritable());
-      return;
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
-    }
-  }
-  const response = await fetchResponse();
-  await requireOk(response);
-  const object = URL.createObjectURL(await response.blob());
-  const anchor = document.createElement('a');
-  anchor.href = object;
-  anchor.download = name;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(object), 60_000);
 }
 
 export default function FileManager(props: Props) {

@@ -37,7 +37,7 @@ export interface AppConfig {
     debounce_ms: number;
     max_file_size_mb: number;
     exclude_patterns: string[];
-    ocr: { enabled: boolean; languages: string; max_pages: number };
+    ocr: { enabled: boolean; languages: string; max_pages: number; pdf_all_pages: boolean };
   };
 }
 export interface Status {
@@ -189,7 +189,7 @@ export const emptyConfig: AppConfig = {
     debounce_ms: 750,
     max_file_size_mb: 32,
     exclude_patterns: ['.git', 'node_modules', 'target', '.venv', '~$*'],
-    ocr: { enabled: false, languages: 'chi_sim+eng', max_pages: 30 },
+    ocr: { enabled: false, languages: 'chi_sim+eng', max_pages: 30, pdf_all_pages: false },
   },
 };
 export const emptyStatus: Status = {

@@ -121,3 +121,35 @@ export async function streamChat(
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
+
+
+type SavePicker = (options: { suggestedName: string }) => Promise<{
+  createWritable: () => Promise<WritableStream<Uint8Array>>;
+}>;
+
+export async function saveDownload(name: string, fetchResponse: () => Promise<Response>) {
+  const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
+  if (picker) {
+    try {
+      const target = await picker.call(window, { suggestedName: name });
+      const response = await fetchResponse();
+      await requireOk(response);
+      if (!response.body) throw new Error('下载内容不可用');
+      await response.body.pipeTo(await target.createWritable());
+      return;
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
+    }
+  }
+  const response = await fetchResponse();
+  await requireOk(response);
+  const object = URL.createObjectURL(await response.blob());
+  const anchor = document.createElement('a');
+  anchor.href = object;
+  anchor.download = name;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(object), 60_000);
+}

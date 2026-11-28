@@ -125,7 +125,7 @@
 `GET /api/ocr/capabilities` 返回 `image_ocr`、`pdf_ocr`、`languages` 和 `error`。在应用配置的 `indexing.ocr` 中设置：
 
 ```json
-{"enabled":true,"languages":"chi_sim+eng","max_pages":30}
+{"enabled":true,"languages":"chi_sim+eng","max_pages":30,"pdf_all_pages":false}
 ```
 
 启用前检查 Tesseract 及所选语言是否可用；扫描 PDF 需要 Poppler。修改 OCR 参数会安排资料库重新扫描。
@@ -205,3 +205,8 @@ ZIP 解压需要新建目标文件夹，拒绝绝对路径、父目录路径、�
 - DELETE /api/layout/{id}：撤销当前窗口的预览标识。重复调用不影响其他窗口，已撤销的标识返回 410。
 
 PDF 原始内容或版式转换结果保存在有限容量的内存缓存中。资料库移除后不可读取相关预览。缓存最多 8 项、384 MiB，每个缓存项最多 64 个独立预览标识。后台每 30 秒清理闲置超过 15 分钟的缓存及标识。转换任务并发数为 1，单个任务最多 90 秒。管理员通过 DOCUMENT_INDEXER_OFFICE_RENDERER 配置可选转换程序，客户端不能修改其路径。
+
+
+### 异常写入恢复备份
+
+`GET /api/recovery` 返回 `entries` 数组及 `unreadable` 数量。每项包含 `id`、`original_path`、`original_name`、`size`、`created_at`。`GET /api/recovery/{id}` 校验备份 BLAKE3 摘要后下载原始内容。两个接口均受现有服务认证限制；不会修改原文件或删除备份。
