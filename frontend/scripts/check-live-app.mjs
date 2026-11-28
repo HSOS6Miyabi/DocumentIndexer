@@ -554,23 +554,6 @@ try {
   await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'recovery-narrow.png') });
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   await mobile.close();
-  const visionConfig = await api('/config');
-  visionConfig.indexing.vision = { model_id: 'vision', max_images: 1 };
-  await api('/config', visionConfig, 'PUT');
-  const visionRoots = await api('/roots');
-  let visionRoot = visionRoots.find((root) => root.name === 'OCR 文档测试');
-  if (!visionRoot) {
-    visionRoot = await api('/roots', { path: containerImage ? '/ocr-documents' : ocrFolder, name: '视觉文档测试', watch: false });
-  }
-  const visualQuery = { query: '示例图形', mode: 'keyword', root_ids: [visionRoot.id], top_k: 10 };
-  const visualHit = await eventually(async () => (await api('/search', visualQuery)).results.find((hit) => hit.extension === 'png' && hit.visual_source === '原始图片'), 120000);
-  const imageResponse = await fetch(url + '/api/documents/' + visualHit.document_id + '/image', { headers: { Authorization: 'Bearer ' + accessToken } });
-  assert.equal(imageResponse.ok, true);
-  assert.deepEqual(Buffer.from(await imageResponse.arrayBuffer()), await readFile(join(ocrFolder, 'ocr-sample.png')));
-  await eventually(async () => (await api('/search', { ...visualQuery, mode: 'vector' })).results.some((hit) => hit.document_id === visualHit.document_id), 120000);
-  visionConfig.indexing.vision.model_id = null;
-  await api('/config', visionConfig, 'PUT');
-  await eventually(async () => !(await api('/search', visualQuery)).results.some((hit) => hit.visual_source), 120000);
   assert.deepEqual(pageErrors, []);
   const beforeRestart = await eventually(async () => {
     const status = await api('/status');
@@ -714,6 +697,23 @@ try {
     const original = { ...query, query: 'Original PDF text page' };
     assert.equal((await api('/search', original)).results.length, 1);
   }
+  const visionConfig = await api('/config');
+  visionConfig.indexing.vision = { model_id: 'vision', max_images: 1 };
+  await api('/config', visionConfig, 'PUT');
+  const visionRoots = await api('/roots');
+  let visionRoot = visionRoots.find((root) => root.name === 'OCR 文档测试');
+  if (!visionRoot) {
+    visionRoot = await api('/roots', { path: containerImage ? '/ocr-documents' : ocrFolder, name: '视觉文档测试', watch: false });
+  }
+  const visualQuery = { query: '示例图形', mode: 'keyword', root_ids: [visionRoot.id], top_k: 10 };
+  const visualHit = await eventually(async () => (await api('/search', visualQuery)).results.find((hit) => hit.extension === 'png' && hit.visual_source === '原始图片'), 120000);
+  const imageResponse = await fetch(url + '/api/documents/' + visualHit.document_id + '/image', { headers: { Authorization: 'Bearer ' + accessToken } });
+  assert.equal(imageResponse.ok, true);
+  assert.deepEqual(Buffer.from(await imageResponse.arrayBuffer()), await readFile(join(ocrFolder, 'ocr-sample.png')));
+  await eventually(async () => (await api('/search', { ...visualQuery, mode: 'vector' })).results.some((hit) => hit.document_id === visualHit.document_id), 120000);
+  visionConfig.indexing.vision.model_id = null;
+  await api('/config', visionConfig, 'PUT');
+  await eventually(async () => !(await api('/search', visualQuery)).results.some((hit) => hit.visual_source), 120000);
   assert.deepEqual(pageErrors, []);
   console.log(
     JSON.stringify(
