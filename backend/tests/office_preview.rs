@@ -21,12 +21,36 @@ async fn get(state: &Arc<AppState>, path: &str, authorized: bool) -> (u16, Value
 
 fn fixtures() -> [(&'static str, &'static str, &'static [u8]); 6] {
     [
-        ("legacy.doc", "word", include_bytes!("../test-data/legacy.doc")),
-        ("sample.docx", "word", include_bytes!("../test-data/sample.docx")),
-        ("legacy.xls", "workbook", include_bytes!("../test-data/legacy.xls")),
-        ("sample.xlsx", "workbook", include_bytes!("../test-data/sample.xlsx")),
-        ("legacy.ppt", "slides", include_bytes!("../test-data/legacy.ppt")),
-        ("sample.pptx", "slides", include_bytes!("../test-data/sample.pptx")),
+        (
+            "legacy.doc",
+            "word",
+            include_bytes!("../test-data/legacy.doc"),
+        ),
+        (
+            "sample.docx",
+            "word",
+            include_bytes!("../test-data/sample.docx"),
+        ),
+        (
+            "legacy.xls",
+            "workbook",
+            include_bytes!("../test-data/legacy.xls"),
+        ),
+        (
+            "sample.xlsx",
+            "workbook",
+            include_bytes!("../test-data/sample.xlsx"),
+        ),
+        (
+            "legacy.ppt",
+            "slides",
+            include_bytes!("../test-data/legacy.ppt"),
+        ),
+        (
+            "sample.pptx",
+            "slides",
+            include_bytes!("../test-data/sample.pptx"),
+        ),
     ]
 }
 
@@ -42,14 +66,37 @@ async fn six_office_formats_preview_before_and_after_indexing() {
         vec![],
     )
     .unwrap();
-    let root = state.engine.add_root(library.to_str().unwrap(), None, false).unwrap();
+    let root = state
+        .engine
+        .add_root(library.to_str().unwrap(), None, false)
+        .unwrap();
+    // Wait for the monitor's initial scan of the empty, non-watched library.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if state
+                .engine
+                .list_roots()
+                .unwrap()
+                .iter()
+                .any(|r| r.id == root.id && r.last_scan.is_some() && r.status == "ready")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     for (name, kind, bytes) in fixtures() {
         fs::write(library.join(name), bytes).unwrap();
         let path = format!("/api/roots/{}/office?path={name}", root.id);
         let (status, preview) = get(&state, &path, true).await;
         assert_eq!(status, 200, "{name}: {preview}");
         assert_eq!(preview["kind"], kind);
-        assert_eq!(preview["format"], Path::new(name).extension().unwrap().to_str().unwrap());
+        assert_eq!(
+            preview["format"],
+            Path::new(name).extension().unwrap().to_str().unwrap()
+        );
         assert_eq!(preview["title"], name);
         if kind == "workbook" {
             assert!(!preview["sheets"].as_array().unwrap().is_empty());
@@ -86,38 +133,77 @@ async fn spreadsheet_formulas_sheet_switching_and_access_controls() {
         vec![],
     )
     .unwrap();
-    let root = state.engine.add_root(library.to_str().unwrap(), None, false).unwrap();
+    let root = state
+        .engine
+        .add_root(library.to_str().unwrap(), None, false)
+        .unwrap();
     let base = format!("/api/roots/{}/office", root.id);
-    fs::write(library.join("formula.xls"), include_bytes!("../test-data/legacy-formula.xls")).unwrap();
-    fs::write(library.join("sample.xlsx"), include_bytes!("../test-data/sample.xlsx")).unwrap();
-    fs::write(temp.path().join("outside.xls"), include_bytes!("../test-data/legacy.xls")).unwrap();
+    fs::write(
+        library.join("formula.xls"),
+        include_bytes!("../test-data/legacy-formula.xls"),
+    )
+    .unwrap();
+    fs::write(
+        library.join("sample.xlsx"),
+        include_bytes!("../test-data/sample.xlsx"),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("outside.xls"),
+        include_bytes!("../test-data/legacy.xls"),
+    )
+    .unwrap();
     let (status, _) = get(&state, &format!("{base}?path=formula.xls"), false).await;
     assert_eq!(status, 401);
-    for path in ["../outside.xls", "%2e%2e%2foutside.xls", "%2Foutside.xls", ""] {
+    for path in [
+        "../outside.xls",
+        "%2e%2e%2foutside.xls",
+        "%2Foutside.xls",
+        "",
+    ] {
         let (status, _) = get(&state, &format!("{base}?path={path}"), true).await;
         assert_eq!(status, 400);
     }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(temp.path().join("outside.xls"), library.join("link.xls")).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("outside.xls"), library.join("link.xls"))
+            .unwrap();
         let (status, _) = get(&state, &format!("{base}?path=link.xls"), true).await;
         assert_eq!(status, 400);
     }
     let (status, preview) = get(&state, &format!("{base}?path=formula.xls"), true).await;
     assert_eq!(status, 200, "{preview}");
     let sheet = preview["sheet"]["cells"].as_array().unwrap();
-    assert!(sheet.iter().flat_map(|row| row.as_array().unwrap()).any(|cell| cell["formula"].as_str().is_some_and(|value| !value.is_empty())), "{preview}");
+    assert!(
+        sheet
+            .iter()
+            .flat_map(|row| row.as_array().unwrap())
+            .any(|cell| cell["formula"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())),
+        "{preview}"
+    );
     let (status, preview) = get(&state, &format!("{base}?path=sample.xlsx"), true).await;
     assert_eq!(status, 200, "{preview}");
     assert_eq!(preview["sheets"][0]["name"], "中文工作表");
     let revision = preview["revision"].as_str().unwrap();
-    let (status, preview) = get(&state, &format!("{base}?path=sample.xlsx&sheet=1&formatted=true&revision={revision}"), true).await;
+    let (status, preview) = get(
+        &state,
+        &format!("{base}?path=sample.xlsx&sheet=1&formatted=true&revision={revision}"),
+        true,
+    )
+    .await;
     assert_eq!(status, 200, "{preview}");
     assert_eq!(preview["sheet"]["index"], 1);
     assert!(preview["formatted_section"].is_object());
     assert_eq!(preview["revision"], revision);
     let (status, _) = get(&state, &format!("{base}?path=sample.xlsx&sheet=99"), true).await;
     assert_eq!(status, 400);
-    let (status, _) = get(&state, &format!("{base}?path=sample.xlsx&revision=old"), true).await;
+    let (status, _) = get(
+        &state,
+        &format!("{base}?path=sample.xlsx&revision=old"),
+        true,
+    )
+    .await;
     assert_eq!(status, 400);
 }

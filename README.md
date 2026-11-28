@@ -15,6 +15,7 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 - **三种检索模式**：经典全文检索、向量检索、混合检索。可以独立搜索，也可以在对话中选择检索模式。
 - **中文全文检索**：Tantivy 倒排索引与 Jieba 中文分词，支持文件名、路径和正文搜索，以及目录和文件类型过滤。
 - **目录与文档查看**：浏览资料库中的文件夹和文件，使用面包屑返回上级目录，打开已索引文档并分页阅读正文。
+- **Office 预览**：在浏览器中阅读 Word 文档、Excel 工作簿和 PowerPoint 幻灯片，支持 Office 97–2003 二进制格式。
 - **文件管理**：新建、重命名、复制、移动、批量删除、文件及目录上传下载、原始文本编辑与文件内容替换。
 - **当前目录检索**：从目录查看器进入搜索或对话，默认仅检索当前目录的文件，也可以选择包含子目录。经典、向量与混合检索使用相同的范围设置。
 - **RAG 对话**：流式回答、来源编号、文件内容预览、模型切换、对话历史、停止生成和部分回答保存。
@@ -34,9 +35,9 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 
 | 系统 | 压缩包 |
 | --- | --- |
-| Windows x64 | `document-indexer-0.1.3-windows-x64.zip` |
-| Linux x64 | `document-indexer-0.1.3-linux-x64.tar.gz` |
-| macOS Apple Silicon | `document-indexer-0.1.3-macos-arm64.tar.gz` |
+| Windows x64 | `document-indexer-0.1.4-windows-x64.zip` |
+| Linux x64 | `document-indexer-0.1.4-linux-x64.tar.gz` |
+| macOS Apple Silicon | `document-indexer-0.1.4-macos-arm64.tar.gz` |
 
 解压后即可运行其中的可执行文件。Linux 发布包在 Ubuntu 24.04 构建；容器镜像在 Debian Bookworm 构建。发布页面同时提供 `SHA256SUMS.txt`，可用于核对下载文件。
 

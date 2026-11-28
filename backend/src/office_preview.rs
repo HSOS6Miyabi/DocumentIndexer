@@ -11,7 +11,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use calamine::{Data, Range, Reader, SheetVisible};
-use office_oxide::{Document, DocumentFormat, ir::Section, options::{OnIncomplete, ParseOptions}};
+use office_oxide::{
+    Document, DocumentFormat,
+    ir::Section,
+    options::{OnIncomplete, ParseOptions},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -64,8 +68,7 @@ pub(crate) fn open_office(bytes: Vec<u8>, extension: &str, strict: bool) -> Resu
     options.include_deleted_text = false;
     options.include_hidden_text = false;
     options.lazy_pictures = true;
-    Document::from_reader_with(Cursor::new(bytes), format, &options)
-        .context("无法解析 Office 文档")
+    Document::from_reader_with(Cursor::new(bytes), format, &options).context("无法解析 Office 文档")
 }
 
 #[derive(Default, Deserialize)]
@@ -139,7 +142,10 @@ fn read_file(path: &FsPath) -> Result<Vec<u8>> {
         ordinary(&metadata) && metadata.is_file(),
         "请选择普通 Office 文件"
     );
-    ensure!(metadata.len() <= INPUT_LIMIT as u64, "Office 预览支持最大 64 MiB 的文件");
+    ensure!(
+        metadata.len() <= INPUT_LIMIT as u64,
+        "Office 预览支持最大 64 MiB 的文件"
+    );
     let file = File::open(path)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(INPUT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
@@ -158,9 +164,7 @@ fn indexed_path(engine: &Engine, id: &str) -> Result<PathBuf> {
     let (root_id, path) = engine.document_location(id)?.context("索引文档不存在")?;
     let root = root_path(engine, &root_id)?;
     let path = FsPath::new(&path);
-    let relative = path
-        .strip_prefix(&root)
-        .context("原始文件不在资料库中")?;
+    let relative = path.strip_prefix(&root).context("原始文件不在资料库中")?;
     let relative = relative
         .components()
         .map(|component| component.as_os_str().to_str().context("文件路径无效"))
@@ -170,9 +174,9 @@ fn indexed_path(engine: &Engine, id: &str) -> Result<PathBuf> {
 }
 
 fn bounds<T: calamine::CellType>(range: &Range<T>) -> (u32, u32) {
-    range.end().map_or((0, 0), |(r, c)| {
-        (r.saturating_add(1), c.saturating_add(1))
-    })
+    range
+        .end()
+        .map_or((0, 0), |(r, c)| (r.saturating_add(1), c.saturating_add(1)))
 }
 
 fn cell(value: Option<&Data>, formula: Option<&String>) -> Cell {
@@ -202,7 +206,12 @@ fn cell(value: Option<&Data>, formula: Option<&String>) -> Cell {
     }
 }
 
-fn workbook_preview(bytes: Vec<u8>, extension: &str, request: &PreviewRequest, preview: &mut Preview) -> Result<()> {
+fn workbook_preview(
+    bytes: Vec<u8>,
+    extension: &str,
+    request: &PreviewRequest,
+    preview: &mut Preview,
+) -> Result<()> {
     preview.formatted_available = !matches!(extension, "xlsb" | "ods");
     let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.as_slice()))
         .context("无法打开电子表格")?;
@@ -217,15 +226,22 @@ fn workbook_preview(bytes: Vec<u8>, extension: &str, request: &PreviewRequest, p
     if preview.sheets.is_empty() {
         return Ok(());
     }
-    let index = request.sheet.unwrap_or_else(|| {
-        preview.sheets.iter().position(|s| !s.hidden).unwrap_or(0)
-    });
-    let name = preview.sheets.get(index).context("工作表不存在")?.name.clone();
+    let index = request
+        .sheet
+        .unwrap_or_else(|| preview.sheets.iter().position(|s| !s.hidden).unwrap_or(0));
+    let name = preview
+        .sheets
+        .get(index)
+        .context("工作表不存在")?
+        .name
+        .clone();
     let range = workbook.worksheet_range(&name)?;
     let formulas = match workbook.worksheet_formula(&name) {
         Ok(value) => value,
         Err(error) => {
-            preview.warnings.push(format!("无法读取工作表公式：{error}"));
+            preview
+                .warnings
+                .push(format!("无法读取工作表公式：{error}"));
             Range::empty()
         }
     };
@@ -261,11 +277,14 @@ fn workbook_preview(bytes: Vec<u8>, extension: &str, request: &PreviewRequest, p
                 let mut ir = document.to_ir();
                 preview.warnings.append(&mut ir.metadata.warnings);
                 if ir.metadata.text_truncated {
-                    preview.warnings.push("工作表格式预览因资源限制而截断".into());
+                    preview
+                        .warnings
+                        .push("工作表格式预览因资源限制而截断".into());
                 }
-                preview.formatted_section = ir.sections.into_iter().find(|section| {
-                    section.title.as_deref() == Some(name.as_str())
-                });
+                preview.formatted_section = ir
+                    .sections
+                    .into_iter()
+                    .find(|section| section.title.as_deref() == Some(name.as_str()));
                 if preview.formatted_section.is_none() {
                     preview.warnings.push("当前工作表没有可用的格式预览".into());
                 }
@@ -276,11 +295,19 @@ fn workbook_preview(bytes: Vec<u8>, extension: &str, request: &PreviewRequest, p
     Ok(())
 }
 
-fn parse(bytes: Vec<u8>, title: String, extension: String, request: &PreviewRequest) -> Result<Preview> {
+fn parse(
+    bytes: Vec<u8>,
+    title: String,
+    extension: String,
+    request: &PreviewRequest,
+) -> Result<Preview> {
     let kind = kind(&extension).context("当前文件不支持 Office 预览")?;
     let revision = blake3::hash(&bytes).to_hex().to_string();
     ensure!(
-        request.revision.as_ref().is_none_or(|value| value == &revision),
+        request
+            .revision
+            .as_ref()
+            .is_none_or(|value| value == &revision),
         "原始文件已发生变化，请刷新 Office 预览"
     );
     let mut preview = Preview {
@@ -312,32 +339,58 @@ fn parse(bytes: Vec<u8>, title: String, extension: String, request: &PreviewRequ
     Ok(preview)
 }
 
-async fn render(state: Arc<AppState>, root: Option<String>, id: String, request: PreviewRequest) -> ApiResult<Response> {
-    let permit = state.office_preview_slots.clone().try_acquire_owned().map_err(|_| {
-        ApiError(StatusCode::TOO_MANY_REQUESTS, "Office 预览任务繁忙，请稍后重试".into())
-    })?;
+async fn render(
+    state: Arc<AppState>,
+    root: Option<String>,
+    id: String,
+    request: PreviewRequest,
+) -> ApiResult<Response> {
+    let permit = state
+        .office_preview_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Office 预览任务繁忙，请稍后重试".into(),
+            )
+        })?;
     let body = blocking(move || {
         let _permit = permit;
         let (bytes, title, extension) = state.engine.with_file_operation(|| {
             let path = if let Some(root) = root {
-                selected(&state.engine, &root, request.path.as_deref().context("缺少原始文件路径")?)?
+                selected(
+                    &state.engine,
+                    &root,
+                    request.path.as_deref().context("缺少原始文件路径")?,
+                )?
             } else {
                 indexed_path(&state.engine, &id)?
             };
-            let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let extension = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             ensure!(kind(&extension).is_some(), "当前文件不支持 Office 预览");
-            let title = path.file_name().and_then(|s| s.to_str()).context("文件名称无效")?.to_owned();
+            let title = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("文件名称无效")?
+                .to_owned();
             Ok((read_file(&path)?, title, extension))
         })?;
         let preview = parse(bytes, title, extension, &request)?;
         let mut buffer = LimitedBuffer(Vec::new());
         serde_json::to_writer(&mut buffer, &preview).context("无法生成 Office 预览")?;
         Ok(buffer.0)
-    }).await?;
+    })
+    .await?;
     Ok((
         [(header::CONTENT_TYPE, "application/json")],
         Body::from(body),
-    ).into_response())
+    )
+        .into_response())
 }
 
 pub(crate) async fn original(
@@ -363,17 +416,51 @@ mod tests {
     #[test]
     fn office_binary_and_ooxml_previews() -> Result<()> {
         for (name, extension, bytes) in [
-            ("legacy.doc", "doc", include_bytes!("../test-data/legacy.doc").as_slice()),
-            ("sample.docx", "docx", include_bytes!("../test-data/sample.docx").as_slice()),
-            ("legacy.ppt", "ppt", include_bytes!("../test-data/legacy.ppt").as_slice()),
-            ("sample.pptx", "pptx", include_bytes!("../test-data/sample.pptx").as_slice()),
+            (
+                "legacy.doc",
+                "doc",
+                include_bytes!("../test-data/legacy.doc").as_slice(),
+            ),
+            (
+                "sample.docx",
+                "docx",
+                include_bytes!("../test-data/sample.docx").as_slice(),
+            ),
+            (
+                "legacy.ppt",
+                "ppt",
+                include_bytes!("../test-data/legacy.ppt").as_slice(),
+            ),
+            (
+                "sample.pptx",
+                "pptx",
+                include_bytes!("../test-data/sample.pptx").as_slice(),
+            ),
         ] {
-            let preview = parse(bytes.to_vec(), name.into(), extension.into(), &PreviewRequest::default())?;
+            let preview = parse(
+                bytes.to_vec(),
+                name.into(),
+                extension.into(),
+                &PreviewRequest::default(),
+            )?;
             assert!(!preview.sections.is_empty(), "{name}");
-            assert!(preview.sections.iter().any(|section| !section.elements.is_empty()), "{name}");
+            assert!(
+                preview
+                    .sections
+                    .iter()
+                    .any(|section| !section.elements.is_empty()),
+                "{name}"
+            );
             let json = serde_json::to_value(preview)?;
             assert_eq!(json["format"], extension);
-            assert_eq!(json["kind"], if extension.starts_with("doc") { "word" } else { "slides" });
+            assert_eq!(
+                json["kind"],
+                if extension.starts_with("doc") {
+                    "word"
+                } else {
+                    "slides"
+                }
+            );
         }
         Ok(())
     }
@@ -381,12 +468,32 @@ mod tests {
     #[test]
     fn workbook_grid_preserves_coordinates_and_sheet_switching() -> Result<()> {
         let bytes = include_bytes!("../test-data/sample.xlsx").to_vec();
-        let preview = parse(bytes.clone(), "sample.xlsx".into(), "xlsx".into(), &PreviewRequest::default())?;
+        let preview = parse(
+            bytes.clone(),
+            "sample.xlsx".into(),
+            "xlsx".into(),
+            &PreviewRequest::default(),
+        )?;
         assert_eq!(preview.sheets[0].name, "中文工作表");
         let sheet = preview.sheet.context("缺少工作表")?;
         assert_eq!(sheet.index, 0);
-        assert!(sheet.cells.iter().flatten().any(|c| c.value == "研究 & 开发"));
-        let next = parse(bytes, "sample.xlsx".into(), "xlsx".into(), &PreviewRequest { sheet: Some(1), formatted: true, ..Default::default() })?;
+        assert!(
+            sheet
+                .cells
+                .iter()
+                .flatten()
+                .any(|c| c.value == "研究 & 开发")
+        );
+        let next = parse(
+            bytes,
+            "sample.xlsx".into(),
+            "xlsx".into(),
+            &PreviewRequest {
+                sheet: Some(1),
+                formatted: true,
+                ..Default::default()
+            },
+        )?;
         assert_eq!(next.sheet.context("缺少工作表")?.index, 1);
         assert!(next.formatted_section.is_some());
         Ok(())

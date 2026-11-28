@@ -115,8 +115,8 @@ pub fn extract(path: &Path, bytes: &[u8]) -> Result<String> {
             }
             text
         }
-        "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "ppt" | "pps" | "pot"
-        | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => extract_office(bytes, &ext)?,
+        "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "ppt" | "pps" | "pot" | "pptx"
+        | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => extract_office(bytes, &ext)?,
         "odt" | "odp" | "epub" => extract_archive(bytes, &ext)?,
         "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xls" | "xlt" | "xlsb" | "ods" => {
             extract_workbook(bytes)?
@@ -544,15 +544,24 @@ mod tests {
         )?;
         assert!(xls.contains(|c: char| ('\u{4e00}'..='\u{9fff}').contains(&c)));
         assert_eq!(
-            extract(Path::new("legacy.dot"), include_bytes!("../test-data/legacy.doc"))?,
+            extract(
+                Path::new("legacy.dot"),
+                include_bytes!("../test-data/legacy.doc")
+            )?,
             doc
         );
         assert_eq!(
-            extract(Path::new("legacy.pps"), include_bytes!("../test-data/legacy.ppt"))?,
+            extract(
+                Path::new("legacy.pps"),
+                include_bytes!("../test-data/legacy.ppt")
+            )?,
             ppt
         );
         assert_eq!(
-            extract(Path::new("legacy.xlt"), include_bytes!("../test-data/legacy.xls"))?,
+            extract(
+                Path::new("legacy.xlt"),
+                include_bytes!("../test-data/legacy.xls")
+            )?,
             xls
         );
         Ok(())
