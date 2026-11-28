@@ -74,6 +74,24 @@ impl Default for RagConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrConfig {
+    pub enabled: bool,
+    pub languages: String,
+    pub max_pages: usize,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            languages: "chi_sim+eng".into(),
+            max_pages: 30,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IndexingConfig {
@@ -82,6 +100,7 @@ pub struct IndexingConfig {
     pub debounce_ms: u64,
     pub max_file_size_mb: u64,
     pub exclude_patterns: Vec<String>,
+    pub ocr: OcrConfig,
 }
 
 impl Default for IndexingConfig {
@@ -91,6 +110,7 @@ impl Default for IndexingConfig {
             poll_interval_secs: 60,
             debounce_ms: 750,
             max_file_size_mb: 32,
+            ocr: OcrConfig::default(),
             exclude_patterns: vec![
                 ".git".into(),
                 "node_modules".into(),

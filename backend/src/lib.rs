@@ -10,6 +10,7 @@ mod file_properties;
 mod layout_preview;
 pub mod mcp;
 pub mod monitor;
+mod ocr;
 mod office_preview;
 pub mod providers;
 pub mod retrieval;

@@ -58,6 +58,7 @@ impl AppState {
     ) -> Result<Arc<Self>> {
         let config = Arc::new(ConfigStore::open(directory)?);
         let engine = Arc::new(Engine::open(directory)?);
+        let shutdown = engine.shutdown_token();
         let monitor = Arc::new(spawn_monitor(engine.clone(), config.current.clone())?);
         Ok(Arc::new(Self {
             engine,
@@ -72,7 +73,7 @@ impl AppState {
             office_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             layout_preview: crate::layout_preview::LayoutStore::new(),
             embedding_rebuilds: AtomicUsize::new(0),
-            shutdown: CancellationToken::new(),
+            shutdown,
             token,
             allowed_hosts,
             allowed_origins,
@@ -259,6 +260,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/config", get(get_config).put(put_config))
+        .route("/api/ocr/capabilities", get(ocr_capabilities))
         .route("/api/roots", get(roots).post(add_root))
         .route(
             "/api/roots/{id}",
@@ -441,6 +443,13 @@ pub(crate) async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json
     Ok(Json(value))
 }
 
+async fn ocr_capabilities(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<crate::ocr::Capabilities>> {
+    let engine = state.engine.clone();
+    Ok(Json(blocking(move || Ok(engine.ocr_capabilities())).await?))
+}
+
 async fn get_config(State(state): State<Arc<AppState>>) -> Json<AppConfig> {
     Json(state.config.redacted())
 }
@@ -449,12 +458,22 @@ async fn put_config(
     Json(config): Json<AppConfig>,
 ) -> ApiResult<Json<AppConfig>> {
     let previous = state.config.get();
+    crate::ocr::validate_config(&config.indexing.ocr)?;
+    if config.indexing.ocr.enabled
+        && (!previous.indexing.ocr.enabled
+            || previous.indexing.ocr.languages != config.indexing.ocr.languages)
+    {
+        let engine = state.engine.clone();
+        let languages = config.indexing.ocr.languages.clone();
+        blocking(move || engine.ocr_capabilities().validate_languages(&languages)).await?;
+    }
     let store = state.config.clone();
     let saved = blocking(move || store.save(config)).await?;
     if previous.rag.chunk_size != saved.rag.chunk_size
         || previous.rag.chunk_overlap != saved.rag.chunk_overlap
         || previous.indexing.exclude_patterns != saved.indexing.exclude_patterns
         || previous.indexing.max_file_size_mb != saved.indexing.max_file_size_mb
+        || previous.indexing.ocr != saved.indexing.ocr
     {
         let engine = state.engine.clone();
         for root in blocking(move || engine.list_roots()).await? {

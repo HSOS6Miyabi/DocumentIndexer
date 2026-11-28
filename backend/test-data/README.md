@@ -9,3 +9,6 @@ The legacy Office binary fixtures are from Apache POI's public test-data corpus 
 - `legacy-formula.xls`: [test-data/spreadsheet/SimpleWithFormula.xls](https://github.com/apache/poi/blob/trunk/test-data/spreadsheet/SimpleWithFormula.xls), Git blob 758b341906cdcabb9268da2629c56a5560900aa3.
 
 Apache POI is a project of the Apache Software Foundation. The other sample documents exercise Unicode and document extraction.
+
+- `ocr-sample.png`: synthetic raster containing Chinese and English text.
+- `ocr-mixed.pdf`: two-page synthetic PDF, with a native text page and the raster sample on the second page.

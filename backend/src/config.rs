@@ -211,6 +211,7 @@ pub fn validate(config: &AppConfig) -> Result<()> {
         config.indexing.exclude_patterns.len() <= 100,
         "最多配置 100 条排除规则"
     );
+    crate::ocr::validate_config(&config.indexing.ocr)?;
     for pattern in &config.indexing.exclude_patterns {
         ensure!(pattern.len() <= 500, "排除规则过长");
         if let Err(error) = globset::Glob::new(pattern) {

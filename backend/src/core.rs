@@ -140,6 +140,8 @@ pub struct Engine {
     mutation: Mutex<()>,
     file_access: RwLock<()>,
     root_access: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    ocr: crate::ocr::OcrRuntime,
+    shutdown: tokio_util::sync::CancellationToken,
     text_dirty: AtomicBool,
     pub(crate) indexing: AtomicBool,
     pub(crate) watcher_running: AtomicBool,
@@ -196,6 +198,8 @@ impl Engine {
             mutation: Mutex::new(()),
             file_access: RwLock::new(()),
             root_access: Mutex::new(HashMap::new()),
+            ocr: crate::ocr::OcrRuntime::discover(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             text_dirty: AtomicBool::new(marker != generation || !index_exists),
             indexing: AtomicBool::new(false),
             watcher_running: AtomicBool::new(false),
@@ -204,6 +208,14 @@ impl Engine {
         };
         engine.ensure_text()?;
         Ok(engine)
+    }
+
+    pub(crate) fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.shutdown.clone()
+    }
+
+    pub(crate) fn ocr_capabilities(&self) -> crate::ocr::Capabilities {
+        self.ocr.capabilities(&self.data_dir, &self.shutdown)
     }
 
     pub fn list_roots(&self) -> Result<Vec<SourceRoot>> {
@@ -747,7 +759,7 @@ impl Engine {
             .max_file_size_mb
             .clamp(1, 1024)
             .saturating_mul(1024 * 1024);
-        let chunk_spec = format!("4:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
+        let base_chunk_spec = format!("4:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
         let mut seen = HashSet::new();
         let mut invalidated = HashSet::new();
         let mut complete_walk = true;
@@ -768,6 +780,7 @@ impl Engine {
                     })
             });
         for entry in entries {
+            ensure!(!self.shutdown.is_cancelled(), "服务正在停止");
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -795,10 +808,17 @@ impl Engine {
                 .and_then(|x| x.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !extract::supported_extension(&extension) {
+            let use_ocr = config.indexing.ocr.enabled
+                && (extension == "pdf" || crate::ocr::is_image(&extension));
+            if !extract::supported_extension(&extension) && !use_ocr {
                 job.skipped += 1;
                 continue;
             }
+            let chunk_spec = if use_ocr {
+                self.ocr.chunk_spec(&base_chunk_spec, &config.indexing.ocr)
+            } else {
+                base_chunk_spec.clone()
+            };
             let Some(path_string) = path.to_str().map(str::to_owned) else {
                 complete_walk = false;
                 push_error(job, "文件路径包含无效的 Unicode 字符".into());
@@ -869,7 +889,18 @@ impl Engine {
                 job.skipped += 1;
                 continue;
             }
-            let extracted = extract::extract(path, &bytes);
+            let extracted = if use_ocr {
+                self.ocr.extract(
+                    &self.data_dir,
+                    &extension,
+                    &bytes,
+                    &config.indexing.ocr,
+                    &self.shutdown,
+                )
+            } else {
+                extract::extract(path, &bytes).map(crate::ocr::Output::plain)
+            };
+            ensure!(!self.shutdown.is_cancelled(), "服务正在停止");
             let after = match fs::symlink_metadata(path) {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -890,15 +921,31 @@ impl Engine {
                 continue;
             }
             let content = match extracted {
-                Ok(content) if !content.is_empty() => content,
-                Ok(_) => {
-                    invalidated.insert(id);
-                    job.skipped += 1;
-                    push_error(job, format!("{}: 未提取到文本", path.display()));
-                    continue;
+                Ok(output) => {
+                    for warning in output.warnings {
+                        push_error(job, format!("{}: {warning}", path.display()));
+                    }
+                    if output.text.is_empty() {
+                        invalidated.insert(id);
+                        job.skipped += 1;
+                        push_error(job, format!("{}: 未提取到文本", path.display()));
+                        continue;
+                    }
+                    output.text
                 }
                 Err(error) => {
-                    invalidated.insert(id);
+                    // Preserve a valid index if OCR tools become temporarily unavailable.
+                    // If the file contents have changed, the previous index is obsolete.
+                    let previous_hash: Option<String> = lock(&self.db)?
+                        .query_row(
+                            "SELECT content_hash FROM documents WHERE id=?1",
+                            [&id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if !use_ocr || previous_hash.as_deref() != Some(hash.as_str()) {
+                        invalidated.insert(id);
+                    }
                     push_error(job, format!("{}: {error:#}", path.display()));
                     continue;
                 }
