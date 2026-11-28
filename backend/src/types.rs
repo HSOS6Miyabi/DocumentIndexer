@@ -80,6 +80,7 @@ pub struct OcrConfig {
     pub enabled: bool,
     pub languages: String,
     pub max_pages: usize,
+    pub pdf_all_pages: bool,
 }
 
 impl Default for OcrConfig {
@@ -88,6 +89,7 @@ impl Default for OcrConfig {
             enabled: false,
             languages: "chi_sim+eng".into(),
             max_pages: 30,
+            pdf_all_pages: false,
         }
     }
 }

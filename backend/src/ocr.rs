@@ -246,6 +246,50 @@ fn read_text(path: &Path) -> Result<String> {
         .to_owned())
 }
 
+fn normalized_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn merge_page_text(native: &str, recognized: &str) -> String {
+    if native.trim().is_empty() {
+        return recognized.trim().to_owned();
+    }
+    let mut result = native.trim().to_owned();
+    let mut normalized = normalized_text(&result);
+    for line in recognized.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let key = normalized_text(line);
+        if !key.is_empty() && !normalized.contains(&key) {
+            result.push('\n');
+            result.push_str(line);
+            normalized.push_str(&key);
+        }
+    }
+    result
+}
+
+fn page_targets(pages: &[String], all_pages: bool, max_pages: usize) -> (Vec<usize>, usize) {
+    // Give image-only pages priority when OCR is enabled for every page.
+    let mut targets: Vec<_> = pages
+        .iter()
+        .enumerate()
+        .filter(|(_, page)| page.trim().is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    if all_pages {
+        targets.extend(
+            pages.iter().enumerate()
+                .filter(|(_, page)| !page.trim().is_empty())
+                .map(|(index, _)| index),
+        );
+    }
+    let skipped = targets.len().saturating_sub(max_pages);
+    targets.truncate(max_pages);
+    (targets, skipped)
+}
+
 impl OcrRuntime {
     pub(crate) fn discover() -> Self {
         Self {
@@ -312,13 +356,10 @@ impl OcrRuntime {
         }
     }
 
-    pub(crate) fn chunk_spec(&self, base: &str, config: &OcrConfig) -> String {
+    pub(crate) fn chunk_spec(base: &str, config: &OcrConfig) -> String {
         format!(
-            "{base}:ocr1:{}:{}:{}:{}",
-            config.languages,
-            config.max_pages,
-            self.tesseract.is_some(),
-            self.pdftoppm.is_some()
+            "{base}:ocr2:{}:{}:{}",
+            config.languages, config.max_pages, config.pdf_all_pages
         )
     }
 
@@ -382,73 +423,84 @@ impl OcrRuntime {
                 .map(Output::plain);
         }
         ensure!(extension == "pdf", "不支持此 OCR 文件格式");
-        let pages =
+        let mut pages =
             pdf_extract::extract_text_from_mem_by_pages(bytes).context("无法提取 PDF 文本")?;
+        let (targets, limited) = page_targets(&pages, config.pdf_all_pages, config.max_pages);
         let mut output = Output::plain(String::new());
-        let mut directory = None;
-        let mut attempted = 0;
-        let mut skipped = 0;
-        for (index, page) in pages.into_iter().enumerate() {
-            ensure!(!shutdown.is_cancelled(), "服务正在停止");
-            let page = if page.trim().is_empty() {
-                if attempted >= config.max_pages || Instant::now() >= deadline {
-                    skipped += 1;
-                    continue;
-                }
-                attempted += 1;
-                let (Some(renderer), Some(_)) = (&self.pdftoppm, &self.tesseract) else {
-                    skipped += 1;
-                    continue;
-                };
-                if directory.is_none() {
-                    let temporary = workspace(data_dir)?;
-                    fs::write(temporary.path().join("input.pdf"), bytes)?;
-                    directory = Some(temporary);
-                }
-                let directory = directory.as_ref().expect("OCR workspace").path();
-                let number = (index + 1).to_string();
-                let image = directory.join("page.png");
-                if image.exists() {
-                    fs::remove_file(&image)?;
-                }
-                let recognized = run(
-                    renderer,
-                    directory,
-                    &[
-                        "-f",
-                        &number,
-                        "-l",
-                        &number,
-                        "-singlefile",
-                        "-scale-to",
-                        "2400",
-                        "-png",
-                        "input.pdf",
-                        "page",
-                    ],
-                    "page.png",
-                    MAX_RENDER_BYTES,
-                    deadline,
-                    shutdown,
-                )
-                .and_then(|()| {
-                    self.recognize(directory, "page.png", &config.languages, deadline, shutdown)
-                });
-                match recognized {
-                    Ok(text) => text,
-                    Err(error) => {
+        let mut total: usize = pages.iter().map(String::len).sum();
+        ensure!(total <= MAX_EXTRACTED_BYTES, "提取的文本超过 32 MiB 限制");
+        if limited > 0 {
+            output.warnings.push(format!("{limited} 页超过 OCR 页数上限"));
+        }
+        if !targets.is_empty() {
+            if let (Some(renderer), Some(_)) = (&self.pdftoppm, &self.tesseract) {
+                let temporary = workspace(data_dir)?;
+                let directory = temporary.path();
+                fs::write(directory.join("input.pdf"), bytes)?;
+                for (position, index) in targets.iter().copied().enumerate() {
+                    ensure!(!shutdown.is_cancelled(), "服务正在停止");
+                    if Instant::now() >= deadline {
                         output.retry = true;
-                        if output.warnings.len() < 10 {
-                            output
-                                .warnings
-                                .push(format!("PDF 第 {} 页 OCR 失败：{error}", index + 1));
+                        output.warnings.push(format!(
+                            "{} 页因 OCR 处理超时未完成",
+                            targets.len() - position
+                        ));
+                        break;
+                    }
+                    let number = (index + 1).to_string();
+                    let image = directory.join("page.png");
+                    if image.exists() {
+                        fs::remove_file(&image)?;
+                    }
+                    let recognized = run(
+                        renderer,
+                        directory,
+                        &[
+                            "-f",
+                            &number,
+                            "-l",
+                            &number,
+                            "-singlefile",
+                            "-scale-to",
+                            "2400",
+                            "-png",
+                            "input.pdf",
+                            "page",
+                        ],
+                        "page.png",
+                        MAX_RENDER_BYTES,
+                        deadline,
+                        shutdown,
+                    )
+                    .and_then(|()| {
+                        self.recognize(directory, "page.png", &config.languages, deadline, shutdown)
+                    });
+                    match recognized {
+                        Ok(text) => {
+                            let merged = merge_page_text(&pages[index], &text);
+                            total = total - pages[index].len() + merged.len();
+                            ensure!(
+                                total <= MAX_EXTRACTED_BYTES,
+                                "提取的文本超过 32 MiB 限制"
+                            );
+                            pages[index] = merged;
                         }
-                        continue;
+                        Err(error) => {
+                            output.retry = true;
+                            if output.warnings.len() < 10 {
+                                output.warnings.push(format!(
+                                    "PDF 第 {} 页 OCR 失败：{error}", index + 1
+                                ));
+                            }
+                        }
                     }
                 }
             } else {
-                page
-            };
+                output.retry = true;
+                output.warnings.push("OCR 引擎或 PDF 渲染程序不可用".into());
+            }
+        }
+        for (index, page) in pages.into_iter().enumerate() {
             if !page.trim().is_empty() {
                 output.text.push_str(&format!("\n[Page {}]\n", index + 1));
                 output.text.push_str(page.trim());
@@ -457,11 +509,6 @@ impl OcrRuntime {
                     "提取的文本超过 32 MiB 限制"
                 );
             }
-        }
-        if skipped > 0 {
-            output.warnings.push(format!(
-                "{skipped} 个无文本页未执行 OCR，请检查引擎、页数和时间限制"
-            ));
         }
         if output.text.trim().is_empty() && !output.warnings.is_empty() {
             bail!("{}", output.warnings.join("；"));
@@ -493,6 +540,33 @@ mod tests {
     }
 
     #[test]
+    fn mixed_page_selection_and_deduplication() {
+        let pages = vec!["Native text".into(), String::new(), " ".into(), "Other".into()];
+        assert_eq!(page_targets(&pages, false, 1), (vec![1], 1));
+        assert_eq!(page_targets(&pages, true, 3), (vec![1, 2, 0], 1));
+        assert_eq!(
+            merge_page_text("Native text\n原有正文", "NATIVE  TEXT!\n原 有 正 文\nOCR ALPHA\nOCR ALPHA"),
+            "Native text\n原有正文\nOCR ALPHA"
+        );
+    }
+
+    #[test]
+    fn unavailable_renderer_preserves_native_pages_and_requests_retry() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let runtime = OcrRuntime { tesseract: None, pdftoppm: None };
+        let config = OcrConfig { enabled: true, ..Default::default() };
+        let output = runtime.extract(
+            directory.path(), "pdf", include_bytes!("../test-data/ocr-mixed.pdf"),
+            &config, &CancellationToken::new(),
+        )?;
+        assert!(output.retry);
+        assert!(output.text.contains("Original PDF text page"));
+        assert!(!output.text.contains("OCR SAMPLE ALPHA"));
+        assert!(!output.warnings.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn native_ocr_recognizes_images_and_preserves_pdf_text_pages() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let shutdown = CancellationToken::new();
@@ -508,6 +582,7 @@ mod tests {
             enabled: true,
             languages: if chinese { "chi_sim+eng" } else { "eng" }.into(),
             max_pages: 1,
+            pdf_all_pages: false,
         };
         let image = runtime.extract(
             directory.path(),
@@ -532,6 +607,19 @@ mod tests {
         assert!(pdf.text.contains("[Page 2]"));
         assert!(pdf.text.contains("OCR SAMPLE ALPHA"), "{}", pdf.text);
         assert!(pdf.warnings.is_empty(), "{:?}", pdf.warnings);
+        let mixed = include_bytes!("../test-data/ocr-same-page.pdf");
+        let without_supplement = runtime.extract(
+            directory.path(), "pdf", mixed, &config, &shutdown,
+        )?;
+        assert!(without_supplement.text.contains("Original PDF text page"));
+        assert!(!without_supplement.text.contains("OCR SAMPLE ALPHA"));
+        let all_pages = OcrConfig { pdf_all_pages: true, ..config.clone() };
+        let supplemented = runtime.extract(
+            directory.path(), "pdf", mixed, &all_pages, &shutdown,
+        )?;
+        assert!(supplemented.text.contains("OCR SAMPLE ALPHA"), "{}", supplemented.text);
+        assert_eq!(supplemented.text.matches("Original PDF text page").count(), 1);
+        assert!(supplemented.warnings.is_empty(), "{:?}", supplemented.warnings);
         assert_eq!(fs::read_dir(directory.path())?.count(), 0);
         shutdown.cancel();
         assert!(

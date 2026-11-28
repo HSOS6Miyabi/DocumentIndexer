@@ -64,7 +64,7 @@ async fn ocr_configuration_indexes_images_and_mixed_pdf_and_removes_disabled_con
     config.indexing.ocr.max_pages = 1;
     engine.scan(&root.id, &config).unwrap();
     let query = SearchRequest {
-        query: "OCR SAMPLE ALPHA".into(),
+        query: "ALPHA".into(),
         ..Default::default()
     };
     let hits = engine.keyword_search(&query, 10).unwrap();

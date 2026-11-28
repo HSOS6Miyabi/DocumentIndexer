@@ -12,3 +12,5 @@ Apache POI is a project of the Apache Software Foundation. The other sample docu
 
 - `ocr-sample.png`: synthetic raster containing Chinese and English text.
 - `ocr-mixed.pdf`: two-page synthetic PDF, with a native text page and the raster sample on the second page.
+
+- `ocr-same-page.pdf`: synthetic PDF with a native text line and the raster sample on the same page.

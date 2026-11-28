@@ -140,7 +140,6 @@ pub struct Engine {
     mutation: Mutex<()>,
     file_access: RwLock<()>,
     root_access: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    ocr: crate::ocr::OcrRuntime,
     shutdown: tokio_util::sync::CancellationToken,
     text_dirty: AtomicBool,
     pub(crate) indexing: AtomicBool,
@@ -198,7 +197,6 @@ impl Engine {
             mutation: Mutex::new(()),
             file_access: RwLock::new(()),
             root_access: Mutex::new(HashMap::new()),
-            ocr: crate::ocr::OcrRuntime::discover(),
             shutdown: tokio_util::sync::CancellationToken::new(),
             text_dirty: AtomicBool::new(marker != generation || !index_exists),
             indexing: AtomicBool::new(false),
@@ -215,7 +213,7 @@ impl Engine {
     }
 
     pub(crate) fn ocr_capabilities(&self) -> crate::ocr::Capabilities {
-        self.ocr.capabilities(&self.data_dir, &self.shutdown)
+        crate::ocr::OcrRuntime::discover().capabilities(&self.data_dir, &self.shutdown)
     }
 
     pub fn list_roots(&self) -> Result<Vec<SourceRoot>> {
@@ -760,6 +758,7 @@ impl Engine {
             .clamp(1, 1024)
             .saturating_mul(1024 * 1024);
         let base_chunk_spec = format!("4:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
+        let ocr = crate::ocr::OcrRuntime::discover();
         let mut seen = HashSet::new();
         let mut invalidated = HashSet::new();
         let mut complete_walk = true;
@@ -815,7 +814,7 @@ impl Engine {
                 continue;
             }
             let chunk_spec = if use_ocr {
-                self.ocr.chunk_spec(&base_chunk_spec, &config.indexing.ocr)
+                crate::ocr::OcrRuntime::chunk_spec(&base_chunk_spec, &config.indexing.ocr)
             } else {
                 base_chunk_spec.clone()
             };
@@ -900,7 +899,7 @@ impl Engine {
                 continue;
             }
             let extracted = if use_ocr {
-                self.ocr.extract(
+                ocr.extract(
                     &self.data_dir,
                     &extension,
                     &bytes,
@@ -932,11 +931,44 @@ impl Engine {
             let mut chunk_spec = chunk_spec;
             let content = match extracted {
                 Ok(output) => {
-                    if output.retry {
-                        chunk_spec.push_str(":retry");
-                    }
                     for warning in output.warnings {
                         push_error(job, format!("{}: {warning}", path.display()));
+                    }
+                    if use_ocr {
+                        // A transient failure must not replace usable text for the same file
+                        // and OCR configuration. Retry unchanged content without regenerating vectors.
+                        let retry_spec = format!("{chunk_spec}:retry");
+                        let previous: Option<(String, String, String)> = lock(&self.db)?
+                            .query_row(
+                                "SELECT content_hash,chunk_spec,content FROM documents WHERE id=?1",
+                                [&id],
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                            )
+                            .optional()?;
+                        if output.retry && previous.as_ref().is_some_and(|(old_hash, old_spec, _)| {
+                            old_hash == &hash && (old_spec == &chunk_spec || old_spec == &retry_spec)
+                        }) {
+                            lock(&self.db)?.execute(
+                                "UPDATE documents SET modified_at=?2,file_size=?3,chunk_spec=?4 WHERE id=?1",
+                                params![id, modified_at, metadata.len() as i64, retry_spec],
+                            )?;
+                            job.skipped += 1;
+                            continue;
+                        }
+                        if previous.as_ref().is_some_and(|(old_hash, old_spec, old_text)| {
+                            old_hash == &hash && (old_spec == &chunk_spec || old_spec == &retry_spec)
+                                && old_text == &output.text
+                        }) {
+                            lock(&self.db)?.execute(
+                                "UPDATE documents SET modified_at=?2,file_size=?3,chunk_spec=?4 WHERE id=?1",
+                                params![id, modified_at, metadata.len() as i64, if output.retry { &retry_spec } else { &chunk_spec }],
+                            )?;
+                            job.skipped += 1;
+                            continue;
+                        }
+                        if output.retry {
+                            chunk_spec = retry_spec;
+                        }
                     }
                     if output.text.is_empty() {
                         invalidated.insert(id);
@@ -976,7 +1008,8 @@ impl Engine {
                 .map(|(i, text)| SearchHit {
                     chunk_id: if use_ocr {
                         stable_id(&format!(
-                            "{id}\0{hash}\0{chunk_spec}\0{i}\0{}",
+                            "{id}\0{hash}\0{}\0{i}\0{}",
+                            chunk_spec.strip_suffix(":retry").unwrap_or(&chunk_spec),
                             blake3::hash(text.as_bytes()).to_hex()
                         ))
                     } else {
