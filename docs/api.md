@@ -177,3 +177,12 @@ GET /api/roots/{id}/trash 返回回收站条目（id、original_path、original_
 ```
 
 ZIP 解压需要新建目标文件夹，拒绝绝对路径、父目录路径、符号链接和特殊文件；最多处理 100000 个条目和 8 GiB 解压数据。文件名冲突时保留已有文件。
+
+## Office 预览
+
+- GET /api/roots/{id}/office?path=项目/报告.doc：直接读取指定资料库中的 Office 原文件，不依赖索引。
+- GET /api/documents/{id}/office：通过索引文档 ID 找到原文件并生成预览。
+
+两者均遵循访问令牌、资料库路径边界及符号链接限制。响应包含 kind（word、workbook 或 slides）、format、revision（原文件内容哈希）、title、author、warnings、sections、sheets、sheet、formatted_available 和 formatted_section。
+
+工作簿接口接受 sheet（从 0 开始的工作表序号）、row、column（从 0 开始的行列位置）。每次返回最多 80 行、24 列，包含实际位置、使用范围及单元格值、类型、公式。formatted=true 时尝试返回带格式的工作表结构。可传 revision 检查文件是否在切换工作表期间发生变化；变化时需重新读取。

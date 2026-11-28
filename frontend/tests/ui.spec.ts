@@ -1372,3 +1372,140 @@ test('file manager supports batch renaming and server-side ZIP operations', asyn
   await expect(compress).toHaveCount(0);
   await noOverflow(page);
 });
+
+
+test('Office previews render rich Word content, explicit and automatic pages, slides, notes and workbook cells', async ({ page }, info) => {
+  await directorySetup(page);
+  const files = [
+    { name: '旧版报告.doc', id: null },
+    { name: '现代报告.docx', id: 'office-docx' },
+    { name: '旧版预算.xls', id: null },
+    { name: '现代预算.xlsx', id: 'office-xlsx' },
+    { name: '旧版演示.ppt', id: null },
+    { name: '现代演示.pptx', id: 'office-pptx' },
+  ];
+  await page.route('**/api/roots/root1/entries?**', async (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path') || '';
+    if (path !== '项目') return route.fallback();
+    const entries = [
+      { name: '方案.md', path: '项目/方案.md', absolute_path: root.path + '/项目/方案.md', kind: 'file', document_id: 'project-doc', extension: 'md', size: 120, modified_at: null },
+      ...files.map((file) => ({ name: file.name, path: '项目/' + file.name, absolute_path: root.path + '/项目/' + file.name, kind: 'file', document_id: file.id, extension: file.name.split('.').at(-1), size: 1024, modified_at: null })),
+    ];
+    return route.fulfill({ json: { root_id: 'root1', path, parent: '', entries, total: entries.length, offset: 0, next_offset: null } });
+  });
+  const requests: URL[] = [];
+  const paragraph = (text: string) => ({ type: 'paragraph', content: [{ type: 'text', text }] });
+  const sampleImage = { type: 'image', format: 'png', alt_text: '内嵌示意图', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jI1sAAAAASUVORK5CYII=', display_width_emu: 952500 };
+  const table = { type: 'table', rows: [{ cells: [{ content: [paragraph('表格内容')], col_span: 2, row_span: 1, background_color: [200, 220, 240] }] }] };
+  await page.route('**/api/roots/root1/office?**', (route) => {
+    const url = new URL(route.request().url());
+    requests.push(url);
+    const title = url.searchParams.get('path')!.split('/').at(-1)!;
+    const format = title.split('.').at(-1)!;
+    const common = { format, title, revision: 'preview-revision', author: '测试作者', warnings: [], sheets: [], sheet: null, sections: [], formatted_available: false, formatted_section: null };
+    if (format.startsWith('doc')) return route.fulfill({ json: { ...common, kind: 'word', sections: [{ elements: [
+      { type: 'heading', level: 1, content: [{ type: 'text', text: '研究报告', bold: true, color: [20, 50, 80] }] },
+      { type: 'paragraph', content: [{ type: 'text', text: '加粗正文', bold: true }, { type: 'text', text: '<script>alert(1)</script>', italic: true }] },
+      sampleImage, table, ...Array.from({ length: 100 }, (_, i) => paragraph('第 ' + (i + 1) + ' 段详细报告正文，用于浏览器自动分页。'.repeat(4))),
+      { type: 'page_break' }, paragraph('显式分页后的内容'),
+    ] }] } });
+    if (format.startsWith('ppt')) return route.fulfill({ json: { ...common, kind: 'slides', sections: [
+      { title: '第一页', elements: [paragraph('演示第一页'), sampleImage, { type: 'text_box', x_emu: 952500, y_emu: 1905000, width_emu: 1905000, height_emu: 952500, content: [paragraph('定位文本框')] }], speaker_notes: [paragraph('演讲者专用备注')] },
+      { title: '第二页', elements: [paragraph('演示第二页')], background_rgb: [225, 240, 255] },
+    ] } });
+    const index = Number(url.searchParams.get('sheet') || '0');
+    const row = Number(url.searchParams.get('row') || '0');
+    const column = Number(url.searchParams.get('column') || '0');
+    return route.fulfill({ json: { ...common, kind: 'workbook', formatted_available: true,
+      sheets: [{ name: '预算明细', hidden: false }, { name: '汇总表', hidden: false }],
+      sheet: { index, row, column, rows: 2, columns: 2, total_rows: 200, total_columns: 30,
+        cells: [[{ value: index === 0 ? '研发预算' : '汇总金额', formula: null, kind: 'text' }, { value: '42', formula: 'SUM(A1:A2)', kind: 'number' }],
+          [{ value: '中文项目', formula: null, kind: 'text' }, { value: '84', formula: null, kind: 'number' }]] },
+      formatted_section: url.searchParams.get('formatted') === 'true' ? { elements: [table] } : null,
+    } });
+  });
+  await openProjectDirectory(page);
+  const viewer = page.getByRole('dialog', { name: 'Office 文档预览', exact: true });
+  await page.getByRole('button', { name: '查看文档 旧版报告.doc', exact: true }).click();
+  await expect(viewer).toBeVisible();
+  await expect(viewer.getByRole('heading', { name: '研究报告' })).toBeVisible();
+  await expect(viewer.getByText('加粗正文', { exact: true })).toHaveCSS('font-weight', '700');
+  await expect(viewer.getByText('<script>alert(1)</script>', { exact: true })).toBeAttached();
+  await expect(viewer.locator('script')).toHaveCount(0);
+  await expect(viewer.getByRole('img', { name: '内嵌示意图' })).toBeAttached();
+  await expect(viewer.getByRole('table')).toContainText('表格内容');
+  await expect(viewer.getByRole('button', { name: '下一阅读页' })).toBeEnabled();
+  await expect(viewer.getByLabel('Word 阅读分页')).toContainText(/1 \/ [2-9][0-9]* 页/);
+  await viewer.getByRole('button', { name: '下一阅读页' }).click();
+  await expect(viewer.getByLabel('Word 阅读分页')).toContainText('2 /');
+  await viewer.getByLabel('文档节', { exact: true }).selectOption('1');
+  await expect(viewer.getByText('显式分页后的内容', { exact: true })).toBeVisible();
+  await viewer.getByRole('button', { name: '上一阅读页' }).click();
+  await expect(viewer.getByLabel('文档节', { exact: true })).toHaveValue('0');
+  await viewer.getByRole('button', { name: '适应窗口' }).click();
+  await page.screenshot({ path: info.outputPath('office-word.png'), fullPage: true, animations: 'disabled' });
+  await noOverflow(page);
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+
+  await page.getByRole('button', { name: '查看文档 现代演示.pptx', exact: true }).click();
+  await expect(viewer.locator('.office-slide-paper')).toBeVisible();
+  await expect(viewer.getByText('定位文本框', { exact: true })).toBeVisible();
+  await expect(viewer.locator('.office-slide-object').first()).toHaveCSS('left', '100px');
+  await viewer.getByRole('button', { name: '演讲者备注' }).click();
+  await expect(viewer.getByText('演讲者专用备注')).toBeVisible();
+  await viewer.getByRole('button', { name: '下一张幻灯片' }).click();
+  await expect(viewer.getByText('演示第二页')).toBeVisible();
+  await expect(viewer.getByLabel('幻灯片页码')).toHaveText('2 / 2');
+  await viewer.getByRole('button', { name: '内容视图' }).click();
+  await expect(viewer.locator('.office-flow-view')).toBeVisible();
+  await viewer.getByRole('button', { name: '幻灯片视图' }).click();
+  await page.screenshot({ path: info.outputPath('office-slides.png'), fullPage: true, animations: 'disabled' });
+  await noOverflow(page);
+  await viewer.getByRole('button', { name: '关闭 Office 预览' }).click();
+
+  await page.getByRole('button', { name: '查看文档 旧版预算.xls', exact: true }).click();
+  await expect(viewer.getByRole('table', { name: '工作表单元格' })).toBeVisible();
+  await viewer.getByRole('button', { name: 'B1', exact: true }).click();
+  await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('=SUM(A1:A2)');
+  await viewer.getByRole('navigation', { name: '工作表列表' }).getByRole('button', { name: '汇总表' }).click();
+  await expect(viewer.getByRole('button', { name: 'A1', exact: true })).toHaveText('汇总金额');
+  await viewer.getByRole('textbox', { name: '跳转到单元格' }).fill('Z120');
+  await viewer.getByRole('button', { name: '跳转', exact: true }).click();
+  await expect(viewer.getByRole('button', { name: 'Z120', exact: true })).toBeVisible();
+  expect(requests.at(-1)?.searchParams.get('revision')).toBe('preview-revision');
+  await viewer.getByRole('button', { name: '格式视图' }).click();
+  await expect(viewer.locator('.office-formatted-sheet')).toContainText('表格内容');
+  await viewer.getByRole('button', { name: '单元格视图' }).click();
+  await expect(viewer.getByRole('table', { name: '工作表单元格' })).toBeVisible();
+  await page.screenshot({ path: info.outputPath('office-workbook.png'), fullPage: true, animations: 'disabled' });
+  await noOverflow(page);
+  await viewer.getByRole('button', { name: '关闭 Office 预览' }).click();
+  for (const name of ['现代报告.docx', '现代预算.xlsx', '旧版演示.ppt']) {
+    await page.getByRole('button', { name: '查看文档 ' + name, exact: true }).click();
+    await expect(viewer).toBeVisible();
+    await expect(viewer.getByRole('heading', { name, exact: true })).toBeVisible();
+    await viewer.getByRole('button', { name: '关闭 Office 预览' }).click();
+  }
+});
+
+
+test('Office preview opens from an indexed source and returns to its text', async ({ page }) => {
+  await setup(page);
+  const officeHit = { ...hit, document_id: 'office-legacy-doc', title: '旧版 Word.doc', extension: 'doc' };
+  await page.route('**/api/search', (route) => route.fulfill({ json: { results: [officeHit], mode: 'keyword', took_ms: 3, warnings: [] } }));
+  await page.route('**/api/documents/office-legacy-doc?**', (route) => route.fulfill({ json: { ...officeHit, id: officeHit.document_id, content: '已索引的旧版 Word 正文', modified_at: null, offset: 0, total_characters: 17, next_offset: null } }));
+  await page.route('**/api/documents/office-legacy-doc/office?**', (route) => route.fulfill({ json: { kind: 'word', format: 'doc', revision: 'r1', title: officeHit.title, author: null, warnings: [], sheets: [], sheet: null, formatted_available: false, formatted_section: null, sections: [{ elements: [{ type: 'paragraph', content: [{ type: 'text', text: '原始 Word 正文' }] }] }] } }));
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('旧版');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.getByRole('heading', { name: officeHit.title, exact: true }).click();
+  const source = page.getByRole('complementary', { name: '来源预览' });
+  await expect(source).toBeVisible();
+  await source.getByRole('button', { name: 'Office 预览', exact: true }).click();
+  const viewer = page.getByRole('dialog', { name: 'Office 文档预览' });
+  await expect(viewer.getByText('原始 Word 正文', { exact: true })).toBeVisible();
+  await viewer.getByRole('button', { name: '索引正文', exact: true }).click();
+  await expect(viewer).toHaveCount(0);
+  await expect(source.locator('.document-content pre')).toContainText('已索引的旧版 Word 正文');
+});

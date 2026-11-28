@@ -138,6 +138,16 @@ Embedding 的接口、模型或影响向量的参数发生变化时，程序会�
 
 Docker 默认只读文档挂载适合检索与下载。如需管理文件，请将要管理的目录以可写方式挂载，并确保容器运行用户具有相应文件系统权限。普通上传与复制不会覆盖同名文件；文件夹上传保留浏览器选取文件的相对路径，空目录可以使用新建文件夹功能创建。ZIP 解压到新目录，拒绝路径越界、符号链接和特殊文件，最多 100000 个条目、8 GiB 解压数据。
 
+## Office 文档预览
+
+在资料库中点击 Office 文件，即可打开独立的文档预览。搜索结果和 RAG 引用的来源预览也提供 Office 预览入口。原始文件尚未索引时仍可阅读；对于已索引文件，可切换至索引正文。
+
+- Word（DOC、DOCX 及兼容扩展名）：保留段落、标题、字体样式、表格、内嵌图片、页眉页脚及显式分页；浏览器根据页面尺寸、字体和内容生成阅读分页。
+- Excel（XLS、XLSX、XLSB、ODS 等）：工作表切换、行列分页、单元格定位、公式与值查看。XLS/XLSX 及兼容扩展名还提供保留单元格格式、合并单元格和图片的格式视图。
+- PowerPoint（PPT、PPTX 及兼容扩展名）：逐张浏览幻灯片、背景色、文本框、图片、表格、演讲者备注和隐藏幻灯片；可切换至完整内容视图。
+
+预览在服务器使用 Rust 解析原文件，在浏览器中绘制。无需安装 Microsoft Office 或 LibreOffice，也不向第三方上传文档。版式采用解析出的文档结构、坐标及当前系统可用字体生成；复杂排版、图表、部分矢量图像和原软件打印分页可能存在差异。宏、外部链接及公式不会执行。预览支持最大 64 MiB 的源文件，单次 JSON 响应上限为 64 MiB。
+
 ## 文档格式
 
 | 类别 | 格式 |
@@ -146,8 +156,8 @@ Docker 默认只读文档挂载适合检索与下载。如需管理文件，请�
 | 源代码 | Rust、Python、JavaScript、TypeScript、C/C++、C#、Java、Go、Swift、Kotlin、Shell、SQL、CSS、Vue、Svelte、LaTeX 等 |
 | 网页与电子书 | HTML、XHTML、EPUB |
 | PDF | 提取已有文字层，并在正文中保留页码标记 |
-| 办公文档 | DOC、DOCX、DOCM、DOTX、DOTM、PPT、PPTX、PPTM、PPSX、PPSM、ODT、ODP |
-| 表格 | XLSX、XLSM、XLTX、XLTM、XLS、XLSB、ODS，保留工作表名称 |
+| 办公文档 | DOC、DOT、DOCX、DOCM、DOTX、DOTM、PPT、PPS、POT、PPTX、PPTM、PPSX、PPSM、POTX、POTM、ODT、ODP |
+| 表格 | XLS、XLT、XLSX、XLSM、XLTX、XLTM、XLAM、XLSB、ODS，保留工作表名称 |
 
 Office Word 和 PowerPoint 文档使用 Office Oxide 解析（包括旧版二进制格式），Excel 和 ODS 使用 Calamine。文本编码支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。扫描 PDF 与图片需要先经过 OCR；当前程序直接索引可提取的文本。文件解析失败、没有文本或超过大小限制时，资料库会显示处理结果。
 

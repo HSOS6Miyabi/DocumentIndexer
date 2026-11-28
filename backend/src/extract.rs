@@ -538,6 +538,23 @@ mod tests {
         )?;
         assert!(!doc.trim().is_empty());
         assert!(!ppt.trim().is_empty());
+        let xls = extract(
+            Path::new("legacy.xls"),
+            include_bytes!("../test-data/legacy.xls"),
+        )?;
+        assert!(xls.contains(|c: char| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        assert_eq!(
+            extract(Path::new("legacy.dot"), include_bytes!("../test-data/legacy.doc"))?,
+            doc
+        );
+        assert_eq!(
+            extract(Path::new("legacy.pps"), include_bytes!("../test-data/legacy.ppt"))?,
+            ppt
+        );
+        assert_eq!(
+            extract(Path::new("legacy.xlt"), include_bytes!("../test-data/legacy.xls"))?,
+            xls
+        );
         Ok(())
     }
 
