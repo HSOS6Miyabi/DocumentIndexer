@@ -275,6 +275,7 @@ try {
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
   });
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, locale: 'zh-CN' });
+  await page.addInitScript(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   async function openApplication() {
@@ -314,7 +315,6 @@ try {
   // Exercise the original file operations through the running application's UI.
   const manager = page.getByRole('region', { name: '文件管理', exact: true });
   await expect(manager).toBeVisible();
-  await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
   await page.getByRole('checkbox', { name: '选择 当前目录.md', exact: true }).check();
   await page.screenshot({ animations: 'disabled', path: join(screenshots, 'file-manager-selection.png') });
   const downloadPromise = page.waitForEvent('download');
@@ -666,8 +666,14 @@ try {
       await viewer.getByRole('button', { name: '下一 PDF 页', exact: true }).click();
       await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '2');
       const exported = page.waitForEvent('download');
+      const issued = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/download-ticket'));
       await viewer.getByRole('button', { name: '下载预览 PDF', exact: true }).click();
+      const ticketResponse = await issued;
+      assert.equal(ticketResponse.ok(), true, await ticketResponse.text());
+      const credential = await ticketResponse.json();
       const pdf = await exported;
+      const reused = await fetch(url + '/api/downloads/' + credential.id);
+      assert.equal(reused.status, 410, 'A completed PDF download credential cannot be reused');
       assert.equal(pdf.suggestedFilename(), 'sample.pdf');
       assert.deepEqual(await readFile(await pdf.path()), await readFile(join(officeFolder, name)));
     }

@@ -565,7 +565,7 @@ export default function SettingsView({
                     onChange={(e) => { setVisionResult(''); indexing('vision', { max_images: draft.indexing.vision?.max_images ?? 20, model_id: e.target.value || null }); }}
                   >
                     <option value="">关闭视觉分析</option>
-                    {draft.models.filter((model) => model.kind === 'llm' && ['openai_chat', 'openai_responses', 'anthropic', 'ollama'].includes(model.protocol)).map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+                    {draft.models.filter((model) => model.kind === 'llm' && (['openai_chat', 'openai_responses', 'anthropic', 'ollama'].includes(model.protocol) || (model.protocol === 'custom' && JSON.stringify(model.request_template).includes('"{{messages}}"')))).map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
                   </select>
                 </Field>
                 <Field label="每份文档分析数量上限" hint="限制图片数或 PDF 页数，每份文档最多处理 300 秒。">

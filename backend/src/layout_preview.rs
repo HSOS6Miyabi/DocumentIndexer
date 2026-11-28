@@ -334,6 +334,8 @@ fn configure_macos_fonts(
     fs::create_dir_all(&cache)?;
     let mut directories = vec![
         PathBuf::from("/System/Library/Fonts"),
+        PathBuf::from("/System/Library/Assets"),
+        PathBuf::from("/System/Library/AssetsV2"),
         PathBuf::from("/Library/Fonts"),
     ];
     if let Some(home) = std::env::var_os("HOME") {
@@ -893,11 +895,18 @@ mod tests {
             let result = convert(&renderer, &directory, extension, bytes, &shutdown)?;
             assert!(is_pdf(&result), "{extension}");
             assert!(result.len() > 500, "{extension}");
-            if matches!(extension, "docx" | "xlsx" | "pptx") {
+            let expected = match extension {
+                "docx" => Some("中文文档"),
+                "xlsx" => Some("研究&开发"),
+                "pptx" => Some("中文&检索"),
+                _ => None,
+            };
+            if let Some(expected) = expected {
                 let text = pdf_extract::extract_text_from_mem(&result)?;
+                let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
                 assert!(
-                    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-                    "{extension}: converted PDF must retain Chinese text: {text:?}"
+                    compact.contains(expected),
+                    "{extension}: converted PDF must retain {expected}: {text:?}"
                 );
             }
         }

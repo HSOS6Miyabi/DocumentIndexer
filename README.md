@@ -332,7 +332,7 @@ GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，并使�
 
 ### 多模态语义索引（MRAG）
 
-在「模型与设置 → 索引与监听」选择支持图像输入的视觉 LLM，并配置每个文档的分析数量上限。默认关闭。支持 OpenAI Chat Completions、Responses、Anthropic Messages 和 Ollama 接口。视觉模型可以与对话模型分开配置；如使用远程服务，图片数据将发送至该接口。
+在「模型与设置 → 索引与监听」选择支持图像输入的视觉 LLM，并配置每个文档的分析数量上限。默认关闭。支持 OpenAI Chat Completions、Responses、Anthropic Messages、Ollama 和支持多模态消息的自定义接口。视觉模型可以与对话模型分开配置；如使用远程服务，图片数据将发送至该接口。
 
 独立 PNG、JPEG、WebP、GIF 图片、OOXML/ODF/EPUB 内嵌位图和 Office 旧版解析器可提取的图片均可生成中文语义描述。PDF 通过 Poppler 的 pdftoppm 按页栅格化，可理解文本页中的图片、扫描页以及矢量图表。单张图片限制为 10 MiB，单文档默认最多处理 20 张图片或页面，最多 300 秒。图片描述包含来源文件内的位置，并随正文进入全文索引、现有 Embedding 模型的向量索引、混合检索、RAG 对话与 MCP。视觉分析与 OCR 相互独立，可同时启用；关闭视觉模型后重新扫描清除视觉描述。图片语义生成质量取决于所选模型。
 

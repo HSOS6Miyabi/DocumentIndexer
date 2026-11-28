@@ -28,6 +28,26 @@ pub(crate) fn model(config: &AppConfig) -> Option<&ModelConfig> {
     })
 }
 
+pub(crate) fn supports_model(model: &ModelConfig) -> bool {
+    fn contains_messages(value: &Value) -> bool {
+        match value {
+            Value::String(value) => value == "{{messages}}",
+            Value::Array(values) => values.iter().any(contains_messages),
+            Value::Object(values) => values.values().any(contains_messages),
+            _ => false,
+        }
+    }
+    model.kind == "llm"
+        && (matches!(
+            model.protocol.as_str(),
+            "openai_chat" | "openai_responses" | "anthropic" | "ollama"
+        ) || (model.protocol == "custom"
+            && model
+                .request_template
+                .as_ref()
+                .is_some_and(contains_messages)))
+}
+
 pub(crate) fn validate_config(config: &AppConfig) -> Result<()> {
     ensure!(
         (1..=100).contains(&config.indexing.vision.max_images),
@@ -36,10 +56,7 @@ pub(crate) fn validate_config(config: &AppConfig) -> Result<()> {
     if config.indexing.vision.model_id.is_some() {
         let model = model(config).context("视觉模型不存在")?;
         ensure!(
-            matches!(
-                model.protocol.as_str(),
-                "openai_chat" | "openai_responses" | "anthropic" | "ollama"
-            ),
+            supports_model(model),
             "此模型接口不支持图片分析"
         );
     }

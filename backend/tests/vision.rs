@@ -131,6 +131,30 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
 
     scan(engine.clone(), root.id.clone(), config.clone()).await;
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+
+    // Changing the file invalidates its old semantic index. A subsequent scan
+    // can recover a missing description when the provider becomes available.
+    model.fail.store(true, Ordering::SeqCst);
+    let mut changed = png.to_vec();
+    changed.extend_from_slice(b"changed");
+    fs::write(folder.join("photo.png"), &changed).unwrap();
+    scan(engine.clone(), root.id.clone(), config.clone()).await;
+    assert!(
+        engine
+            .keyword_search(&query, 10)
+            .unwrap()
+            .iter()
+            .all(|hit| hit.extension != "png")
+    );
+    model.fail.store(false, Ordering::SeqCst);
+    scan(engine.clone(), root.id.clone(), config.clone()).await;
+    assert!(
+        engine
+            .keyword_search(&query, 10)
+            .unwrap()
+            .iter()
+            .any(|hit| hit.extension == "png")
+    );
     if std::env::var_os("DOCUMENT_INDEXER_TEST_OCR").is_some() {
         fs::write(
             folder.join("sample.pdf"),

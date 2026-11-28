@@ -174,3 +174,7 @@ Cohere 和 Jina 协议使用 `query`、`documents`、`model` 和 `top_n`，从�
 - [Ollama Embedding](https://docs.ollama.com/api/embed)
 - [Ollama OpenAI Compatibility](https://docs.ollama.com/api/openai-compatibility)
 - [Cohere Rerank](https://docs.cohere.com/v2/reference/rerank)
+
+### 自定义视觉模型接口
+
+在多模态语义索引中，可选择使用 `{{messages}}` 占位符的自定义 LLM。视觉分析请求中的 `messages` 为 OpenAI 风格的多模态消息数组，包含文字提示及 `image_url` 对象，其 URL 为 Base64 Data URI。通过响应 JSON Pointer 提取描述字符串。接口必须支持这种消息结构。
