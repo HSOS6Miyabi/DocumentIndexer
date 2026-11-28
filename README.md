@@ -34,9 +34,9 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 
 | 系统 | 压缩包 |
 | --- | --- |
-| Windows x64 | `document-indexer-0.1.2-windows-x64.zip` |
-| Linux x64 | `document-indexer-0.1.2-linux-x64.tar.gz` |
-| macOS Apple Silicon | `document-indexer-0.1.2-macos-arm64.tar.gz` |
+| Windows x64 | `document-indexer-0.1.3-windows-x64.zip` |
+| Linux x64 | `document-indexer-0.1.3-linux-x64.tar.gz` |
+| macOS Apple Silicon | `document-indexer-0.1.3-macos-arm64.tar.gz` |
 
 解压后即可运行其中的可执行文件。Linux 发布包在 Ubuntu 24.04 构建；容器镜像在 Debian Bookworm 构建。发布页面同时提供 `SHA256SUMS.txt`，可用于核对下载文件。
 
@@ -144,8 +144,8 @@ Docker 默认只读文档挂载适合检索与下载。如需管理文件，请�
 | 源代码 | Rust、Python、JavaScript、TypeScript、C/C++、C#、Java、Go、Swift、Kotlin、Shell、SQL、CSS、Vue、Svelte、LaTeX 等 |
 | 网页与电子书 | HTML、XHTML、EPUB |
 | PDF | 提取已有文字层，并在正文中保留页码标记 |
-| 办公文档 | DOCX、PPTX、ODT、ODP |
-| 表格 | XLSX、XLS、XLSB、ODS，保留工作表名称 |
+| 办公文档 | DOC、DOCX、DOCM、DOTX、DOTM、PPT、PPTX、PPTM、PPSX、PPSM、ODT、ODP |
+| 表格 | XLSX、XLSM、XLTX、XLTM、XLS、XLSB、ODS，保留工作表名称 |
 
 文本编码支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。扫描 PDF 与图片需要先经过 OCR；当前程序直接索引可提取的文本。文件解析失败、没有文本或超过大小限制时，资料库会显示处理结果。
 

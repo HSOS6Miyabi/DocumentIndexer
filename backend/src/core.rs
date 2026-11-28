@@ -695,7 +695,7 @@ impl Engine {
             .max_file_size_mb
             .clamp(1, 1024)
             .saturating_mul(1024 * 1024);
-        let chunk_spec = format!("2:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
+        let chunk_spec = format!("3:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
         let mut seen = HashSet::new();
         let mut complete_walk = true;
         let mut changed = false;

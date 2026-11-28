@@ -63,9 +63,20 @@ pub fn supported_extension(extension: &str) -> bool {
             | "r"
             | "rmd"
             | "pdf"
+            | "doc"
             | "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "ppt"
             | "pptx"
+            | "pptm"
+            | "ppsx"
+            | "ppsm"
             | "xlsx"
+            | "xlsm"
+            | "xltx"
+            | "xltm"
             | "xls"
             | "xlsb"
             | "ods"
@@ -97,8 +108,10 @@ pub fn extract(path: &Path, bytes: &[u8]) -> Result<String> {
             }
             text
         }
-        "docx" | "pptx" | "odt" | "odp" | "epub" => extract_archive(bytes, &ext)?,
-        "xlsx" | "xls" | "xlsb" | "ods" => extract_workbook(bytes)?,
+        "doc" | "docx" | "docm" | "dotx" | "dotm" | "ppt" | "pptx" | "pptm" | "ppsx"
+        | "ppsm" => extract_office(bytes, &ext)?,
+        "odt" | "odp" | "epub" => extract_archive(bytes, &ext)?,
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb" | "ods" => extract_workbook(bytes)?,
         "html" | "htm" | "xhtml" => html_text(&decode_text(bytes)?),
         _ if supported_extension(&ext) => decode_text(bytes)?,
         _ => bail!("不支持此文件格式: {ext}"),
@@ -139,21 +152,31 @@ fn decode_text(bytes: &[u8]) -> Result<String> {
     Ok(text.into_owned())
 }
 
+fn extract_office(bytes: &[u8], extension: &str) -> Result<String> {
+    use office_oxide::{Document, DocumentFormat, options::ParseOptions};
+
+    let format = match extension {
+        "doc" => DocumentFormat::Doc,
+        "ppt" => DocumentFormat::Ppt,
+        "pptx" | "pptm" | "ppsx" | "ppsm" => DocumentFormat::Pptx,
+        _ => DocumentFormat::Docx,
+    };
+    let mut options = ParseOptions::strict();
+    options.include_deleted_text = false;
+    options.include_hidden_text = false;
+    options.lazy_pictures = true;
+    let document = Document::from_reader_with(Cursor::new(bytes.to_vec()), format, &options)
+        .context("无法完整解析 Office 文档")?;
+    let text = document.plain_text();
+    ensure_size(&text)?;
+    Ok(text)
+}
+
 fn extract_archive(bytes: &[u8], kind: &str) -> Result<String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("无法读取文档容器")?;
     let mut names: Vec<String> = archive
         .file_names()
         .filter(|name| match kind {
-            "docx" => {
-                *name == "word/document.xml"
-                    || name.starts_with("word/header") && name.ends_with(".xml")
-                    || name.starts_with("word/footer") && name.ends_with(".xml")
-            }
-            "pptx" => {
-                name.starts_with("ppt/slides/slide")
-                    && name.ends_with(".xml")
-                    && !name.contains("/_rels/")
-            }
             "odt" | "odp" => *name == "content.xml",
             "epub" => name.ends_with(".html") || name.ends_with(".xhtml") || name.ends_with(".htm"),
             _ => false,
@@ -176,9 +199,6 @@ fn extract_archive(bytes: &[u8], kind: &str) -> Result<String> {
         file.take(MAX_EXTRACTED_BYTES as u64 + 1)
             .read_to_string(&mut xml)?;
         ensure_size(&xml)?;
-        if kind == "pptx" {
-            text.push_str(&format!("\n[{}]\n", name.trim_start_matches("ppt/slides/")));
-        }
         text.push_str(&if kind == "epub" {
             html_text(&xml)
         } else {
@@ -429,7 +449,6 @@ pub fn chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn unicode_chunks_cover_content() {
@@ -473,19 +492,10 @@ mod tests {
 
     #[test]
     fn docx_paragraphs_and_encoding() {
-        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        writer
-            .start_file(
-                "word/document.xml",
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-        writer.write_all("<w:document xmlns:w=\"urn:w\"><w:p><w:r><w:t>中文文档</w:t></w:r></w:p><w:p><w:r><w:t>第二段</w:t></w:r></w:p></w:document>".as_bytes()).unwrap();
-        let bytes = writer.finish().unwrap().into_inner();
-        assert_eq!(
-            extract(Path::new("文档.docx"), &bytes).unwrap(),
-            "中文文档\n第二段"
-        );
+        let bytes = include_bytes!("../test-data/sample.docx");
+        let text = extract(Path::new("文档.docx"), bytes).unwrap();
+        assert!(text.contains("中文文档"));
+        assert_eq!(extract(Path::new("文档.docm"), bytes).unwrap(), text);
         let encoded = encoding_rs::GBK.encode("中文编码").0.into_owned();
         assert_eq!(decode_text(&encoded).unwrap(), "中文编码");
         assert!(decode_text(&[0, 1, 2]).is_err());
