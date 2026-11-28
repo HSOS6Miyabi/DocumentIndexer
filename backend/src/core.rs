@@ -678,7 +678,7 @@ impl Engine {
         let stored_root_path = Path::new(&root.path);
         let root_metadata = fs::symlink_metadata(stored_root_path)
             .with_context(|| format!("无法访问索引目录: {}", root.path))?;
-        if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+        if !root_metadata.is_dir() || !crate::file_manager::ordinary(&root_metadata) {
             bail!("无法访问索引目录: {}", root.path);
         }
         let canonical_root = fs::canonicalize(stored_root_path)
@@ -1386,7 +1386,7 @@ fn resolve_directory_path(root: &Path, relative: &str) -> Result<PathBuf> {
     let canonical_root = match fs::symlink_metadata(root) {
         Ok(metadata) => {
             ensure!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                metadata.is_dir() && crate::file_manager::ordinary(&metadata),
                 "资料库目录必须是普通目录"
             );
             fs::canonicalize(root).ok()

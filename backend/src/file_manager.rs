@@ -640,7 +640,10 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
             name,
         } => {
             let result = (|| -> Result<()> {
-                ensure!(name.to_ascii_lowercase().ends_with(".zip"), "请使用 .zip 扩展名");
+                ensure!(
+                    name.to_ascii_lowercase().ends_with(".zip"),
+                    "请使用 .zip 扩展名"
+                );
                 let target = destination(&directory(engine, id, &parent)?, &name)?;
                 absent(&target)?;
                 let paths = paths

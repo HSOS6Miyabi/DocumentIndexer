@@ -327,6 +327,61 @@ try {
     await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
     await expect(page.getByRole('checkbox', { name: '选择 重命名 副本.md', exact: true })).toBeVisible();
     assert.equal(await readFile(join(folder, '研发', '文件管理测试', '重命名 副本.md'), 'utf8'), 'FileManagementLive 原始文件编辑');
+    await page.getByRole('checkbox', { name: '选择 重命名 副本.md', exact: true }).check();
+    await page.getByRole('checkbox', { name: '选择 重命名.md', exact: true }).check();
+    await manager.getByRole('button', { name: '批量重命名', exact: true }).click();
+    await page.getByRole('textbox', { name: '新名称 重命名 副本.md', exact: true }).fill('批量改名.md');
+    await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+    await expect(page.getByRole('checkbox', { name: '选择 批量改名.md', exact: true })).toBeVisible();
+    await page.getByRole('checkbox', { name: '选择 批量改名.md', exact: true }).check();
+    await page.getByRole('checkbox', { name: '选择 重命名.md', exact: true }).check();
+    await manager.getByRole('button', { name: '压缩为 ZIP', exact: true }).click();
+    await page.getByRole('textbox', { name: '文件名称' }).fill('归档.zip');
+    await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+    await page.getByRole('checkbox', { name: '选择 归档.zip', exact: true }).check();
+    await manager.getByRole('button', { name: '解压 ZIP', exact: true }).click();
+    await page.getByRole('textbox', { name: '文件名称' }).fill('展开');
+    await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+    await expect(page.getByRole('button', { name: '打开目录 展开', exact: true })).toBeVisible();
+    assert.equal(await readFile(join(folder, '研发', '文件管理测试', '展开', '批量改名.md'), 'utf8'), 'FileManagementLive 原始文件编辑');
+    await page.getByRole('checkbox', { name: '选择 归档.zip', exact: true }).check();
+    await manager.getByRole('button', { name: '移入回收站', exact: true }).click();
+    await page.getByRole('button', { name: '确认移入回收站', exact: true }).click();
+    await expect(page.getByRole('checkbox', { name: '选择 归档.zip', exact: true })).toHaveCount(0);
+    await manager.getByRole('button', { name: '回收站', exact: true }).click();
+    const recycleBin = page.getByRole('dialog', { name: '回收站', exact: true });
+    await recycleBin.getByRole('checkbox', { name: '选择已删除项 研发/文件管理测试/归档.zip', exact: true }).check();
+    await recycleBin.getByRole('button', { name: '恢复到原位置', exact: true }).click();
+    await expect(recycleBin).toContainText('回收站为空。');
+    await recycleBin.getByRole('button', { name: '关闭', exact: true }).last().click();
+    await expect(page.getByRole('checkbox', { name: '选择 归档.zip', exact: true })).toBeVisible();
+    await page.getByRole('checkbox', { name: '选择 归档.zip', exact: true }).check();
+    await manager.getByRole('button', { name: '移入回收站', exact: true }).click();
+    await page.getByRole('button', { name: '确认移入回收站', exact: true }).click();
+    await manager.getByRole('button', { name: '回收站', exact: true }).click();
+    await recycleBin.getByRole('checkbox', { name: '选择已删除项 研发/文件管理测试/归档.zip', exact: true }).check();
+    page.once('dialog', (dialog) => dialog.accept());
+    await recycleBin.getByRole('button', { name: '永久清除', exact: true }).click();
+    await expect(recycleBin).toContainText('回收站为空。');
+    await recycleBin.getByRole('button', { name: '关闭', exact: true }).last().click();
+    await page.getByRole('checkbox', { name: '选择 重命名.md', exact: true }).check();
+    await manager.getByRole('button', { name: '属性与权限', exact: true }).click();
+    const properties = page.getByRole('dialog', { name: '文件属性与权限', exact: true });
+    page.once('dialog', (dialog) => dialog.accept());
+    await properties.getByRole('button', { name: '设为只读', exact: true }).click();
+    await expect(properties.getByRole('button', { name: '取消只读', exact: true })).toBeVisible();
+    page.once('dialog', (dialog) => dialog.accept());
+    await properties.getByRole('button', { name: '取消只读', exact: true }).click();
+    await expect(properties.getByRole('button', { name: '设为只读', exact: true })).toBeVisible();
+    await properties.getByRole('button', { name: '关闭', exact: true }).last().click();
+    await manager.getByRole('button', { name: '创建链接', exact: true }).click();
+    const link = page.getByRole('dialog', { name: '创建链接', exact: true });
+    await link.getByRole('textbox', { name: '文件名称', exact: true }).fill('硬链接.md');
+    await link.getByRole('textbox', { name: /链接目标/ }).fill('研发/文件管理测试/重命名.md');
+    await link.getByRole('combobox', { name: '链接类型', exact: true }).selectOption('hard');
+    await link.getByRole('button', { name: '确认', exact: true }).click();
+    await expect(page.getByRole('checkbox', { name: '选择 硬链接.md', exact: true })).toBeVisible();
+    assert.equal(await readFile(join(folder, '研发', '文件管理测试', '硬链接.md'), 'utf8'), 'FileManagementLive 原始文件编辑');
     await page.getByLabel('选择上传文件', { exact: true }).setInputFiles({
       name: '二进制.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([0, 1, 255, 12]),
     });
@@ -491,7 +546,7 @@ try {
           'authenticated browser connection',
           'directory creation',
           'directory browsing and document viewer',
-          ...(containerImage ? ['file download and read-only mutation rejection'] : ['create, edit, rename, upload, copy, move, download and delete original files']),
+          ...(containerImage ? ['file download and read-only mutation rejection'] : ['create, edit, rename, upload, copy, move, download and delete original files', 'batch rename, ZIP operations, recycle and restore, readonly permissions and hard links']),
           'current-directory search in all three modes',
           'recursive directory scope and sibling exclusion',
           'directory-scoped RAG and saved conversation scope',

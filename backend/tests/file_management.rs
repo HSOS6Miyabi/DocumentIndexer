@@ -639,7 +639,6 @@ async fn text_editor_preserves_unicode_bom_and_line_endings() {
     );
 }
 
-
 #[tokio::test]
 async fn zip_creation_extraction_and_batch_rename() {
     let app = App::new();
@@ -649,15 +648,29 @@ async fn zip_creation_extraction_and_batch_rename() {
     fs::write(folder.join("nested/second.txt"), "second").unwrap();
     succeeded(&app.operation(&app.source, json!({"action":"compress","paths":["first.txt","nested"],"directory":"","name":"archive.zip"})).await);
     assert!(folder.join("archive.zip").is_file());
-    succeeded(&app.operation(&app.source, json!({"action":"extract_archive","path":"archive.zip","directory":"","name":"output"})).await);
-    assert_eq!(fs::read_to_string(folder.join("output/first.txt")).unwrap(), "first");
-    assert_eq!(fs::read_to_string(folder.join("output/nested/second.txt")).unwrap(), "second");
+    succeeded(
+        &app.operation(
+            &app.source,
+            json!({"action":"extract_archive","path":"archive.zip","directory":"","name":"output"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("output/first.txt")).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("output/nested/second.txt")).unwrap(),
+        "second"
+    );
     succeeded(&app.operation(&app.source, json!({"action":"batch_rename","entries":[{"path":"first.txt","name":"renamed.txt"},{"path":"nested","name":"renamed-folder"}]})).await);
     assert!(folder.join("renamed.txt").is_file());
     assert!(folder.join("renamed-folder/second.txt").is_file());
     use std::io::Write;
     let mut archive = zip::ZipWriter::new(fs::File::create(folder.join("malicious.zip")).unwrap());
-    archive.start_file("../outside.txt", zip::write::SimpleFileOptions::default()).unwrap();
+    archive
+        .start_file("../outside.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
     archive.write_all(b"escape").unwrap();
     archive.finish().unwrap();
     let report = app.operation(&app.source, json!({"action":"extract_archive","path":"malicious.zip","directory":"","name":"unsafe"})).await;
