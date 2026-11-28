@@ -547,9 +547,27 @@ try {
   await page.getByRole('navigation').getByRole('button', { name: '资料库', exact: true }).click();
   await page.getByRole('button', { name: '浏览目录 Office 文档测试', exact: true }).click();
   for (const name of officeFixtures) {
+    console.log('Previewing Office fixture:', name);
+    const responsePromise = page.waitForResponse((response) => {
+      const path = new URL(response.url());
+      return path.pathname.endsWith('/office') && path.searchParams.get('path') === name;
+    }, { timeout: 30000 });
     await page.getByRole('button', { name: '查看文档 ' + name, exact: true }).click();
     const viewer = page.getByRole('dialog', { name: 'Office 文档预览', exact: true });
     await expect(viewer).toBeVisible();
+    try {
+      const response = await responsePromise;
+      assert.equal(response.ok(), true, name + ': ' + (await response.text()));
+      await expect(viewer.getByRole('alert')).toHaveCount(0);
+      const surface = name.includes('.doc') ? viewer.locator('.office-word-paper')
+        : name.includes('.xls') ? viewer.getByRole('table', { name: '工作表单元格' })
+          : viewer.locator('.office-slide-paper');
+      await expect(surface).toBeVisible({ timeout: 30000 });
+    } catch (error) {
+      await page.screenshot({ path: join(screenshots, 'office-error-' + name + '.png'), fullPage: true }).catch(() => {});
+      console.error('Office preview failed:', name, await viewer.innerText().catch(() => ''), logs);
+      throw error;
+    }
     if (name.includes('.doc')) {
       await expect(viewer.locator('.office-word-paper')).toBeVisible();
       if (name === 'sample.docx') await expect(viewer.locator('.office-word-flow')).toContainText('中文文档');

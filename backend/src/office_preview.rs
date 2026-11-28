@@ -345,19 +345,26 @@ async fn render(
     id: String,
     request: PreviewRequest,
 ) -> ApiResult<Response> {
-    let permit = state
-        .office_preview_slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
-            ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Office 预览任务繁忙，请稍后重试".into(),
-            )
-        })?;
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        state.office_preview_slots.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Office 预览任务繁忙，请稍后重试".into(),
+        )
+    })?
+    .map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Office 预览服务不可用".into(),
+        )
+    })?;
     let body = blocking(move || {
         let _permit = permit;
-        let (bytes, title, extension) = state.engine.with_file_operation(|| {
+        let (bytes, title, extension) = state.engine.with_file_read(|| {
             let path = if let Some(root) = root {
                 selected(
                     &state.engine,

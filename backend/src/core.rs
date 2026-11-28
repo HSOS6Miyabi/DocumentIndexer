@@ -9,7 +9,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard,
+        Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -138,6 +138,7 @@ pub struct Engine {
     text: Mutex<TextIndex>,
     vectors: Mutex<HashMap<String, VectorCache>>,
     mutation: Mutex<()>,
+    file_access: RwLock<()>,
     text_dirty: AtomicBool,
     pub(crate) indexing: AtomicBool,
     pub(crate) watcher_running: AtomicBool,
@@ -192,6 +193,7 @@ impl Engine {
             db: Mutex::new(db),
             vectors: Mutex::new(HashMap::new()),
             mutation: Mutex::new(()),
+            file_access: RwLock::new(()),
             text_dirty: AtomicBool::new(marker != generation || !index_exists),
             indexing: AtomicBool::new(false),
             watcher_running: AtomicBool::new(false),
@@ -225,6 +227,10 @@ impl Engine {
 
     pub fn add_root(&self, path: &str, name: Option<&str>, watch: bool) -> Result<SourceRoot> {
         let _mutation = lock(&self.mutation)?;
+        let _access = self
+            .file_access
+            .write()
+            .map_err(|_| anyhow!("文件访问锁不可用"))?;
         let path = fs::canonicalize(path).context("无法访问所选目录")?;
         if !path.is_dir() {
             bail!("请选择文件夹");
@@ -262,6 +268,10 @@ impl Engine {
 
     pub fn remove_root(&self, id: &str) -> Result<()> {
         let _mutation = lock(&self.mutation)?;
+        let _access = self
+            .file_access
+            .write()
+            .map_err(|_| anyhow!("文件访问锁不可用"))?;
         let mut db = lock(&self.db)?;
         let tx = db.transaction()?;
         let ids: Vec<String> = tx
@@ -572,6 +582,18 @@ impl Engine {
         operation: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let _mutation = lock(&self.mutation)?;
+        let _access = self
+            .file_access
+            .write()
+            .map_err(|_| anyhow!("文件访问锁不可用"))?;
+        operation()
+    }
+
+    pub(crate) fn with_file_read<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _access = self
+            .file_access
+            .read()
+            .map_err(|_| anyhow!("文件访问锁不可用"))?;
         operation()
     }
 
@@ -1605,6 +1627,27 @@ mod tests {
             query: query.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn original_file_reads_do_not_wait_for_indexing() -> Result<()> {
+        let data = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let mutation = lock(&engine.mutation)?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = engine.with_file_read(|| Ok(42));
+                sender.send(result).unwrap();
+            });
+            let result = receiver.recv_timeout(std::time::Duration::from_secs(2));
+            drop(mutation);
+            assert_eq!(
+                result.expect("file read blocked by index mutation").unwrap(),
+                42
+            );
+        });
+        Ok(())
     }
 
     #[test]
