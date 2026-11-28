@@ -363,17 +363,19 @@ fn convert(
         }
     }
     #[cfg(windows)]
-    let process_directory = reqwest::Url::from_directory_path(dir)
+    let windows_directory = reqwest::Url::from_directory_path(dir)
         .ok()
         .and_then(|url| url.to_file_path().ok())
         .context("无法构造 LibreOffice 工作目录")?;
+    #[cfg(windows)]
+    let process_directory = windows_directory.as_path();
     #[cfg(not(windows))]
     let process_directory = dir;
     command
-        .current_dir(&process_directory)
-        .env("TMP", &process_directory)
-        .env("TEMP", &process_directory)
-        .env("TMPDIR", &process_directory);
+        .current_dir(process_directory)
+        .env("TMP", process_directory)
+        .env("TEMP", process_directory)
+        .env("TMPDIR", process_directory);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
