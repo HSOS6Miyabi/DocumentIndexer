@@ -405,7 +405,10 @@ async fn security(
             .path()
             .strip_prefix("/api/downloads/")
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
-    if protected && !one_time_download && let Some(token) = &state.token {
+    if protected
+        && !one_time_download
+        && let Some(token) = &state.token
+    {
         let candidate = request
             .headers()
             .get(header::AUTHORIZATION)

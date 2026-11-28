@@ -124,9 +124,7 @@ pub(crate) fn embedded_image(extension: &str, bytes: &[u8], asset: &str) -> Resu
         "图片资源超过大小限制"
     );
     let mut image = Vec::new();
-    entry
-        .take(IMAGE_LIMIT as u64 + 1)
-        .read_to_end(&mut image)?;
+    entry.take(IMAGE_LIMIT as u64 + 1).read_to_end(&mut image)?;
     ensure!(
         image.len() <= IMAGE_LIMIT && mime(&image).is_some(),
         "图片资源无效"

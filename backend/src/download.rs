@@ -69,7 +69,10 @@ impl DownloadStore {
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "下载服务不可用".into()))?;
         entries.retain(|_, entry| entry.valid());
         if entries.len() >= MAX_TICKETS {
-            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "下载任务繁忙".into()));
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "下载任务繁忙".into(),
+            ));
         }
         let id = uuid::Uuid::new_v4().to_string();
         entries.insert(id.clone(), entry);
@@ -81,9 +84,10 @@ impl DownloadStore {
             .entries
             .lock()
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "下载服务不可用".into()))?;
-        let entry = entries.remove(id).filter(Entry::valid).ok_or_else(|| {
-            ApiError(StatusCode::GONE, "下载凭据已失效，请重新发起下载".into())
-        })?;
+        let entry = entries
+            .remove(id)
+            .filter(Entry::valid)
+            .ok_or_else(|| ApiError(StatusCode::GONE, "下载凭据已失效，请重新发起下载".into()))?;
         Ok(entry.response)
     }
 }

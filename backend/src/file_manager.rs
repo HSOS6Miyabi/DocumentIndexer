@@ -1623,7 +1623,10 @@ pub(crate) async fn download_ticket(
     Path(id): Path<String>,
     Json(mut request): Json<ArchiveRequest>,
 ) -> ApiResult<Json<crate::download::Ticket>> {
-    let access = state.engine.root_access_token(&id)?;
+    let access = state.engine.with_file_read(|| {
+        root_path(&state.engine, &id)?;
+        state.engine.root_access_token(&id)
+    })?;
     let response = if request.paths.len() == 1 {
         download(
             State(state.clone()),
