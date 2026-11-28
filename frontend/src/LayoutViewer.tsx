@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AnnotationMode, GlobalWorkerOptions, PasswordResponses, TextLayer, getDocument, version,
   type PDFDocumentProxy, type PDFDocumentLoadingTask, type RenderTask,
-} from 'pdfjs-dist';
+} from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { AlertCircle, ChevronLeft, ChevronRight, Download, LoaderCircle, Maximize2, Minus, Plus, RotateCw } from 'lucide-react';
 import { api, authHeaders, errorText, requireOk } from './api';
 import { Button, IconButton, TextInput } from './ui';
