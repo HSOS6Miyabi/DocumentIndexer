@@ -1364,7 +1364,9 @@ mod tests {
             match protocol.as_str() {
                 "openai_chat" => {
                     assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], data);
-                    axum::Json(json!({"choices":[{"message":{"content":"图片描述"},"finish_reason":"stop"}]}))
+                    axum::Json(
+                        json!({"choices":[{"message":{"content":"图片描述"},"finish_reason":"stop"}]}),
+                    )
                 }
                 "openai_responses" => {
                     assert_eq!(body["input"][0]["content"][1]["image_url"], data);
@@ -1372,12 +1374,19 @@ mod tests {
                 }
                 "anthropic" => {
                     assert_eq!(body["messages"][0]["content"][0]["source"]["data"], "YWJj");
-                    assert_eq!(body["messages"][0]["content"][0]["source"]["media_type"], "image/png");
-                    axum::Json(json!({"content":[{"type":"text","text":"图片描述"}],"stop_reason":"end_turn"}))
+                    assert_eq!(
+                        body["messages"][0]["content"][0]["source"]["media_type"],
+                        "image/png"
+                    );
+                    axum::Json(
+                        json!({"content":[{"type":"text","text":"图片描述"}],"stop_reason":"end_turn"}),
+                    )
                 }
                 "ollama" => {
                     assert_eq!(body["messages"][0]["images"][0], "YWJj");
-                    axum::Json(json!({"message":{"content":"图片描述"},"done":true,"done_reason":"stop"}))
+                    axum::Json(
+                        json!({"message":{"content":"图片描述"},"done":true,"done_reason":"stop"}),
+                    )
                 }
                 "custom" => {
                     assert_eq!(body["payload"][0]["content"][1]["image_url"]["url"], data);

@@ -55,10 +55,7 @@ pub(crate) fn validate_config(config: &AppConfig) -> Result<()> {
     );
     if config.indexing.vision.model_id.is_some() {
         let model = model(config).context("视觉模型不存在")?;
-        ensure!(
-            supports_model(model),
-            "此模型接口不支持图片分析"
-        );
+        ensure!(supports_model(model), "此模型接口不支持图片分析");
     }
     Ok(())
 }
