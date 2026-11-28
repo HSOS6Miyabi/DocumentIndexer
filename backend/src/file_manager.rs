@@ -96,7 +96,8 @@ fn validate_name(name: &str) -> Result<()> {
                 stem.as_str(),
                 "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
             ) && !matches!(
-                stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")),
+                stem.strip_prefix("COM")
+                    .or_else(|| stem.strip_prefix("LPT")),
                 Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
             ),
             "Windows 保留设备名称不可用"
@@ -119,6 +120,21 @@ fn ordinary(metadata: &Metadata) -> bool {
     metadata.is_file() || metadata.is_dir()
 }
 
+fn contains_path(ancestor: &FsPath, path: &FsPath) -> Result<bool> {
+    if path.starts_with(ancestor) {
+        return Ok(true);
+    }
+    if !ancestor.is_dir() {
+        return Ok(false);
+    }
+    for parent in path.ancestors() {
+        if parent.exists() && same_file::is_same_file(ancestor, parent)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn root_path(engine: &Engine, id: &str) -> Result<PathBuf> {
     let root = engine
         .list_roots()?
@@ -132,7 +148,10 @@ fn root_path(engine: &Engine, id: &str) -> Result<PathBuf> {
         "资料库必须是普通目录"
     );
     let canonical = fs::canonicalize(path)?;
-    ensure!(!engine.is_data_path(&canonical), "无法访问应用数据目录");
+    ensure!(
+        !contains_path(engine.data_directory(), &canonical)?,
+        "无法访问应用数据目录"
+    );
     Ok(canonical)
 }
 
@@ -147,7 +166,10 @@ fn resolve(engine: &Engine, id: &str, relative: &str) -> Result<PathBuf> {
             ensure!(ordinary(&metadata), "不支持符号链接或特殊文件");
             path = fs::canonicalize(&path)?;
             ensure!(path.starts_with(&root), "文件超出资料库范围");
-            ensure!(!engine.is_data_path(&path), "无法访问应用数据目录");
+            ensure!(
+                !contains_path(engine.data_directory(), &path)?,
+                "无法访问应用数据目录"
+            );
         }
     }
     Ok(path)
@@ -157,7 +179,7 @@ fn selected(engine: &Engine, id: &str, path: &str) -> Result<PathBuf> {
     ensure!(!path.is_empty(), "不能直接操作资料库根目录");
     let path = resolve(engine, id, path)?;
     ensure!(
-        !engine.data_directory().starts_with(&path),
+        !contains_path(&path, engine.data_directory())?,
         "不能操作包含应用数据的目录"
     );
     Ok(path)
@@ -186,8 +208,7 @@ fn validate_tree(engine: &Engine, path: &FsPath) -> Result<()> {
     for entry in WalkDir::new(path).follow_links(false) {
         let entry = entry?;
         ensure!(
-            ordinary(&fs::symlink_metadata(entry.path())?)
-                && !engine.is_data_path(entry.path()),
+            ordinary(&fs::symlink_metadata(entry.path())?) && !engine.is_data_path(entry.path()),
             "目录包含特殊文件或应用数据：{}",
             entry.path().display()
         );
@@ -200,7 +221,7 @@ fn protect_registered_roots(engine: &Engine, path: &FsPath) -> Result<()> {
         let stored = PathBuf::from(root.path);
         let canonical = fs::canonicalize(&stored).unwrap_or(stored);
         ensure!(
-            !canonical.starts_with(path),
+            !contains_path(path, &canonical)?,
             "请先移除该目录或其子目录对应的资料库"
         );
     }
@@ -268,7 +289,7 @@ fn remove(path: &FsPath) -> Result<()> {
 
 fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> Result<()> {
     ensure!(
-        !target.starts_with(source),
+        !contains_path(source, target)?,
         "不能将文件或目录复制或移动到自身内部"
     );
     absent(target)?;
@@ -321,8 +342,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 match fs::symlink_metadata(&target) {
                     Ok(metadata) => {
                         ensure!(
-                            ordinary(&metadata)
-                                && fs::canonicalize(&target)? == source,
+                            ordinary(&metadata) && fs::canonicalize(&target)? == source,
                             "目标已存在"
                         );
                     }
@@ -350,7 +370,10 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     let source = selected(engine, id, &path)?;
                     let filename = match &name {
                         Some(name) => name.as_str(),
-                        None => source.file_name().and_then(|name| name.to_str()).context("文件名称无效")?,
+                        None => source
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .context("文件名称无效")?,
                     };
                     let target = destination(&parent, filename)?;
                     report.changed.extend([source.clone(), target.clone()]);
@@ -461,9 +484,9 @@ pub(crate) async fn read_text(
 ) -> ApiResult<Json<TextDocument>> {
     Ok(Json(
         blocking(move || {
-            state.engine.with_file_operation(|| {
-                load_text(&selected(&state.engine, &id, &request.path)?)
-            })
+            state
+                .engine
+                .with_file_operation(|| load_text(&selected(&state.engine, &id, &request.path)?))
         })
         .await?,
     ))
@@ -555,11 +578,8 @@ pub(crate) async fn upload(
         engine.with_file_operation(|| {
             let target = destination(&directory(&engine, &check_id, &check_parent)?, &check_name)?;
             if replace {
-                let existing = selected(
-                    &engine,
-                    &check_id,
-                    &format_path(&check_parent, &check_name),
-                )?;
+                let existing =
+                    selected(&engine, &check_id, &format_path(&check_parent, &check_name))?;
                 ensure!(existing.is_file(), "只能替换普通文件");
             } else {
                 absent(&target)?;
@@ -652,7 +672,7 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
                 archive.start_file(name, options)?;
                 io::copy(&mut File::open(entry.path())?, &mut archive)?;
             }
-    }
+        }
     }
     let file = archive.finish()?;
     drop(file);
@@ -710,16 +730,31 @@ pub(crate) async fn archive(
 ) -> ApiResult<Response> {
     let (temporary, file, length) = blocking(move || {
         state.engine.with_file_operation(|| {
-            let paths = request.paths.iter().map(|path| selected(&state.engine, &id, path)).collect::<Result<Vec<_>>>()?;
+            let paths = request
+                .paths
+                .iter()
+                .map(|path| selected(&state.engine, &id, path))
+                .collect::<Result<Vec<_>>>()?;
             let (temporary, file) = zip_paths(&state.engine, &paths)?;
             let length = file.metadata()?.len();
             Ok((temporary, file, length))
         })
-    }).await?;
-    Ok(download_response(file, Some(temporary), "files.zip", length))
+    })
+    .await?;
+    Ok(download_response(
+        file,
+        Some(temporary),
+        "files.zip",
+        length,
+    ))
 }
 
-fn download_response(file: File, temporary: Option<Temporary>, name: &str, length: u64) -> Response {
+fn download_response(
+    file: File,
+    temporary: Option<Temporary>,
+    name: &str,
+    length: u64,
+) -> Response {
     let file = tokio::fs::File::from_std(file);
     let stream = stream::try_unfold((file, temporary), |(mut file, temporary)| async move {
         let mut bytes = vec![0; 64 * 1024];

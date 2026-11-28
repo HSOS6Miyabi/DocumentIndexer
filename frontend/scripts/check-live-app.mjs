@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -288,6 +288,67 @@ try {
   ).toBeVisible();
   await page.screenshot({ path: join(screenshots, 'directory.png'), fullPage: true });
   await page.getByRole('button', { name: '关闭文档查看', exact: true }).click();
+  // Exercise the original file operations through the running application's UI.
+  const manager = page.getByRole('region', { name: '文件管理', exact: true });
+  await expect(manager).toBeVisible();
+  await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
+  await page.getByRole('checkbox', { name: '选择 当前目录.md', exact: true }).check();
+  const downloadPromise = page.waitForEvent('download');
+  await manager.getByRole('button', { name: '下载', exact: true }).click();
+  const downloaded = await downloadPromise;
+  assert.equal(downloaded.suggestedFilename(), '当前目录.md');
+  assert.match(await readFile(await downloaded.path(), 'utf8'), /青竹星河/);
+  await expect(manager.getByRole('button', { name: '新建文件夹', exact: true })).toBeEnabled();
+  await page.getByRole('checkbox', { name: '选择 当前目录.md', exact: true }).uncheck();
+  await manager.getByRole('button', { name: '新建文件夹', exact: true }).click();
+  await page.getByRole('textbox', { name: '文件名称' }).fill('文件管理测试');
+  await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+  if (containerImage) {
+    await expect(page.getByRole('dialog').getByRole('alert')).toBeVisible();
+    await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
+    await expect(page.getByRole('button', { name: '打开目录 文件管理测试', exact: true })).toHaveCount(0);
+  } else {
+    await page.getByRole('button', { name: '打开目录 文件管理测试', exact: true }).click();
+    await manager.getByRole('button', { name: '新建文件', exact: true }).click();
+    await page.getByRole('textbox', { name: '文件名称' }).fill('编辑.md');
+    await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+    await page.getByRole('checkbox', { name: '选择 编辑.md', exact: true }).check();
+    await manager.getByRole('button', { name: '编辑文本', exact: true }).click();
+    await page.getByRole('textbox', { name: '原始文件内容' }).fill('FileManagementLive 原始文件编辑');
+    await page.getByRole('button', { name: '保存文件', exact: true }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    assert.equal(await readFile(join(folder, '研发', '文件管理测试', '编辑.md'), 'utf8'), 'FileManagementLive 原始文件编辑');
+    await page.getByRole('checkbox', { name: '选择 编辑.md', exact: true }).check();
+    await manager.getByRole('button', { name: '重命名', exact: true }).click();
+    await page.getByRole('textbox', { name: '文件名称' }).fill('重命名.md');
+    await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+    await page.getByRole('checkbox', { name: '选择 重命名.md', exact: true }).check();
+    await manager.getByRole('button', { name: '创建副本', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+    await expect(page.getByRole('checkbox', { name: '选择 重命名 副本.md', exact: true })).toBeVisible();
+    assert.equal(await readFile(join(folder, '研发', '文件管理测试', '重命名 副本.md'), 'utf8'), 'FileManagementLive 原始文件编辑');
+    await page.getByLabel('选择上传文件', { exact: true }).setInputFiles({
+      name: '二进制.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([0, 1, 255, 12]),
+    });
+    await expect(page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true })).toBeVisible();
+    assert.deepEqual(await readFile(join(folder, '研发', '文件管理测试', '二进制.bin')), Buffer.from([0, 1, 255, 12]));
+    await page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true }).check();
+    await manager.getByRole('button', { name: '剪切', exact: true }).click();
+    await page.getByRole('button', { name: '上一级', exact: true }).click();
+    await page.getByRole('button', { name: '打开目录 归档', exact: true }).click();
+    await manager.getByRole('button', { name: '粘贴 1 项', exact: true }).click();
+    await expect(page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true })).toBeVisible();
+    await page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true }).check();
+    await manager.getByRole('button', { name: '删除', exact: true }).click();
+    await page.getByRole('button', { name: '确认永久删除', exact: true }).click();
+    await expect(page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: '上一级', exact: true }).click();
+    await page.getByRole('checkbox', { name: '选择 文件管理测试', exact: true }).check();
+    await manager.getByRole('button', { name: '删除', exact: true }).click();
+    await page.getByRole('button', { name: '确认永久删除', exact: true }).click();
+    await expect(page.getByRole('button', { name: '打开目录 文件管理测试', exact: true })).toHaveCount(0);
+    await eventually(async () => (await api('/status')).documents === documentCount);
+  }
   await page.getByRole('button', { name: '在此目录搜索', exact: true }).click();
   await expect(page.getByRole('checkbox', { name: '包含子目录', exact: true })).not.toBeChecked();
   await page.getByRole('textbox', { name: '搜索内容' }).fill('青竹星河');
@@ -430,6 +491,7 @@ try {
           'authenticated browser connection',
           'directory creation',
           'directory browsing and document viewer',
+          ...(containerImage ? ['file download and read-only mutation rejection'] : ['create, edit, rename, upload, copy, move, download and delete original files']),
           'current-directory search in all three modes',
           'recursive directory scope and sibling exclusion',
           'directory-scoped RAG and saved conversation scope',

@@ -245,8 +245,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/roots/{id}/scan", post(scan))
         .route("/api/roots/{id}/entries", get(directory_entries))
-        .route("/api/roots/{id}/operations", post(crate::file_manager::operate))
-        .route("/api/roots/{id}/archive", post(crate::file_manager::archive))
+        .route(
+            "/api/roots/{id}/operations",
+            post(crate::file_manager::operate),
+        )
+        .route(
+            "/api/roots/{id}/archive",
+            post(crate::file_manager::archive),
+        )
         .route(
             "/api/roots/{id}/file",
             get(crate::file_manager::download).put(crate::file_manager::upload),

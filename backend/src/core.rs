@@ -551,7 +551,10 @@ impl Engine {
         }
     }
 
-    pub(crate) fn with_file_operation<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn with_file_operation<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let _mutation = lock(&self.mutation)?;
         operation()
     }

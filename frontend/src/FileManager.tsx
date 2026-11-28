@@ -256,7 +256,7 @@ export default function FileManager(props: Props) {
         throw new Error('请选择需要操作的文件');
       }
       const failures = report.items.filter((item) => item.error);
-      if (failures.length === report.items.length && failures.length) {
+      if (failures.length === report.items.length && failures.length && dialog !== 'delete' && !destinationDialog) {
         await finish(report, '操作完成', false);
         setDialogError(failures.map((item) => item.path + '：' + item.error).join('\n'));
       } else {
