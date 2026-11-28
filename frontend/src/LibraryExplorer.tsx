@@ -9,9 +9,10 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
-import type { DirectoryEntries, DirectoryScope, DocumentReference, SourceRoot } from './types';
+import type { DirectoryEntries, DirectoryScope, DocumentReference, FileClipboard, SourceRoot } from './types';
 import { api, errorText } from './api';
 import { Button, EmptyState, FileBadge, PageHeader, formatDate } from './ui';
+import FileManager from './FileManager';
 
 function formatSize(size: number | null) {
   if (size == null) return '';
@@ -22,6 +23,10 @@ function formatSize(size: number | null) {
 
 export default function LibraryExplorer({
   root,
+  roots,
+  clipboard,
+  onClipboard,
+  onFilesChanged,
   path,
   onNavigate,
   onBack,
@@ -30,6 +35,10 @@ export default function LibraryExplorer({
   onDocument,
 }: {
   root: SourceRoot;
+  roots: SourceRoot[];
+  clipboard: FileClipboard | null;
+  onClipboard: (value: FileClipboard | null) => void;
+  onFilesChanged: () => Promise<void>;
   path: string;
   onNavigate: (path: string) => void;
   onBack: () => void;
@@ -37,6 +46,8 @@ export default function LibraryExplorer({
   onChat: (directory: DirectoryScope) => void;
   onDocument: (document: DocumentReference) => void;
 }) {
+  const [selection, setSelection] = useState<string[]>([]);
+  const [managing, setManaging] = useState(false);
   const [listing, setListing] = useState<DirectoryEntries | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -77,22 +88,23 @@ export default function LibraryExplorer({
     void load(0);
     return () => controller.current?.abort();
   }, [root.id, path, refreshKey]);
+  useEffect(() => setSelection([]), [root.id, path]);
   const segments = path.split('/').filter(Boolean);
   return (
     <div className="page-scroll">
       <div className="page-content explorer-page">
-        <button className="text-button explorer-back" onClick={onBack}>
+        <button className="text-button explorer-back" onClick={onBack} disabled={managing}>
           <ArrowLeft size={15} />
           返回资料库
         </button>
         <PageHeader
           eyebrow="BROWSE YOUR FILES"
           title="文件目录"
-          description="浏览文件夹，阅读文档，或在当前目录中查找答案。"
+          description="管理文件和文件夹，阅读文档，或在当前目录中查找答案。"
         />
         <div className="explorer-toolbar">
           <nav className="directory-breadcrumbs" aria-label="目录路径">
-            <button onClick={() => onNavigate('')} aria-current={!path ? 'location' : undefined}>
+            <button disabled={managing} onClick={() => onNavigate('')} aria-current={!path ? 'location' : undefined}>
               <FolderOpen size={16} />
               {root.name}
             </button>
@@ -100,6 +112,7 @@ export default function LibraryExplorer({
               <span key={segments.slice(0, index + 1).join('/')}>
                 <ChevronRight size={13} />
                 <button
+                  disabled={managing}
                   onClick={() => onNavigate(segments.slice(0, index + 1).join('/'))}
                   aria-current={index === segments.length - 1 ? 'location' : undefined}
                 >
@@ -110,7 +123,7 @@ export default function LibraryExplorer({
           </nav>
           <Button
             variant="secondary"
-            disabled={busy}
+            disabled={busy || managing}
             onClick={() => setRefreshKey((value) => value + 1)}
             aria-label="刷新目录"
           >
@@ -123,11 +136,11 @@ export default function LibraryExplorer({
             <FolderOpen size={15} />
             当前目录
           </span>
-          <Button variant="secondary" disabled={!current || busy} onClick={() => onSearch(scope)}>
+          <Button variant="secondary" disabled={!current || busy || managing} onClick={() => onSearch(scope)}>
             <Search size={15} />
             在此目录搜索
           </Button>
-          <Button disabled={!current || busy} onClick={() => onChat(scope)}>
+          <Button disabled={!current || busy || managing} onClick={() => onChat(scope)}>
             <MessageSquare size={15} />
             在此目录对话
           </Button>
@@ -135,6 +148,7 @@ export default function LibraryExplorer({
         {path && (
           <button
             className="text-button explorer-parent"
+            disabled={managing}
             onClick={() => onNavigate(current?.parent ?? segments.slice(0, -1).join('/'))}
           >
             <ArrowLeft size={14} />
@@ -157,16 +171,43 @@ export default function LibraryExplorer({
         )}
         {current && (
           <>
+            <FileManager
+              root={root}
+              roots={roots}
+              path={path}
+              entries={current.entries}
+              selection={selection}
+              onSelection={setSelection}
+              clipboard={clipboard}
+              onClipboard={onClipboard}
+              disabled={busy}
+              onBusy={setManaging}
+              onChanged={async () => {
+                setSelection([]);
+                setRefreshKey((value) => value + 1);
+                await onFilesChanged();
+              }}
+            />
             <div className="explorer-summary" role="status">
               已显示 {current.entries.length.toLocaleString()} / {current.total.toLocaleString()} 项
             </div>
             {current.entries.length ? (
               <div className="explorer-list" role="list" aria-label="目录内容">
                 {current.entries.map((entry) => (
-                  <div className={`explorer-entry ${entry.kind}`} role="listitem" key={entry.path}>
+                  <div className={`explorer-entry ${entry.kind}${selection.includes(entry.path) ? ' selected' : ''}`} role="listitem" key={entry.path}>
+                    <input
+                      type="checkbox"
+                      className="file-selection"
+                      aria-label={`选择 ${entry.name}`}
+                      checked={selection.includes(entry.path)}
+                      disabled={managing}
+                      onChange={(event) => setSelection((previous) => event.target.checked
+                        ? [...previous, entry.path]
+                        : previous.filter((item) => item !== entry.path))}
+                    />
                     <button
                       className="explorer-entry-main"
-                      disabled={entry.kind === 'file' && !entry.document_id}
+                      disabled={managing || (entry.kind === 'file' && !entry.document_id)}
                       aria-label={`${entry.kind === 'directory' ? '打开目录' : '查看文档'} ${entry.name}`}
                       onClick={() => {
                         if (entry.kind === 'directory') onNavigate(entry.path);
@@ -219,6 +260,7 @@ export default function LibraryExplorer({
                 <Button
                   variant="secondary"
                   busy={busy}
+                  disabled={managing}
                   onClick={() => void load(current.next_offset!)}
                 >
                   加载更多

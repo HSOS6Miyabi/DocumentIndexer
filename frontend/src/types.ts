@@ -199,3 +199,13 @@ export const emptyStatus: Status = {
   indexing: false,
   last_error: null,
 };
+
+export interface FileClipboard {
+  root_id: string;
+  paths: string[];
+  move: boolean;
+}
+export interface FileOperationReport {
+  items: { path: string; error: string | null }[];
+  index_errors: string[];
+}

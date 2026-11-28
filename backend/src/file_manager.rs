@@ -41,6 +41,7 @@ pub(crate) enum Operation {
         destination_root: String,
         directory: String,
         move_files: bool,
+        name: Option<String>,
     },
     Delete {
         paths: Vec<String>,
@@ -308,8 +309,16 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 }
                 protect_registered_roots(engine, &source)?;
                 validate_tree(engine, &source)?;
-                if fs::canonicalize(&target).ok().as_ref() != Some(&source) {
-                    absent(&target)?;
+                match fs::symlink_metadata(&target) {
+                    Ok(metadata) => {
+                        ensure!(
+                            ordinary(&metadata)
+                                && fs::canonicalize(&target)? == source,
+                            "目标已存在"
+                        );
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
                 report.changed.extend([source.clone(), target.clone()]);
                 fs::rename(source, target)?;
@@ -322,13 +331,19 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
             destination_root,
             directory: parent,
             move_files,
+            name,
         } => {
             ensure!(!paths.is_empty(), "请选择需要操作的文件");
+            ensure!(name.is_none() || paths.len() == 1, "只能为单个文件指定名称");
             let parent = directory(engine, &destination_root, &parent)?;
             for path in paths {
                 let result = (|| -> Result<()> {
                     let source = selected(engine, id, &path)?;
-                    let target = parent.join(source.file_name().context("文件名称无效")?);
+                    let filename = match &name {
+                        Some(name) => name.as_str(),
+                        None => source.file_name().and_then(|name| name.to_str()).context("文件名称无效")?,
+                    };
+                    let target = destination(&parent, filename)?;
                     absent(&target)?;
                     report.changed.extend([source.clone(), target.clone()]);
                     transfer(engine, &source, &target, move_files)
@@ -592,13 +607,23 @@ fn format_path(parent: &str, name: &str) -> String {
     }
 }
 
-fn zip_directory(engine: &Engine, path: &FsPath) -> Result<(Temporary, File)> {
-    validate_tree(engine, path)?;
+fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
+    use std::collections::HashSet;
+    ensure!(!paths.is_empty(), "请选择文件或目录");
+    let mut names = HashSet::new();
+    for path in paths {
+        validate_tree(engine, path)?;
+        ensure!(
+            names.insert(path.file_name().context("文件名称无效")?),
+            "下载的文件名称重复"
+        );
+    }
     let (temporary, file) = Temporary::create(engine.data_directory())?;
     let mut archive = ZipWriter::new(file);
     let options = SimpleFileOptions::default().large_file(true);
-    let parent = path.parent().context("没有上级目录")?;
-    for entry in WalkDir::new(path).follow_links(false) {
+    for path in paths {
+        let parent = path.parent().context("没有上级目录")?;
+        for entry in WalkDir::new(path).follow_links(false) {
         let entry = entry?;
         let metadata = fs::symlink_metadata(entry.path())?;
         ensure!(ordinary(&metadata), "目录包含特殊文件");
@@ -619,6 +644,7 @@ fn zip_directory(engine: &Engine, path: &FsPath) -> Result<(Temporary, File)> {
             archive.start_file(name, options)?;
             io::copy(&mut File::open(entry.path())?, &mut archive)?;
         }
+    }
     }
     let file = archive.finish()?;
     drop(file);
@@ -651,7 +677,7 @@ pub(crate) async fn download(
                 .and_then(|name| name.to_str())
                 .context("文件名称无效")?;
             let (file, temporary, name) = if path.is_dir() {
-                let (temporary, file) = zip_directory(&state.engine, &path)?;
+                let (temporary, file) = zip_paths(&state.engine, &[path.clone()])?;
                 (file, Some(temporary), format!("{name}.zip"))
             } else {
                 (File::open(&path)?, None, name.to_owned())
@@ -661,6 +687,31 @@ pub(crate) async fn download(
         })
     })
     .await?;
+    Ok(download_response(file, temporary, &name, length))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ArchiveRequest {
+    paths: Vec<String>,
+}
+
+pub(crate) async fn archive(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<ArchiveRequest>,
+) -> ApiResult<Response> {
+    let (temporary, file, length) = blocking(move || {
+        state.engine.with_file_operation(|| {
+            let paths = request.paths.iter().map(|path| selected(&state.engine, &id, path)).collect::<Result<Vec<_>>>()?;
+            let (temporary, file) = zip_paths(&state.engine, &paths)?;
+            let length = file.metadata()?.len();
+            Ok((temporary, file, length))
+        })
+    }).await?;
+    Ok(download_response(file, Some(temporary), "files.zip", length))
+}
+
+fn download_response(file: File, temporary: Option<Temporary>, name: &str, length: u64) -> Response {
     let file = tokio::fs::File::from_std(file);
     let stream = stream::try_unfold((file, temporary), |(mut file, temporary)| async move {
         let mut bytes = vec![0; 64 * 1024];
@@ -673,13 +724,13 @@ pub(crate) async fn download(
         bytes.truncate(read);
         Ok(Some((bytes, (file, temporary))))
     });
-    Ok((
+    (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-            (header::CONTENT_DISPOSITION, attachment(&name)),
+            (header::CONTENT_DISPOSITION, attachment(name)),
             (header::CONTENT_LENGTH, length.to_string()),
         ],
         Body::from_stream(stream),
     )
-        .into_response())
+        .into_response()
 }

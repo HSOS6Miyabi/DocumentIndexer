@@ -25,6 +25,7 @@ import type {
   AppConfig,
   Conversation,
   DirectoryScope,
+  FileClipboard,
   IndexJob,
   PreviewTarget,
   SourceRoot,
@@ -53,6 +54,7 @@ export default function App() {
   const [searchOpened, setSearchOpened] = useState(false);
   const [config, setConfig] = useState<AppConfig>(emptyConfig);
   const [status, setStatus] = useState<Status>(emptyStatus);
+  const [fileClipboard, setFileClipboard] = useState<FileClipboard | null>(null);
   const [roots, setRoots] = useState<SourceRoot[]>([]);
   const [jobs, setJobs] = useState<IndexJob[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -424,6 +426,10 @@ export default function App() {
               (browsingRoot && directoryLocation ? (
                 <LibraryExplorer
                   root={browsingRoot}
+                  roots={roots}
+                  clipboard={fileClipboard}
+                  onClipboard={setFileClipboard}
+                  onFilesChanged={() => refresh()}
                   path={directoryLocation.path}
                   onNavigate={(path) => setDirectoryLocation({ rootId: browsingRoot.id, path })}
                   onBack={() => navigate('library')}
