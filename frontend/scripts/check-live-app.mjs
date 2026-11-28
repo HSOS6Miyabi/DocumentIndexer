@@ -648,12 +648,14 @@ try {
     await api('/config', next, 'PUT');
     const ocrRoot = await api('/roots', { path: containerImage ? '/ocr-documents' : ocrFolder, name: 'OCR 文档测试', watch: false });
     await eventually(async () => (await api('/roots')).find((root) => root.id === ocrRoot.id)?.file_count === 2, 120000);
-    const query = { query: 'OCR SAMPLE ALPHA', mode: 'keyword', root_ids: [ocrRoot.id], top_k: 10 };
+    const query = { query: 'ALPHA', mode: 'keyword', root_ids: [ocrRoot.id], top_k: 10 };
     await eventually(async () => (await api('/search', query)).results.length === 2, 120000);
     next.indexing.ocr.enabled = false;
     await api('/config', next, 'PUT');
     await eventually(async () => (await api('/roots')).find((root) => root.id === ocrRoot.id)?.file_count === 1, 120000);
     await eventually(async () => (await api('/search', query)).results.length === 0, 120000);
+    const original = { ...query, query: 'Original PDF text page' };
+    assert.equal((await api('/search', original)).results.length, 1);
   }
   assert.deepEqual(pageErrors, []);
   console.log(
