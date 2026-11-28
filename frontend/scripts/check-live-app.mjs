@@ -148,6 +148,8 @@ async function startBackend() {
         'DOCUMENT_INDEXER_TOKEN',
         '-e',
         'RUST_LOG',
+        '-e',
+        'DOCUMENT_INDEXER_OFFICE_RENDERER',
         '--mount',
         `type=volume,source=${volumeName},target=/home/indexer/data`,
         '--mount',
@@ -547,6 +549,7 @@ try {
   await page.getByRole('navigation').getByRole('button', { name: '资料库', exact: true }).click();
   await page.getByRole('button', { name: '浏览目录 Office 文档测试', exact: true }).click();
   const previewCapabilities = await api('/preview/capabilities');
+  assert.equal(previewCapabilities.office_layout, !!process.env.DOCUMENT_INDEXER_OFFICE_RENDERER, 'Configured renderer availability');
   for (const name of officeFixtures) {
     console.log('Previewing Office fixture:', name);
     const responsePromise = page.waitForResponse((response) => {
@@ -592,9 +595,16 @@ try {
     }
     await page.screenshot({ path: join(screenshots, 'office-' + name + '.png'), fullPage: true });
     if (previewCapabilities.office_layout) {
+      console.log('Rendering Office layout:', name);
       await viewer.getByRole('button', { name: '版式预览', exact: true }).click();
-      await expect(viewer.locator('.layout-canvas')).toBeVisible({ timeout: 120000 });
-      await expect(viewer.getByRole('alert')).toHaveCount(0);
+      try {
+        await expect(viewer.locator('.layout-canvas')).toBeVisible({ timeout: 120000 });
+        await expect(viewer.getByRole('alert')).toHaveCount(0);
+      } catch (error) {
+        console.error('Office layout failed:', name, await viewer.innerText().catch(() => ''), logs);
+        await page.screenshot({ path: join(screenshots, 'layout-error-' + name + '.png'), fullPage: true }).catch(() => {});
+        throw error;
+      }
       await page.screenshot({ path: join(screenshots, 'layout-' + name + '.png'), fullPage: true });
       await viewer.getByRole('button', { name: '结构化预览', exact: true }).click();
     }

@@ -79,6 +79,23 @@ impl AppState {
         }))
     }
 
+    pub fn start_layout_maintenance(self: &Arc<Self>) {
+        let state = Arc::downgrade(self);
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                let Some(state) = state.upgrade() else {
+                    break;
+                };
+                state.layout_preview.prune_idle();
+            }
+        });
+    }
+
     pub fn start_embedding_worker(self: &Arc<Self>) {
         let state = self.clone();
         let mut changes = state.config.embedding_changes();
@@ -475,8 +492,12 @@ async fn delete_root(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let engine = state.engine.clone();
-    blocking(move || engine.remove_root(&id)).await?;
+    blocking(move || {
+        state.engine.remove_root(&id)?;
+        state.layout_preview.invalidate_root(&id);
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]

@@ -135,6 +135,7 @@ async fn main() -> Result<()> {
             allowed_origin.dedup();
             let state = AppState::open(&data_dir, token, allowed_host, allowed_origin)?;
             state.start_embedding_worker();
+            state.start_layout_maintenance();
             let browser_ip = if address.ip().is_unspecified() {
                 "127.0.0.1".to_string()
             } else if address.is_ipv6() {

@@ -123,11 +123,17 @@ async fn pdf_layout_authentication_ranges_revisions_and_library_removal() {
             .0,
         416
     );
-    assert_eq!(request(&state, "DELETE", &pdf, true, None).await.0, 204);
     let (_, _, again) = request(&state, "POST", &url, true, None).await;
+    let again: Value = serde_json::from_slice(&again).unwrap();
+    assert_ne!(again["id"], ticket["id"]);
+    assert_eq!(again["revision"], ticket["revision"]);
+    let second_pdf = format!("/api/layout/{}", again["id"].as_str().unwrap());
+    assert_eq!(request(&state, "DELETE", &pdf, true, None).await.0, 204);
+    assert_eq!(request(&state, "DELETE", &pdf, true, None).await.0, 204);
+    assert_eq!(request(&state, "GET", &pdf, true, None).await.0, 410);
     assert_eq!(
-        serde_json::from_slice::<Value>(&again).unwrap()["id"],
-        ticket["id"]
+        request(&state, "GET", &second_pdf, true, None).await.0,
+        200
     );
 
     fs::write(
@@ -153,6 +159,21 @@ async fn pdf_layout_authentication_ranges_revisions_and_library_removal() {
         .0,
         400
     );
-    state.engine.remove_root(&root.id).unwrap();
-    assert_eq!(request(&state, "GET", &pdf, true, None).await.0, 410);
+    let root_url = format!("/api/roots/{}", root.id);
+    assert_eq!(
+        request(&state, "DELETE", &root_url, true, None).await.0,
+        204
+    );
+    assert_eq!(
+        request(&state, "GET", &second_pdf, true, None).await.0,
+        410
+    );
+    state
+        .engine
+        .add_root(library.to_str().unwrap(), None, false)
+        .unwrap();
+    assert_eq!(
+        request(&state, "GET", &second_pdf, true, None).await.0,
+        410
+    );
 }

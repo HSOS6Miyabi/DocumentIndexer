@@ -57,6 +57,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends acl libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk
           echo "DOCUMENT_INDEXER_OFFICE_RENDERER=/usr/bin/soffice" >> "$GITHUB_ENV"
+      - name: Install Windows Office renderer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $renderer = Join-Path $env:ProgramFiles 'LibreOffice\program\soffice.com'
+          if (!(Test-Path -LiteralPath $renderer)) {
+            choco install libreoffice-fresh --yes --no-progress --limit-output
+            if ($LASTEXITCODE -notin @(0, 3010, 1641)) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path -LiteralPath $renderer)) { throw 'LibreOffice installation did not provide soffice.com' }
+          "DOCUMENT_INDEXER_OFFICE_RENDERER=$renderer" >> $env:GITHUB_ENV
+      - name: Install macOS Office renderer
+        if: runner.os == 'macOS'
+        run: |
+          if [ ! -x /Applications/LibreOffice.app/Contents/MacOS/soffice ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask libreoffice
+          fi
+          test -x /Applications/LibreOffice.app/Contents/MacOS/soffice
+          echo "DOCUMENT_INDEXER_OFFICE_RENDERER=/Applications/LibreOffice.app/Contents/MacOS/soffice" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
       - name: Install browser for application test
@@ -110,8 +129,12 @@ jobs:
           if-no-files-found: ignore
 
   container:
-    name: Container / Docker
+    name: Container / Docker (renderer=${{ matrix.renderer }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        renderer: [0, 1]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v4
@@ -121,10 +144,13 @@ jobs:
           context: .
           file: Dockerfile
           tags: document-indexer:test
+          build-args: INSTALL_OFFICE_RENDERER=${{ matrix.renderer }}
           load: true
           push: false
-          cache-from: type=gha,scope=document-indexer-container
-          cache-to: type=gha,mode=max,scope=document-indexer-container
+          cache-from: |
+            type=gha,scope=document-indexer-container-${{ matrix.renderer }}
+            type=gha,scope=document-indexer-container
+          cache-to: type=gha,mode=max,scope=document-indexer-container-${{ matrix.renderer }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -139,11 +165,12 @@ jobs:
         working-directory: frontend
         env:
           DOCUMENT_INDEXER_CONTAINER_IMAGE: document-indexer:test
+          DOCUMENT_INDEXER_OFFICE_RENDERER: ${{ matrix.renderer == 1 && '/usr/bin/soffice' || '' }}
       - name: Upload container application test results
         uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: live-test-report-container
+          name: live-test-report-container-${{ matrix.renderer }}
           path: |
             frontend/test-results/
             frontend/playwright-report/

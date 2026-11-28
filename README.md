@@ -35,9 +35,9 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 
 | 系统 | 压缩包 |
 | --- | --- |
-| Windows x64 | `document-indexer-0.1.5-windows-x64.zip` |
-| Linux x64 | `document-indexer-0.1.5-linux-x64.tar.gz` |
-| macOS Apple Silicon | `document-indexer-0.1.5-macos-arm64.tar.gz` |
+| Windows x64 | `document-indexer-0.1.6-windows-x64.zip` |
+| Linux x64 | `document-indexer-0.1.6-linux-x64.tar.gz` |
+| macOS Apple Silicon | `document-indexer-0.1.6-macos-arm64.tar.gz` |
 
 解压后即可运行其中的可执行文件。Linux 发布包在 Ubuntu 24.04 构建；容器镜像在 Debian Bookworm 构建。发布页面同时提供 `SHA256SUMS.txt`，可用于核对下载文件。
 
@@ -170,7 +170,7 @@ $env:DOCUMENT_INDEXER_OFFICE_RENDERER = 'C:\Program Files\LibreOffice\program\so
 
 macOS 使用 `/Applications/LibreOffice.app/Contents/MacOS/soffice`。Docker 可使用 `--build-arg INSTALL_OFFICE_RENDERER=1` 构建带转换程序的镜像，并在运行时传入 `-e DOCUMENT_INDEXER_OFFICE_RENDERER=/usr/bin/soffice`。
 
-版式预览在独立临时目录中使用隔离的 LibreOffice 用户配置，禁用宏、活动内容与自动更新外部链接。管理员应只对可信文档启用转换程序；对于不受信任的文件，建议使用默认原生结构化预览或在操作系统隔离环境中运行转换服务。PDF 输入及转换输出分别限制为 256 MiB，转换任务限制为 90 秒。使用有限容量的临时内存缓存，关闭后缓存可复用，闲置 15 分钟后失效。
+版式预览在独立临时目录中使用隔离的 LibreOffice 用户配置，禁用宏、活动内容与自动更新外部链接。管理员应只对可信文档启用转换程序；对于不受信任的文件，建议使用默认原生结构化预览或在操作系统隔离环境中运行转换服务。PDF 输入及转换输出分别限制为 256 MiB，转换任务限制为 90 秒。使用有限容量的临时内存缓存。每个预览窗口使用独立的访问标识，关闭窗口后立即撤销该标识，其他窗口不受影响。缓存可以复用，后台定期清理闲置超过 15 分钟的内容。停止服务时取消正在执行的版式转换。
 
 ## 文档格式
 

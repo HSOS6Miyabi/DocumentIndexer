@@ -133,10 +133,29 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     return () => {
       disposed = true;
       passwordCallback.current = null;
-      if (task) void task.destroy().catch(() => {});
-      if (session) release(session);
+      const current = session;
+      session = undefined;
+      if (task) {
+        void task.destroy().catch(() => {}).finally(() => { if (current) release(current); });
+      } else if (current) {
+        release(current);
+      }
     };
   }, [url, refresh, attempt]);
+
+  useEffect(() => {
+    if (!ticket) return;
+    const controller = new AbortController();
+    const timer = window.setInterval(() => {
+      void fetch(pdfUrl(ticket), { method: 'HEAD', headers: authHeaders(), signal: controller.signal })
+        .then((response) => {
+          if (!controller.signal.aborted && response.status === 410) {
+            setError('版式预览已失效，请重新读取版式。');
+          }
+        }).catch(() => {});
+    }, 5 * 60 * 1000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [ticket]);
 
   useEffect(() => {
     if (!pdf || !sheet.current) return;

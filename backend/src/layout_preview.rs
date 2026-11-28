@@ -13,7 +13,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{Read, Write},
     path::{Path as FsPath, PathBuf},
@@ -26,6 +26,7 @@ const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_PDF: u64 = 256 * 1024 * 1024;
 const MAX_CACHED: usize = 384 * 1024 * 1024;
 const MAX_SESSIONS: usize = 8;
+const MAX_LEASES: usize = 64;
 const IDLE_LIMIT: Duration = Duration::from_secs(900);
 const CONVERSION_LIMIT: Duration = Duration::from_secs(90);
 
@@ -37,12 +38,30 @@ pub(crate) struct LayoutTicket {
 }
 
 struct Session {
-    ticket: LayoutTicket,
+    revision: String,
     root: String,
     extension: String,
     data: Bytes,
     accessed: Instant,
-    clients: usize,
+    leases: HashMap<String, Instant>,
+}
+
+impl Session {
+    fn issue(&mut self) -> Result<LayoutTicket> {
+        ensure!(
+            self.leases.len() < MAX_LEASES,
+            "此文档已打开过多预览窗口，请关闭其他窗口"
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Instant::now();
+        self.leases.insert(id.clone(), now);
+        self.accessed = now;
+        Ok(LayoutTicket {
+            id,
+            length: self.data.len(),
+            revision: self.revision.clone(),
+        })
+    }
 }
 
 pub(crate) struct LayoutStore {
@@ -65,7 +84,24 @@ impl LayoutStore {
     }
 
     fn prune(sessions: &mut VecDeque<Session>) {
+        for session in sessions.iter_mut() {
+            session
+                .leases
+                .retain(|_, accessed| accessed.elapsed() < IDLE_LIMIT);
+        }
         sessions.retain(|session| session.accessed.elapsed() < IDLE_LIMIT);
+    }
+
+    pub(crate) fn prune_idle(&self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            Self::prune(&mut sessions);
+        }
+    }
+
+    pub(crate) fn invalidate_root(&self, root: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.retain(|session| session.root != root);
+        }
     }
 
     fn find(&self, root: &str, extension: &str, revision: &str) -> Result<Option<LayoutTicket>> {
@@ -75,12 +111,10 @@ impl LayoutStore {
             .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
         Self::prune(&mut sessions);
         if let Some(index) = sessions.iter().position(|s| {
-            s.root == root && s.extension == extension && s.ticket.revision == revision
+            s.root == root && s.extension == extension && s.revision == revision
         }) {
-            let mut session = sessions.remove(index).expect("session index is valid");
-            session.accessed = Instant::now();
-            session.clients = session.clients.saturating_add(1);
-            let ticket = session.ticket.clone();
+            let ticket = sessions[index].issue()?;
+            let session = sessions.remove(index).expect("session index is valid");
             sessions.push_back(session);
             return Ok(Some(ticket));
         }
@@ -109,23 +143,20 @@ impl LayoutStore {
         {
             let index = sessions
                 .iter()
-                .position(|session| session.clients == 0)
+                .position(|session| session.leases.is_empty())
                 .context("版式预览缓存已满，请关闭其他预览窗口")?;
             sessions.remove(index);
         }
-        let ticket = LayoutTicket {
-            id: uuid::Uuid::new_v4().to_string(),
-            length: data.len(),
+        let mut session = Session {
             revision,
-        };
-        sessions.push_back(Session {
-            ticket: ticket.clone(),
             root,
             extension,
             data: Bytes::from(data),
             accessed: Instant::now(),
-            clients: 1,
-        });
+            leases: HashMap::new(),
+        };
+        let ticket = session.issue()?;
+        sessions.push_back(session);
         Ok(ticket)
     }
 
@@ -135,11 +166,15 @@ impl LayoutStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
         Self::prune(&mut sessions);
-        let Some(index) = sessions.iter().position(|s| s.ticket.id == id) else {
+        let Some(index) = sessions.iter().position(|s| s.leases.contains_key(id)) else {
             return Ok(None);
         };
         let mut session = sessions.remove(index).expect("session index is valid");
-        session.accessed = Instant::now();
+        let now = Instant::now();
+        session.accessed = now;
+        if let Some(accessed) = session.leases.get_mut(id) {
+            *accessed = now;
+        }
         let result = (session.root.clone(), session.data.clone());
         sessions.push_back(session);
         Ok(Some(result))
@@ -151,8 +186,8 @@ impl LayoutStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
         Self::prune(&mut sessions);
-        if let Some(session) = sessions.iter_mut().find(|s| s.ticket.id == id) {
-            session.clients = session.clients.saturating_sub(1);
+        if let Some(session) = sessions.iter_mut().find(|s| s.leases.contains_key(id)) {
+            session.leases.remove(id);
             session.accessed = Instant::now();
         }
         Ok(())
@@ -270,7 +305,9 @@ fn convert(
     data_directory: &FsPath,
     extension: &str,
     bytes: &[u8],
+    shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<u8>> {
+    ensure!(!shutdown.is_cancelled(), "服务正在停止");
     let filter = filter(extension).context("此文件格式不支持版式预览")?;
     let temporary = tempfile::Builder::new()
         .prefix("office-layout-")
@@ -280,7 +317,8 @@ fn convert(
     let profile = dir.join("profile");
     fs::create_dir_all(profile.join("user"))?;
     fs::write(profile.join("user/registrymodifications.xcu"), PROFILE)?;
-    let input = dir.join(format!("source.{extension}"));
+    let input_name = format!("source.{extension}");
+    let input = dir.join(&input_name);
     let mut file = File::create_new(&input)?;
     file.write_all(bytes)?;
     drop(file);
@@ -300,8 +338,8 @@ fn convert(
         ])
         .arg(format!("pdf:{filter}"))
         .arg("--outdir")
-        .arg(dir)
-        .arg(&input)
+        .arg(".")
+        .arg(&input_name)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -323,7 +361,18 @@ fn convert(
             command.env(key, value);
         }
     }
-    command.env("TMP", dir).env("TEMP", dir).env("TMPDIR", dir);
+    #[cfg(windows)]
+    let process_directory = reqwest::Url::from_directory_path(dir)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .context("无法构造 LibreOffice 工作目录")?;
+    #[cfg(not(windows))]
+    let process_directory = dir;
+    command
+        .current_dir(&process_directory)
+        .env("TMP", &process_directory)
+        .env("TEMP", &process_directory)
+        .env("TMPDIR", &process_directory);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -340,6 +389,10 @@ fn convert(
     let start = Instant::now();
     let output = dir.join("source.pdf");
     loop {
+        if shutdown.is_cancelled() {
+            terminate(&mut child);
+            bail!("服务正在停止，已取消版式转换");
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 ensure!(status.success(), "LibreOffice 转换失败：{status}");
@@ -431,6 +484,7 @@ async fn prepare(
                 state.engine.data_directory(),
                 &extension,
                 &bytes,
+                &state.shutdown,
             )?
         };
         state
@@ -587,25 +641,75 @@ mod tests {
             b"%PDF-test".to_vec(),
         )?;
         let again = store.find("root", "pdf", "hash")?.unwrap();
-        assert_eq!(first.id, again.id);
+        assert_ne!(first.id, again.id);
+        assert_eq!(first.revision, again.revision);
+        assert_eq!(store.sessions.lock().unwrap().len(), 1);
         assert_eq!(
             store.read(&first.id)?.unwrap().1,
             Bytes::from_static(b"%PDF-test")
         );
         assert!(store.find("other", "pdf", "hash")?.is_none());
         store.release(&first.id)?;
-        store.release(&again.id)?;
-        store.sessions.lock().unwrap()[0].accessed = Instant::now() - IDLE_LIMIT;
+        store.release(&first.id)?;
         assert!(store.read(&first.id)?.is_none());
+        assert!(store.read(&again.id)?.is_some());
+        store.release(&again.id)?;
+        let reopened = store.find("root", "pdf", "hash")?.unwrap();
+        assert_ne!(reopened.id, again.id);
+        store.sessions.lock().unwrap()[0].accessed = Instant::now() - IDLE_LIMIT;
+        store.prune_idle();
+        assert!(store.sessions.lock().unwrap().is_empty());
+        assert!(store.read(&reopened.id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn active_leases_are_independent_and_expire() -> Result<()> {
+        let store = LayoutStore::new();
+        let mut tickets = Vec::new();
+        for i in 0..MAX_SESSIONS {
+            tickets.push(store.insert(
+                "root".into(),
+                "pdf".into(),
+                i.to_string(),
+                b"%PDF-test".to_vec(),
+            )?);
+        }
+        let first = &tickets[0];
+        let another = store.find("root", "pdf", "0")?.unwrap();
+        store.release(&first.id)?;
+        store.release(&first.id)?;
+        assert!(
+            store
+                .insert("root".into(), "pdf".into(), "new".into(), vec![1])
+                .is_err()
+        );
+        store.release(&another.id)?;
+        assert!(
+            store
+                .insert("root".into(), "pdf".into(), "new".into(), vec![1])
+                .is_ok()
+        );
+        assert!(store.read(&tickets[1].id)?.is_some());
+        store.invalidate_root("root");
+        assert!(store.sessions.lock().unwrap().is_empty());
         Ok(())
     }
 
     #[test]
     fn configured_libreoffice_converts_real_office_formats() -> Result<()> {
         let Some(renderer) = LayoutStore::new().renderer else {
+            ensure!(
+                std::env::var_os("DOCUMENT_INDEXER_OFFICE_RENDERER").is_none(),
+                "Configured LibreOffice executable is missing or is not an absolute file path"
+            );
             return Ok(());
         };
         let temporary = tempfile::tempdir()?;
+        let directory = temporary.path().join("中文 版式");
+        fs::create_dir(&directory)?;
+        let directory = directory.canonicalize()?;
+        let shutdown = tokio_util::sync::CancellationToken::new();
         for (extension, bytes) in [
             ("doc", include_bytes!("../test-data/legacy.doc").as_slice()),
             ("xls", include_bytes!("../test-data/legacy.xls").as_slice()),
@@ -623,11 +727,13 @@ mod tests {
                 include_bytes!("../test-data/sample.pptx").as_slice(),
             ),
         ] {
-            let result = convert(&renderer, temporary.path(), extension, bytes)?;
+            let result = convert(&renderer, &directory, extension, bytes, &shutdown)?;
             assert!(is_pdf(&result), "{extension}");
             assert!(result.len() > 500, "{extension}");
         }
-        assert_eq!(fs::read_dir(temporary.path())?.count(), 0);
+        assert_eq!(fs::read_dir(&directory)?.count(), 0);
+        shutdown.cancel();
+        assert!(convert(&renderer, &directory, "doc", b"", &shutdown).is_err());
         Ok(())
     }
 }

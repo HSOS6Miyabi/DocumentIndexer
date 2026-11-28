@@ -192,6 +192,6 @@ ZIP 解压需要新建目标文件夹，拒绝绝对路径、父目录路径、�
 - GET /api/preview/capabilities：返回 pdf、office_layout 和 max_file_size_mb。
 - POST /api/roots/{id}/layout?path=... 或 POST /api/documents/{id}/layout：准备 PDF 或转换 Office 文件，返回 id、length、revision。
 - GET /api/layout/{id}：读取经过认证的 PDF 内容，支持单一 HTTP Range（bytes=start-end、bytes=start-、bytes=-suffix），越界返回 416。
-- DELETE /api/layout/{id}：释放该预览的客户端引用。
+- DELETE /api/layout/{id}：撤销当前窗口的预览标识。重复调用不影响其他窗口，已撤销的标识返回 410。
 
-PDF 原始内容或版式转换结果保存在有限容量的内存缓存中。资料库移除后不可读取相关预览。缓存最多 8 项、384 MiB，闲置 15 分钟后失效。转换任务并发数为 1，单个任务最多 90 秒。管理员通过 DOCUMENT_INDEXER_OFFICE_RENDERER 配置可选转换程序，客户端不能修改其路径。
+PDF 原始内容或版式转换结果保存在有限容量的内存缓存中。资料库移除后不可读取相关预览。缓存最多 8 项、384 MiB，每个缓存项最多 64 个独立预览标识。后台每 30 秒清理闲置超过 15 分钟的缓存及标识。转换任务并发数为 1，单个任务最多 90 秒。管理员通过 DOCUMENT_INDEXER_OFFICE_RENDERER 配置可选转换程序，客户端不能修改其路径。
