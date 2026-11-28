@@ -1261,8 +1261,8 @@ test('file manager handles cross-library selection, directory upload, replacemen
   await page.getByLabel('选择上传文件夹', { exact: true }).setInputFiles(folder);
   await expect.poll(() => uploads.at(-1)?.path).toBe('项目/upload-folder/nested/sample.txt');
   expect(uploads.at(-1)?.replace).toBe('false');
-  expect(operations).toContainEqual({ action: 'create', directory: '项目', name: 'upload-folder', folder: true });
-  expect(operations).toContainEqual({ action: 'create', directory: '项目/upload-folder', name: 'nested', folder: true });
+  expect(operations).toContainEqual({ action: 'create', directory: '项目', name: 'upload-folder', folder: true, exist_ok: true });
+  expect(operations).toContainEqual({ action: 'create', directory: '项目/upload-folder', name: 'nested', folder: true, exist_ok: true });
   await expect(manager.getByRole('button', { name: '新建文件', exact: true })).toBeEnabled();
 
   await manager.getByRole('checkbox', { name: /选择已显示的文件/ }).check();

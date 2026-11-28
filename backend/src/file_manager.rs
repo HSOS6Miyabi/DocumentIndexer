@@ -31,6 +31,8 @@ pub(crate) enum Operation {
         directory: String,
         name: String,
         folder: bool,
+        #[serde(default)]
+        exist_ok: bool,
     },
     Rename {
         path: String,
@@ -507,9 +509,20 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
             directory: parent,
             name,
             folder,
+            exist_ok,
         } => {
             let result = (|| -> Result<()> {
                 let target = destination(&directory(engine, id, &parent)?, &name)?;
+                if folder && exist_ok {
+                    match fs::create_dir(&target) {
+                        Ok(()) => report.changed.push(target),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            directory(engine, id, &format_path(&parent, &name))?;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                    return Ok(());
+                }
                 absent(&target)?;
                 report.changed.push(target.clone());
                 if folder {
@@ -952,11 +965,11 @@ fn load_text(path: &FsPath) -> Result<TextDocument> {
     ensure!(bytes.len() <= TEXT_LIMIT, "文本编辑器支持最大 2 MiB 的文件");
     let revision = blake3::hash(&bytes).to_hex().to_string();
     let (content, encoding) = if let Some(bytes) = bytes.strip_prefix(&[0xff, 0xfe]) {
-        let (text, _, invalid) = encoding_rs::UTF_16LE.decode(bytes);
+        let (text, invalid) = encoding_rs::UTF_16LE.decode_without_bom_handling(bytes);
         ensure!(!invalid, "UTF-16LE 文本无效");
         (text.into_owned(), "UTF-16LE")
     } else if let Some(bytes) = bytes.strip_prefix(&[0xfe, 0xff]) {
-        let (text, _, invalid) = encoding_rs::UTF_16BE.decode(bytes);
+        let (text, invalid) = encoding_rs::UTF_16BE.decode_without_bom_handling(bytes);
         ensure!(!invalid, "UTF-16BE 文本无效");
         (text.into_owned(), "UTF-16BE")
     } else if let Some(bytes) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
@@ -1020,17 +1033,65 @@ impl Drop for Temporary {
     }
 }
 
-fn replace_file(path: &FsPath, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        ordinary(&metadata) && metadata.is_file() && !metadata.permissions().readonly(),
-        "文件不可写"
-    );
+struct ReplacementVersion {
+    identity: same_file::Handle,
+    hash: blake3::Hash,
+}
+
+impl ReplacementVersion {
+    fn capture(path: &FsPath) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            ordinary(&metadata) && metadata.is_file() && !metadata.permissions().readonly(),
+            "文件不可写"
+        );
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let before = file.metadata()?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader((&mut file).take(before.len().saturating_add(1)))?;
+        let after = file.metadata()?;
+        let identity = same_file::Handle::from_file(file)?;
+        let current = fs::symlink_metadata(path)?;
+        ensure!(
+            ordinary(&current)
+                && current.is_file()
+                && identity == same_file::Handle::from_path(path)?
+                && hash.count() == before.len()
+                && before.len() == after.len()
+                && after.len() == current.len()
+                && before.modified()? == after.modified()?
+                && after.modified()? == current.modified()?,
+            "文件正在修改，请稍后重试"
+        );
+        Ok(Self {
+            identity,
+            hash: hash.finalize(),
+        })
+    }
+
+    fn verify(&self, path: &FsPath) -> Result<()> {
+        let current = Self::capture(path)?;
+        ensure!(
+            self.identity == current.identity && self.hash == current.hash,
+            "文件已发生变化，请重新打开后再修改"
+        );
+        Ok(())
+    }
+}
+
+fn replace_file(
+    path: &FsPath,
+    expected: ReplacementVersion,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     let (temporary, mut file) = Temporary::create(path.parent().context("没有上级目录")?)?;
     write(&mut file)?;
     file.sync_all()?;
+    expected.verify(path)?;
+    let metadata = fs::symlink_metadata(path)?;
     file.set_permissions(metadata.permissions())?;
     drop(file);
+    drop(expected);
     fs::rename(&temporary.0, path)?;
     Ok(())
 }
@@ -1046,8 +1107,13 @@ pub(crate) async fn write_text(
                 let mut report = Report::default();
                 let result = (|| -> Result<()> {
                     ensure!(
-                        request.content.len() <= TEXT_LIMIT,
-                        "文本编辑器支持最大 2 MiB 的文件"
+                        request.content.len() <= TEXT_LIMIT * 2,
+                        "文本内容超过编辑器处理限制"
+                    );
+                    ensure!(
+                        !request.content.chars().any(|character| character.is_control()
+                            && !matches!(character, '\n' | '\r' | '\t')),
+                        "文本包含不支持的控制字符"
                     );
                     let path = selected(&state.engine, &id, &request.path)?;
                     let current = load_text(&path)?;
@@ -1086,11 +1152,20 @@ pub(crate) async fn write_text(
                         _ => text.into_bytes(),
                     };
                     ensure!(bytes.len() <= TEXT_LIMIT, "保存后的文本超过 2 MiB");
-                    report.changed.push(path.clone());
-                    replace_file(&path, |file| {
+                    let expected = ReplacementVersion::capture(&path)?;
+                    ensure!(
+                        expected.hash.to_hex().as_str() == request.revision,
+                        "文件已发生变化，请重新打开后再保存"
+                    );
+                    if blake3::hash(&bytes) == expected.hash {
+                        return Ok(());
+                    }
+                    replace_file(&path, expected, |file| {
                         file.write_all(&bytes)?;
                         Ok(())
-                    })
+                    })?;
+                    report.changed.push(path);
+                    Ok(())
                 })();
                 report.record(request.path, result);
                 Ok(report)
@@ -1118,19 +1193,20 @@ pub(crate) async fn upload(
     let check_parent = parent.clone();
     let check_name = name.clone();
     let replace = request.replace;
-    let (temporary, file, access) = blocking(move || {
+    let (temporary, file, access, expected) = blocking(move || {
         engine.with_file_operation(|| {
             let target = destination(&directory(&engine, &check_id, &check_parent)?, &check_name)?;
-            if replace {
+            let expected = if replace {
                 let existing =
                     selected(&engine, &check_id, &format_path(&check_parent, &check_name))?;
-                ensure!(existing.is_file(), "只能替换普通文件");
+                Some(ReplacementVersion::capture(&existing)?)
             } else {
                 absent(&target)?;
-            }
+                None
+            };
             let access = engine.root_access_token(&check_id)?;
             let (temporary, file) = Temporary::create(engine.data_directory())?;
-            Ok((temporary, file, access))
+            Ok((temporary, file, access, expected))
         })
     })
     .await?;
@@ -1152,18 +1228,19 @@ pub(crate) async fn upload(
                         "资料库已移除，请重新上传文件"
                     );
                     let target = destination(&directory(&state.engine, &id, &parent)?, &name)?;
-                    if replace {
+                    if let Some(expected) = expected {
                         let target = selected(&state.engine, &id, &request.path)?;
-                        report.changed.push(target.clone());
-                        replace_file(&target, |output| {
+                        replace_file(&target, expected, |output| {
                             io::copy(&mut File::open(&temporary.0)?, output)?;
                             Ok(())
-                        })
+                        })?;
+                        report.changed.push(target);
                     } else {
                         absent(&target)?;
-                        report.changed.push(target.clone());
-                        copy_file(&temporary.0, &target)
+                        copy_file(&temporary.0, &target)?;
+                        report.changed.push(target);
                     }
+                    Ok(())
                 })();
                 report.record(request.path, result);
                 Ok(report)

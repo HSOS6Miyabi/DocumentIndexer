@@ -35,9 +35,9 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 
 | 系统 | 压缩包 |
 | --- | --- |
-| Windows x64 | `document-indexer-0.1.7-windows-x64.zip` |
-| Linux x64 | `document-indexer-0.1.7-linux-x64.tar.gz` |
-| macOS Apple Silicon | `document-indexer-0.1.7-macos-arm64.tar.gz` |
+| Windows x64 | `document-indexer-0.1.8-windows-x64.zip` |
+| Linux x64 | `document-indexer-0.1.8-linux-x64.tar.gz` |
+| macOS Apple Silicon | `document-indexer-0.1.8-macos-arm64.tar.gz` |
 
 解压后即可运行其中的可执行文件。Linux 发布包在 Ubuntu 24.04 构建；容器镜像在 Debian Bookworm 构建。发布页面同时提供 `SHA256SUMS.txt`，可用于核对下载文件。
 
@@ -137,7 +137,7 @@ Embedding 的接口、模型或影响向量的参数发生变化时，程序会�
 
 回收站保存在应用数据目录中，支持批量恢复到原位置或当前目录、永久清除。文件属性页面显示时间、大小、所有者及链接信息，并可修改只读状态、Unix 权限和操作系统访问控制列表。Linux 使用 `getfacl` 和 `setfacl`（安装 `acl` 软件包）；macOS 使用系统 ACL 工具，Windows 使用原生 DACL API。支持在资料库内创建符号链接和硬链接；复制、移动、重命名和删除符号链接时不访问其目标，符号链接不会加入索引。
 
-Docker 默认只读文档挂载适合检索与下载。如需管理文件，请将要管理的目录以可写方式挂载，并确保容器运行用户具有相应文件系统权限。普通上传与复制不会覆盖同名文件；文件夹上传保留浏览器选取文件的相对路径，空目录可以使用新建文件夹功能创建。ZIP 解压到新目录，拒绝路径越界、符号链接和特殊文件，最多 100000 个条目、8 GiB 解压数据。
+Docker 默认只读文档挂载适合检索与下载。如需管理文件，请将要管理的目录以可写方式挂载，并确保容器运行用户具有相应文件系统权限。普通上传与复制不会覆盖同名文件；文件夹上传保留浏览器选取文件的相对路径，并可使用已经存在的普通目录继续上传，空目录可以使用新建文件夹功能创建。显式替换文件时检查上传期间目标文件的标识和内容是否发生变化。ZIP 解压到新目录，拒绝路径越界、符号链接和特殊文件，最多 100000 个条目、8 GiB 解压数据。
 
 ## Office 文档预览
 
@@ -183,7 +183,7 @@ macOS 使用 `/Applications/LibreOffice.app/Contents/MacOS/soffice`。Docker 可
 | 办公文档 | DOC、DOT、DOCX、DOCM、DOTX、DOTM、PPT、PPS、POT、PPTX、PPTM、PPSX、PPSM、POTX、POTM、ODT、ODP |
 | 表格 | XLS、XLT、XLSX、XLSM、XLTX、XLTM、XLAM、XLSB、ODS，保留工作表名称 |
 
-Office Word 和 PowerPoint 文档使用 Office Oxide 解析（包括旧版二进制格式），Excel 和 ODS 使用 Calamine。文本编码支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。扫描 PDF 与图片需要先经过 OCR；当前程序直接索引可提取的文本。文件解析失败、没有文本或超过大小限制时，资料库会显示处理结果。
+Office Word 和 PowerPoint 文档使用 Office Oxide 解析（包括旧版二进制格式），Excel 和 ODS 使用 Calamine。文本编码支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。扫描 PDF 与图片需要先经过 OCR；当前程序直接索引可提取的文本。文件解析失败、没有文本或超过大小限制时，资料库会显示处理结果；确认原文件内容无效后移除旧索引，资料库暂时离线或文件暂时无法读取时保留已有索引。
 
 默认单个源文件上限为 32 MiB，可以在设置中调整。提取后的文本上限为 32 MiB。目录扫描默认跳过符号链接、应用数据目录，以及 `.git`、`node_modules`、`target`、`.venv` 等排除项。
 

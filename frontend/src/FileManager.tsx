@@ -290,7 +290,7 @@ export default function FileManager(props: Props) {
             const child = join(parent, part);
             if (!directories.has(child)) {
               const result = await post<FileOperationReport>(endpoint(root.id, 'operations'), {
-                action: 'create', directory: parent, name: part, folder: true,
+                action: 'create', directory: parent, name: part, folder: true, exist_ok: true,
               });
               report.index_errors.push(...result.index_errors);
               directories.set(child, result.items.every((item) => !item.error));

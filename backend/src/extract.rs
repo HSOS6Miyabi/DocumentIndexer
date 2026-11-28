@@ -142,10 +142,16 @@ fn ensure_size(text: &str) -> Result<()> {
 
 fn decode_text(bytes: &[u8]) -> Result<String> {
     if bytes.starts_with(&[0xff, 0xfe]) {
-        return Ok(encoding_rs::UTF_16LE.decode(&bytes[2..]).0.into_owned());
+        return encoding_rs::UTF_16LE
+            .decode_without_bom_handling_and_without_replacement(&bytes[2..])
+            .map(|text| text.into_owned())
+            .context("UTF-16LE 文本无效");
     }
     if bytes.starts_with(&[0xfe, 0xff]) {
-        return Ok(encoding_rs::UTF_16BE.decode(&bytes[2..]).0.into_owned());
+        return encoding_rs::UTF_16BE
+            .decode_without_bom_handling_and_without_replacement(&bytes[2..])
+            .map(|text| text.into_owned())
+            .context("UTF-16BE 文本无效");
     }
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     if bytes.contains(&0) {
@@ -484,6 +490,20 @@ mod tests {
         let expected = format!("{literal} & 中文\n");
         assert_eq!(result.len(), expected.len());
         assert!(result == expected);
+    }
+
+    #[test]
+    fn utf16_decoding_preserves_content_and_rejects_malformed_input() {
+        assert_eq!(
+            decode_text(&[0xff, 0xfe, 0xff, 0xfe, 0x41, 0]).unwrap(),
+            "\u{feff}A"
+        );
+        assert_eq!(
+            decode_text(&[0xfe, 0xff, 0xfe, 0xff, 0, 0x41]).unwrap(),
+            "\u{feff}A"
+        );
+        assert!(decode_text(&[0xff, 0xfe, 0x41]).is_err());
+        assert!(decode_text(&[0xfe, 0xff, 0xd8, 0x00]).is_err());
     }
 
     #[test]

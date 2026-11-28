@@ -812,3 +812,177 @@ async fn removed_library_cannot_purge_recycle_bin_entries() {
         b"recoverable"
     );
 }
+
+#[tokio::test]
+async fn text_editor_handles_large_utf16_and_preserves_unmodified_files() {
+    let app = App::new();
+    let source = app.directory.path().join("source");
+    let path = source.join("unicode.txt");
+    let text = format!("\u{feff}{}", "汉".repeat(750_000));
+    let mut bytes = vec![0xff, 0xfe];
+    for unit in text.encode_utf16() {
+        bytes.extend(unit.to_le_bytes());
+    }
+    fs::write(&path, &bytes).unwrap();
+    let identity = same_file::Handle::from_path(&path).unwrap();
+    let (status, document) = app
+        .json("GET", &app.source, "text?path=unicode.txt", Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(document["content"].as_str().unwrap(), text);
+    assert!(text.len() > 2 * 1024 * 1024);
+    let (_, report) = app
+        .json(
+            "PUT",
+            &app.source,
+            "text",
+            json!({"path":"unicode.txt","revision":document["revision"],"content":text}),
+        )
+        .await;
+    succeeded(&report);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(same_file::Handle::from_path(&path).unwrap(), identity);
+    drop(identity);
+
+    let changed = format!("{text}新");
+    let (_, report) = app
+        .json(
+            "PUT",
+            &app.source,
+            "text",
+            json!({"path":"unicode.txt","revision":document["revision"],"content":changed}),
+        )
+        .await;
+    succeeded(&report);
+    bytes.extend(('新' as u16).to_le_bytes());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let (_, document) = app
+        .json("GET", &app.source, "text?path=unicode.txt", Value::Null)
+        .await;
+    let (_, report) = app
+        .json(
+            "PUT",
+            &app.source,
+            "text",
+            json!({"path":"unicode.txt","revision":document["revision"],"content":"invalid\0text"}),
+        )
+        .await;
+    assert!(report["items"][0]["error"].is_string());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let (_, report) = app
+        .json(
+            "PUT",
+            &app.source,
+            "text",
+            json!({"path":"unicode.txt","revision":document["revision"],"content":"汉".repeat(1_100_000)}),
+        )
+        .await;
+    assert!(report["items"][0]["error"].is_string());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn replacement_upload_detects_changes_with_equal_size_and_timestamp() {
+    let app = App::new();
+    let target = app.directory.path().join("source/pending.bin");
+    fs::write(&target, b"original").unwrap();
+    let modified = fs::metadata(&target).unwrap().modified().unwrap();
+    let (started, receiving) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    let stream = futures_util::stream::once(async move {
+        started.send(()).unwrap();
+        resumed.await.unwrap();
+        Ok::<_, std::io::Error>(Bytes::from_static(b"replacement"))
+    });
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/api/roots/{}/file?path=pending.bin&replace=true",
+            app.source
+        ))
+        .header("host", "localhost")
+        .header("authorization", "Bearer test-token")
+        .body(Body::from_stream(stream))
+        .unwrap();
+    let state = app.state.clone();
+    let upload = tokio::spawn(async move { router(state).oneshot(request).await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(10), receiving)
+        .await
+        .unwrap()
+        .unwrap();
+    fs::write(&target, b"external").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    resume.send(()).unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), upload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(report["items"][0]["error"].is_string(), "{report}");
+    assert_eq!(fs::read(&target).unwrap(), b"external");
+    let (status, bytes) = app
+        .request(
+            "PUT",
+            &app.source,
+            "file?path=pending.bin&replace=true",
+            Body::from("replacement"),
+            false,
+        )
+        .await;
+    assert_eq!(status, 200);
+    succeeded(&serde_json::from_slice(&bytes).unwrap());
+    assert_eq!(fs::read(&target).unwrap(), b"replacement");
+}
+
+#[tokio::test]
+async fn folder_upload_reuses_existing_directories_without_overwriting_files() {
+    let app = App::new();
+    let source = app.directory.path().join("source");
+    fs::create_dir(source.join("folder")).unwrap();
+    fs::write(source.join("folder/old.txt"), "original").unwrap();
+    let create = json!({"action":"create","directory":"","name":"folder","folder":true});
+    let report = app.operation(&app.source, create.clone()).await;
+    assert!(report["items"][0]["error"].is_string());
+    let mut create = create;
+    create["exist_ok"] = json!(true);
+    succeeded(&app.operation(&app.source, create.clone()).await);
+    succeeded(&app.operation(&app.source, create).await);
+    let report = app
+        .operation(
+            &app.source,
+            json!({"action":"create","directory":"folder","name":"old.txt","folder":true,"exist_ok":true}),
+        )
+        .await;
+    assert!(report["items"][0]["error"].is_string());
+    assert_eq!(fs::read(source.join("folder/old.txt")).unwrap(), b"original");
+    let (status, bytes) = app
+        .request(
+            "PUT",
+            &app.source,
+            "file?path=folder%2Fnew.txt",
+            Body::from("new"),
+            false,
+        )
+        .await;
+    assert_eq!(status, 200);
+    succeeded(&serde_json::from_slice(&bytes).unwrap());
+    assert_eq!(fs::read(source.join("folder/new.txt")).unwrap(), b"new");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&source, source.join("link")).unwrap();
+        let report = app
+            .operation(
+                &app.source,
+                json!({"action":"create","directory":"","name":"link","folder":true,"exist_ok":true}),
+            )
+            .await;
+        assert!(report["items"][0]["error"].is_string());
+    }
+}

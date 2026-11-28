@@ -749,6 +749,7 @@ impl Engine {
             .saturating_mul(1024 * 1024);
         let chunk_spec = format!("4:{}:{}", config.rag.chunk_size, config.rag.chunk_overlap);
         let mut seen = HashSet::new();
+        let mut invalidated = HashSet::new();
         let mut complete_walk = true;
         let mut changed = false;
         let targets = scan_targets(root_path, if root_path_changed { None } else { paths });
@@ -814,6 +815,7 @@ impl Engine {
                 }
             };
             if metadata.len() > max_bytes {
+                invalidated.insert(id);
                 job.skipped += 1;
                 push_error(
                     job,
@@ -867,19 +869,7 @@ impl Engine {
                 job.skipped += 1;
                 continue;
             }
-            let content = match extract::extract(path, &bytes) {
-                Ok(content) => content,
-                Err(error) => {
-                    push_error(job, format!("{}: {error:#}", path.display()));
-                    continue;
-                }
-            };
-            if content.is_empty() {
-                seen.remove(&id);
-                job.skipped += 1;
-                push_error(job, format!("{}: 未提取到文本", path.display()));
-                continue;
-            }
+            let extracted = extract::extract(path, &bytes);
             let after = match fs::symlink_metadata(path) {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -887,8 +877,10 @@ impl Engine {
                     continue;
                 }
             };
-            if after.file_type().is_symlink()
+            if !crate::file_manager::ordinary(&after)
+                || !after.is_file()
                 || after.len() != metadata.len()
+                || bytes.len() as u64 != metadata.len()
                 || after.modified().ok() != metadata.modified().ok()
             {
                 push_error(
@@ -897,6 +889,20 @@ impl Engine {
                 );
                 continue;
             }
+            let content = match extracted {
+                Ok(content) if !content.is_empty() => content,
+                Ok(_) => {
+                    invalidated.insert(id);
+                    job.skipped += 1;
+                    push_error(job, format!("{}: 未提取到文本", path.display()));
+                    continue;
+                }
+                Err(error) => {
+                    invalidated.insert(id);
+                    push_error(job, format!("{}: {error:#}", path.display()));
+                    continue;
+                }
+            };
             let chunks =
                 extract::chunk_text(&content, config.rag.chunk_size, config.rag.chunk_overlap);
             let title = path
@@ -962,7 +968,7 @@ impl Engine {
                 self.save_job(job)?;
             }
         }
-        if complete_walk {
+        if complete_walk || !invalidated.is_empty() {
             let current_root = fs::symlink_metadata(root_path)
                 .with_context(|| format!("无法访问索引目录: {}", root.path))?;
             if !current_root.is_dir() {
@@ -979,11 +985,13 @@ impl Engine {
             let missing: Vec<String> = existing
                 .into_iter()
                 .filter(|(id, path)| {
-                    !seen.contains(id)
-                        && (full_scope
-                            || targets
-                                .iter()
-                                .any(|target| Path::new(path).starts_with(target)))
+                    invalidated.contains(id)
+                        || complete_walk
+                            && !seen.contains(id)
+                            && (full_scope
+                                || targets
+                                    .iter()
+                                    .any(|target| Path::new(path).starts_with(target)))
                 })
                 .map(|(id, _)| id)
                 .collect();
@@ -1761,6 +1769,46 @@ mod tests {
         );
         engine.clear_embeddings("model-a")?;
         assert_eq!(engine.embedding_count("model-a")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_document_contents_remove_stale_search_results() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let path = folder.path().join("document.txt");
+        fs::write(&path, "OriginalDocumentMarker")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let config = AppConfig::default();
+        engine.scan(&root.id, &config)?;
+        let query = request("OriginalDocumentMarker");
+        assert_eq!(engine.keyword_search(&query, 10)?.len(), 1);
+        let chunks = engine.pending_embeddings("test", 10)?;
+        assert_eq!(chunks.len(), 1);
+        engine.save_embeddings("test", vec![(chunks[0].0.clone(), vec![1.0, 0.0])])?;
+        assert_eq!(
+            engine.vector_search(&query, "test", &[1.0, 0.0], 10)?.len(),
+            1
+        );
+
+        fs::write(&path, b"\0invalid binary content")?;
+        let job = engine.scan_paths(&root.id, std::slice::from_ref(&path), &config)?;
+        assert_eq!(job.status, "completed_with_errors");
+        assert_eq!(job.removed, 1);
+        assert!(engine.keyword_search(&query, 10)?.is_empty());
+        assert!(engine.vector_search(&query, "test", &[1.0, 0.0], 10)?.is_empty());
+        assert_eq!(engine.embedding_count("test")?, 0);
+        drop(engine);
+
+        let engine = Engine::open(data.path())?;
+        assert!(engine.keyword_search(&query, 10)?.is_empty());
+        fs::write(&path, "RecoveredDocumentMarker")?;
+        assert_eq!(engine.reconcile(&root.id, &config)?.indexed, 1);
+        assert_eq!(
+            engine.keyword_search(&request("RecoveredDocumentMarker"), 10)?.len(),
+            1
+        );
         Ok(())
     }
 
