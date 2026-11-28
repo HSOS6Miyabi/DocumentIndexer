@@ -16,3 +16,4 @@ pub mod providers;
 mod recovery;
 pub mod retrieval;
 pub mod types;
+mod vision;

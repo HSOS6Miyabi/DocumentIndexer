@@ -94,6 +94,22 @@ impl Default for OcrConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisionConfig {
+    pub model_id: Option<String>,
+    pub max_images: usize,
+}
+
+impl Default for VisionConfig {
+    fn default() -> Self {
+        Self {
+            model_id: None,
+            max_images: 20,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IndexingConfig {
@@ -103,6 +119,7 @@ pub struct IndexingConfig {
     pub max_file_size_mb: u64,
     pub exclude_patterns: Vec<String>,
     pub ocr: OcrConfig,
+    pub vision: VisionConfig,
 }
 
 impl Default for IndexingConfig {
@@ -113,6 +130,7 @@ impl Default for IndexingConfig {
             debounce_ms: 750,
             max_file_size_mb: 32,
             ocr: OcrConfig::default(),
+            vision: VisionConfig::default(),
             exclude_patterns: vec![
                 ".git".into(),
                 "node_modules".into(),

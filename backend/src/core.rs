@@ -814,7 +814,10 @@ impl Engine {
                 .to_ascii_lowercase();
             let use_ocr = config.indexing.ocr.enabled
                 && (extension == "pdf" || crate::ocr::is_image(&extension));
-            if !extract::supported_extension(&extension) && !use_ocr {
+            let vision_model = crate::vision::model(config)
+                .filter(|_| crate::vision::supports(&extension));
+            let use_vision = vision_model.is_some();
+            if !extract::supported_extension(&extension) && !use_ocr && !use_vision {
                 job.skipped += 1;
                 continue;
             }
@@ -822,6 +825,11 @@ impl Engine {
                 crate::ocr::OcrRuntime::chunk_spec(&base_chunk_spec, &config.indexing.ocr)
             } else {
                 base_chunk_spec.clone()
+            };
+            let chunk_spec = if let Some(model) = vision_model {
+                crate::vision::chunk_spec(&chunk_spec, model, config.indexing.vision.max_images)
+            } else {
+                chunk_spec
             };
             let Some(path_string) = path.to_str().map(str::to_owned) else {
                 complete_walk = false;
@@ -911,8 +919,23 @@ impl Engine {
                     &config.indexing.ocr,
                     &self.shutdown,
                 )
+            } else if use_vision && crate::vision::is_image(&extension) {
+                Ok(crate::ocr::Output::plain(String::new()))
             } else {
                 extract::extract(path, &bytes).map(crate::ocr::Output::plain)
+            };
+            let extracted = if let Some(model) = vision_model {
+                crate::vision::augment(
+                    extracted,
+                    &self.data_dir,
+                    &extension,
+                    &bytes,
+                    model,
+                    config.indexing.vision.max_images,
+                    &self.shutdown,
+                )
+            } else {
+                extracted
             };
             ensure!(!self.shutdown.is_cancelled(), "服务正在停止");
             let stable = (|| -> std::io::Result<bool> {
@@ -939,7 +962,7 @@ impl Engine {
                     for warning in output.warnings {
                         push_error(job, format!("{}: {warning}", path.display()));
                     }
-                    if use_ocr {
+                    if use_ocr || use_vision {
                         // A transient failure must not replace usable text for the same file
                         // and OCR configuration. Retry unchanged content without regenerating vectors.
                         let retry_spec = format!("{chunk_spec}:retry");
@@ -1000,7 +1023,7 @@ impl Engine {
                             |row| row.get(0),
                         )
                         .optional()?;
-                    if !use_ocr || previous_hash.as_deref() != Some(hash.as_str()) {
+                    if (!use_ocr && !use_vision) || previous_hash.as_deref() != Some(hash.as_str()) {
                         invalidated.insert(id);
                     }
                     push_error(job, format!("{}: {error:#}", path.display()));
@@ -1018,7 +1041,7 @@ impl Engine {
                 .into_iter()
                 .enumerate()
                 .map(|(i, text)| SearchHit {
-                    chunk_id: if use_ocr {
+                    chunk_id: if use_ocr || use_vision {
                         stable_id(&format!(
                             "{id}\0{hash}\0{}\0{i}\0{}",
                             chunk_spec.strip_suffix(":retry").unwrap_or(&chunk_spec),

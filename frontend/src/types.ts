@@ -38,6 +38,7 @@ export interface AppConfig {
     max_file_size_mb: number;
     exclude_patterns: string[];
     ocr: { enabled: boolean; languages: string; max_pages: number; pdf_all_pages: boolean };
+    vision: { model_id: string | null; max_images: number };
   };
 }
 export interface Status {
@@ -190,6 +191,7 @@ export const emptyConfig: AppConfig = {
     max_file_size_mb: 32,
     exclude_patterns: ['.git', 'node_modules', 'target', '.venv', '~$*'],
     ocr: { enabled: false, languages: 'chi_sim+eng', max_pages: 30, pdf_all_pages: false },
+    vision: { model_id: null, max_images: 20 },
   },
 };
 export const emptyStatus: Status = {

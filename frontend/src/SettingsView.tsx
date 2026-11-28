@@ -106,6 +106,14 @@ export default function SettingsView({
       ...draft,
       models: draft.models.filter((model) => model.id !== id),
       default_llm_id: draft.default_llm_id === id ? null : draft.default_llm_id,
+      indexing: {
+        ...draft.indexing,
+        vision: {
+          ...draft.indexing.vision,
+          model_id: draft.indexing.vision?.model_id === id ? null : draft.indexing.vision?.model_id ?? null,
+          max_images: draft.indexing.vision?.max_images ?? 20,
+        },
+      },
       rag: {
         ...draft.rag,
         embedding_model_id:
@@ -527,6 +535,33 @@ export default function SettingsView({
                   spellCheck={false}
                 />
               </Field>
+            </section>
+            <section className="settings-section">
+              <h2><Sparkles size={18} />多模态语义索引（MRAG）</h2>
+              <p>分析原始图片、Office 内嵌图片及 PDF 页面，生成可供全文检索、向量检索和对话使用的图片描述。</p>
+              <div className="form-grid">
+                <Field label="视觉模型" hint="仅选择能够理解图片的模型；未选择时关闭图片语义索引。">
+                  <select
+                    aria-label="视觉模型"
+                    value={draft.indexing.vision?.model_id ?? ''}
+                    onChange={(e) => indexing('vision', { max_images: draft.indexing.vision?.max_images ?? 20, model_id: e.target.value || null })}
+                  >
+                    <option value="">关闭视觉分析</option>
+                    {draft.models.filter((model) => model.kind === 'llm' && ['openai_chat', 'openai_responses', 'anthropic', 'ollama'].includes(model.protocol)).map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+                  </select>
+                </Field>
+                <Field label="每份文档分析数量上限" hint="限制图片数或 PDF 页数，每份文档最多处理 300 秒。">
+                  <TextInput
+                    type="number"
+                    min="1"
+                    max="100"
+                    value={draft.indexing.vision?.max_images ?? 20}
+                    disabled={!draft.indexing.vision?.model_id}
+                    onChange={(e) => indexing('vision', { model_id: draft.indexing.vision?.model_id ?? null, max_images: Number(e.target.value) })}
+                  />
+                </Field>
+              </div>
+              <p>启用后，图片将发送到所选模型的接口。使用本地视觉模型可在服务器本地分析。PDF 需要安装 Poppler；保存后重新检查资料库。</p>
             </section>
             <section className="settings-section">
               <h2><Network size={18} />光学字符识别（OCR）</h2>

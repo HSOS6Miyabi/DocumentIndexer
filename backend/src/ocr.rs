@@ -90,7 +90,7 @@ pub(crate) struct OcrRuntime {
     pdftoppm: Option<PathBuf>,
 }
 
-fn executable(variable: &str, name: &str) -> Option<PathBuf> {
+pub(crate) fn executable(variable: &str, name: &str) -> Option<PathBuf> {
     if let Some(value) = std::env::var_os(variable) {
         let path = PathBuf::from(value);
         return (path.is_absolute() && path.is_file()).then_some(path);
@@ -120,7 +120,7 @@ fn executable(variable: &str, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn workspace(data_dir: &Path) -> Result<tempfile::TempDir> {
+pub(crate) fn workspace(data_dir: &Path) -> Result<tempfile::TempDir> {
     let directory = tempfile::Builder::new()
         .prefix("ocr-")
         .tempdir_in(data_dir)?;
@@ -128,7 +128,7 @@ fn workspace(data_dir: &Path) -> Result<tempfile::TempDir> {
     Ok(directory)
 }
 
-fn run(
+pub(crate) fn run(
     executable: &Path,
     directory: &Path,
     arguments: &[&str],

@@ -476,6 +476,7 @@ async fn put_config(
         || previous.indexing.exclude_patterns != saved.indexing.exclude_patterns
         || previous.indexing.max_file_size_mb != saved.indexing.max_file_size_mb
         || previous.indexing.ocr != saved.indexing.ocr
+        || crate::vision::settings_changed(&previous, &state.config.get())
     {
         let engine = state.engine.clone();
         for root in blocking(move || engine.list_roots()).await? {
