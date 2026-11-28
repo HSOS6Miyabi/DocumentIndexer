@@ -72,8 +72,8 @@ async function setup(page: Page, populated = true) {
     const request = route.request();
     const url = new URL(request.url());
     const method = request.method();
-    if (path.startsWith('/api/downloads/')) return route.continue();
     const path = url.pathname;
+    if (path.startsWith('/api/downloads/')) return route.continue();
     const body =
       method === 'POST' || method === 'PUT' || method === 'PATCH' ? request.postDataJSON() : null;
     const json = (value: unknown, status = 200) =>
