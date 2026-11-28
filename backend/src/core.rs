@@ -945,9 +945,12 @@ impl Engine {
                                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                             )
                             .optional()?;
-                        if output.retry && previous.as_ref().is_some_and(|(old_hash, old_spec, _)| {
-                            old_hash == &hash && (old_spec == &chunk_spec || old_spec == &retry_spec)
-                        }) {
+                        if output.retry
+                            && previous.as_ref().is_some_and(|(old_hash, old_spec, _)| {
+                                old_hash == &hash
+                                    && (old_spec == &chunk_spec || old_spec == &retry_spec)
+                            })
+                        {
                             lock(&self.db)?.execute(
                                 "UPDATE documents SET modified_at=?2,file_size=?3,chunk_spec=?4 WHERE id=?1",
                                 params![id, modified_at, metadata.len() as i64, retry_spec],
@@ -955,10 +958,14 @@ impl Engine {
                             job.skipped += 1;
                             continue;
                         }
-                        if previous.as_ref().is_some_and(|(old_hash, old_spec, old_text)| {
-                            old_hash == &hash && (old_spec == &chunk_spec || old_spec == &retry_spec)
-                                && old_text == &output.text
-                        }) {
+                        if previous
+                            .as_ref()
+                            .is_some_and(|(old_hash, old_spec, old_text)| {
+                                old_hash == &hash
+                                    && (old_spec == &chunk_spec || old_spec == &retry_spec)
+                                    && old_text == &output.text
+                            })
+                        {
                             lock(&self.db)?.execute(
                                 "UPDATE documents SET modified_at=?2,file_size=?3,chunk_spec=?4 WHERE id=?1",
                                 params![id, modified_at, metadata.len() as i64, if output.retry { &retry_spec } else { &chunk_spec }],

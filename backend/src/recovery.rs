@@ -50,7 +50,10 @@ fn valid_id(id: &str) -> bool {
 
 fn open_regular(path: &FsPath) -> Result<File> {
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(ordinary(&metadata) && metadata.is_file(), "恢复备份文件无效");
+    ensure!(
+        ordinary(&metadata) && metadata.is_file(),
+        "恢复备份文件无效"
+    );
     let file = File::open(path)?;
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
@@ -67,10 +70,7 @@ fn open_entry(data_dir: &FsPath, id: &str) -> Result<(Entry, Manifest, File)> {
     ensure!(valid_id(id), "恢复备份标识无效");
     let folder = data_dir.join(id);
     let metadata = fs::symlink_metadata(&folder)?;
-    ensure!(
-        ordinary(&metadata) && metadata.is_dir(),
-        "恢复备份目录无效"
-    );
+    ensure!(ordinary(&metadata) && metadata.is_dir(), "恢复备份目录无效");
     ensure!(
         fs::canonicalize(&folder)?.parent() == Some(data_dir),
         "恢复备份目录超出应用数据目录"
@@ -85,15 +85,11 @@ fn open_entry(data_dir: &FsPath, id: &str) -> Result<(Entry, Manifest, File)> {
     manifest_file
         .take(MANIFEST_LIMIT + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MANIFEST_LIMIT,
-        "恢复备份记录过大"
-    );
+    ensure!(bytes.len() as u64 <= MANIFEST_LIMIT, "恢复备份记录过大");
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     ensure!(manifest.path.is_absolute(), "恢复备份原路径无效");
     ensure!(
-        manifest.blake3.len() == 64
-            && manifest.blake3.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        manifest.blake3.len() == 64 && manifest.blake3.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "恢复备份摘要无效"
     );
     let original_name = manifest
@@ -111,7 +107,12 @@ fn open_entry(data_dir: &FsPath, id: &str) -> Result<(Entry, Manifest, File)> {
     let original_path = original_path
         .strip_prefix(r"\\?\UNC\")
         .map(|path| format!(r"\\{path}"))
-        .unwrap_or_else(|| original_path.strip_prefix(r"\\?\").unwrap_or(&original_path).to_owned());
+        .unwrap_or_else(|| {
+            original_path
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&original_path)
+                .to_owned()
+        });
     let original = open_regular(&folder.join("original"))?;
     let entry = Entry {
         id: id.to_owned(),
@@ -169,7 +170,11 @@ pub(crate) async fn download(
             hash.update_reader((&mut file).take(entry.size.saturating_add(1)))?;
             ensure!(
                 hash.count() == entry.size
-                    && hash.finalize().to_hex().as_str().eq_ignore_ascii_case(&manifest.blake3),
+                    && hash
+                        .finalize()
+                        .to_hex()
+                        .as_str()
+                        .eq_ignore_ascii_case(&manifest.blake3),
                 "恢复备份完整性校验失败"
             );
             file.seek(SeekFrom::Start(0))?;

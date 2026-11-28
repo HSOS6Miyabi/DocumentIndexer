@@ -259,7 +259,11 @@ fn merge_page_text(native: &str, recognized: &str) -> String {
     }
     let mut result = native.trim().to_owned();
     let mut normalized = normalized_text(&result);
-    for line in recognized.lines().map(str::trim).filter(|line| !line.is_empty()) {
+    for line in recognized
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
         let key = normalized_text(line);
         if !key.is_empty() && !normalized.contains(&key) {
             result.push('\n');
@@ -280,7 +284,9 @@ fn page_targets(pages: &[String], all_pages: bool, max_pages: usize) -> (Vec<usi
         .collect();
     if all_pages {
         targets.extend(
-            pages.iter().enumerate()
+            pages
+                .iter()
+                .enumerate()
                 .filter(|(_, page)| !page.trim().is_empty())
                 .map(|(index, _)| index),
         );
@@ -430,7 +436,9 @@ impl OcrRuntime {
         let mut total: usize = pages.iter().map(String::len).sum();
         ensure!(total <= MAX_EXTRACTED_BYTES, "提取的文本超过 32 MiB 限制");
         if limited > 0 {
-            output.warnings.push(format!("{limited} 页超过 OCR 页数上限"));
+            output
+                .warnings
+                .push(format!("{limited} 页超过 OCR 页数上限"));
         }
         if !targets.is_empty() {
             if let (Some(renderer), Some(_)) = (&self.pdftoppm, &self.tesseract) {
@@ -479,18 +487,15 @@ impl OcrRuntime {
                         Ok(text) => {
                             let merged = merge_page_text(&pages[index], &text);
                             total = total - pages[index].len() + merged.len();
-                            ensure!(
-                                total <= MAX_EXTRACTED_BYTES,
-                                "提取的文本超过 32 MiB 限制"
-                            );
+                            ensure!(total <= MAX_EXTRACTED_BYTES, "提取的文本超过 32 MiB 限制");
                             pages[index] = merged;
                         }
                         Err(error) => {
                             output.retry = true;
                             if output.warnings.len() < 10 {
-                                output.warnings.push(format!(
-                                    "PDF 第 {} 页 OCR 失败：{error}", index + 1
-                                ));
+                                output
+                                    .warnings
+                                    .push(format!("PDF 第 {} 页 OCR 失败：{error}", index + 1));
                             }
                         }
                     }
@@ -541,11 +546,19 @@ mod tests {
 
     #[test]
     fn mixed_page_selection_and_deduplication() {
-        let pages = vec!["Native text".into(), String::new(), " ".into(), "Other".into()];
+        let pages = vec![
+            "Native text".into(),
+            String::new(),
+            " ".into(),
+            "Other".into(),
+        ];
         assert_eq!(page_targets(&pages, false, 1), (vec![1], 1));
         assert_eq!(page_targets(&pages, true, 3), (vec![1, 2, 0], 1));
         assert_eq!(
-            merge_page_text("Native text\n原有正文", "NATIVE  TEXT!\n原 有 正 文\nOCR ALPHA\nOCR ALPHA"),
+            merge_page_text(
+                "Native text\n原有正文",
+                "NATIVE  TEXT!\n原 有 正 文\nOCR ALPHA\nOCR ALPHA"
+            ),
             "Native text\n原有正文\nOCR ALPHA"
         );
     }
@@ -553,11 +566,20 @@ mod tests {
     #[test]
     fn unavailable_renderer_preserves_native_pages_and_requests_retry() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let runtime = OcrRuntime { tesseract: None, pdftoppm: None };
-        let config = OcrConfig { enabled: true, ..Default::default() };
+        let runtime = OcrRuntime {
+            tesseract: None,
+            pdftoppm: None,
+        };
+        let config = OcrConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let output = runtime.extract(
-            directory.path(), "pdf", include_bytes!("../test-data/ocr-mixed.pdf"),
-            &config, &CancellationToken::new(),
+            directory.path(),
+            "pdf",
+            include_bytes!("../test-data/ocr-mixed.pdf"),
+            &config,
+            &CancellationToken::new(),
         )?;
         assert!(output.retry);
         assert!(output.text.contains("Original PDF text page"));
@@ -608,18 +630,30 @@ mod tests {
         assert!(pdf.text.contains("OCR SAMPLE ALPHA"), "{}", pdf.text);
         assert!(pdf.warnings.is_empty(), "{:?}", pdf.warnings);
         let mixed = include_bytes!("../test-data/ocr-same-page.pdf");
-        let without_supplement = runtime.extract(
-            directory.path(), "pdf", mixed, &config, &shutdown,
-        )?;
+        let without_supplement =
+            runtime.extract(directory.path(), "pdf", mixed, &config, &shutdown)?;
         assert!(without_supplement.text.contains("Original PDF text page"));
         assert!(!without_supplement.text.contains("OCR SAMPLE ALPHA"));
-        let all_pages = OcrConfig { pdf_all_pages: true, ..config.clone() };
-        let supplemented = runtime.extract(
-            directory.path(), "pdf", mixed, &all_pages, &shutdown,
-        )?;
-        assert!(supplemented.text.contains("OCR SAMPLE ALPHA"), "{}", supplemented.text);
-        assert_eq!(supplemented.text.matches("Original PDF text page").count(), 1);
-        assert!(supplemented.warnings.is_empty(), "{:?}", supplemented.warnings);
+        let all_pages = OcrConfig {
+            pdf_all_pages: true,
+            ..config.clone()
+        };
+        let supplemented =
+            runtime.extract(directory.path(), "pdf", mixed, &all_pages, &shutdown)?;
+        assert!(
+            supplemented.text.contains("OCR SAMPLE ALPHA"),
+            "{}",
+            supplemented.text
+        );
+        assert_eq!(
+            supplemented.text.matches("Original PDF text page").count(),
+            1
+        );
+        assert!(
+            supplemented.warnings.is_empty(),
+            "{:?}",
+            supplemented.warnings
+        );
         assert_eq!(fs::read_dir(directory.path())?.count(), 0);
         shutdown.cancel();
         assert!(

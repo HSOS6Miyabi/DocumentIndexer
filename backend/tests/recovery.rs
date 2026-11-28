@@ -47,8 +47,18 @@ async fn recovery_lists_and_exports_only_valid_backups_without_modifying_origina
         vec![],
     )
     .unwrap();
-    backup(&data, "hardlink-recovery-Valid1", &original, b"old contents");
-    backup(&data, "hardlink-recovery-Bad123", &original, b"old contents");
+    backup(
+        &data,
+        "hardlink-recovery-Valid1",
+        &original,
+        b"old contents",
+    );
+    backup(
+        &data,
+        "hardlink-recovery-Bad123",
+        &original,
+        b"old contents",
+    );
     fs::write(data.join("hardlink-recovery-Bad123/original"), b"tampered").unwrap();
     fs::create_dir(data.join("hardlink-recovery-Incomplete")).unwrap();
     fs::create_dir(data.join("unrelated")).unwrap();
@@ -61,7 +71,9 @@ async fn recovery_lists_and_exports_only_valid_backups_without_modifying_origina
 
     assert_eq!(get(&state, "/api/recovery", false).await.0, 401);
     assert_eq!(
-        get(&state, "/api/recovery/hardlink-recovery-Valid1", false).await.0,
+        get(&state, "/api/recovery/hardlink-recovery-Valid1", false)
+            .await
+            .0,
         401
     );
     let (status, bytes) = get(&state, "/api/recovery", true).await;
@@ -69,18 +81,35 @@ async fn recovery_lists_and_exports_only_valid_backups_without_modifying_origina
     let report: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(report["entries"].as_array().unwrap().len(), 2);
     assert_eq!(report["unreadable"], if cfg!(unix) { 2 } else { 1 });
-    let entry = report["entries"].as_array().unwrap().iter()
-        .find(|entry| entry["id"] == "hardlink-recovery-Valid1").unwrap();
+    let entry = report["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "hardlink-recovery-Valid1")
+        .unwrap();
     assert_eq!(entry["original_name"], "报告.txt");
     assert_eq!(entry["size"], 12);
     let (status, bytes) = get(&state, "/api/recovery/hardlink-recovery-Valid1", true).await;
     assert_eq!(status, 200);
     assert_eq!(bytes, b"old contents");
-    for id in ["hardlink-recovery-Bad123", "hardlink-recovery-Incomplete", "unrelated", "config.json"] {
-        assert_eq!(get(&state, &format!("/api/recovery/{id}"), true).await.0, 400);
+    for id in [
+        "hardlink-recovery-Bad123",
+        "hardlink-recovery-Incomplete",
+        "unrelated",
+        "config.json",
+    ] {
+        assert_eq!(
+            get(&state, &format!("/api/recovery/{id}"), true).await.0,
+            400
+        );
     }
     #[cfg(unix)]
-    assert_eq!(get(&state, "/api/recovery/hardlink-recovery-Symlink", true).await.0, 400);
+    assert_eq!(
+        get(&state, "/api/recovery/hardlink-recovery-Symlink", true)
+            .await
+            .0,
+        400
+    );
     assert_eq!(fs::read(&original).unwrap(), b"current file");
     assert!(data.join("hardlink-recovery-Valid1/original").exists());
 }
