@@ -72,6 +72,7 @@ async function setup(page: Page, populated = true) {
     const request = route.request();
     const url = new URL(request.url());
     const method = request.method();
+    if (path.startsWith('/api/downloads/')) return route.continue();
     const path = url.pathname;
     const body =
       method === 'POST' || method === 'PUT' || method === 'PATCH' ? request.postDataJSON() : null;
@@ -1231,12 +1232,8 @@ test('file manager handles cross-library selection, directory upload, replacemen
   });
   await page.route('**/api/roots/root1/download-ticket', async (route) => {
     archivePaths = route.request().postDataJSON().paths;
-    return route.fulfill({ json: { id: '12345678-1234-4234-8234-123456789abc' } });
+    return route.fulfill({ json: { id: '12345678-1234-4234-8234-123456789ab1' } });
   });
-  await page.route('**/api/downloads/12345678-1234-4234-8234-123456789abc', (route) => route.fulfill({
-    body: Buffer.from('zip content'), contentType: 'application/octet-stream',
-    headers: { 'Content-Disposition': 'attachment; filename="files.zip"' },
-  }));
   await openProjectDirectory(page);
   const manager = page.getByRole('region', { name: '文件管理' });
   for (const [label, move] of [['复制到…', false], ['移动到…', true]] as const) {
@@ -1276,7 +1273,9 @@ test('file manager handles cross-library selection, directory upload, replacemen
   await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
   const downloading = page.waitForEvent('download');
   await manager.getByRole('button', { name: '下载', exact: true }).click();
-  expect((await downloading).suggestedFilename()).toBe('files.zip');
+  const downloaded = await downloading;
+  expect(downloaded.suggestedFilename()).toBe('files.zip');
+  expect(await readFile((await downloaded.path())!, 'utf8')).toBe('zip content');
   expect(archivePaths).toEqual(['项目/子目录', '项目/方案.md']);
   await noOverflow(page);
 });
@@ -1573,11 +1572,7 @@ test('PDF reader opens unindexed files, renders pages, selects text, rotates and
   await expect(viewer.getByRole('combobox', { name: 'PDF 缩放' })).toHaveValue('page');
   await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
   await page.route('**/api/layout/*/download-ticket', (route) => route.fulfill({
-    json: { id: '12345678-1234-4234-8234-123456789abc' },
-  }));
-  await page.route('**/api/downloads/12345678-1234-4234-8234-123456789abc', (route) => route.fulfill({
-    body: fixture, contentType: 'application/pdf',
-    headers: { 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent('待索引.pdf') },
+    json: { id: '12345678-1234-4234-8234-123456789ab2' },
   }));
   const downloadPromise = page.waitForEvent('download');
   await viewer.getByRole('button', { name: '下载预览 PDF', exact: true }).click();
@@ -1695,6 +1690,12 @@ test('vision settings persist model and per-document limit', async ({ page }) =>
   await navigate(page, '模型与设置');
   await page.getByRole('tab', { name: '索引与监听' }).click();
   await page.getByRole('combobox', { name: '视觉模型', exact: true }).selectOption('llm1');
+  await page.route('**/api/providers/test', (route) => {
+    expect(route.request().postDataJSON()).toEqual({ id: 'llm1', vision: true });
+    return route.fulfill({ json: { ok: true, description: '浅蓝色背景中央有红色矩形。' } });
+  });
+  await page.getByRole('button', { name: '测试视觉模型', exact: true }).click();
+  await expect(page.getByText('浅蓝色背景中央有红色矩形。', { exact: true })).toBeVisible();
   await page.getByRole('spinbutton', { name: /每份文档分析数量上限/ }).fill('12');
   await page.getByRole('button', { name: '保存设置', exact: true }).click();
   await expect.poll(() => state.config().indexing.vision).toEqual({ model_id: 'llm1', max_images: 12 });
@@ -1771,15 +1772,13 @@ test('recovery panel lists backups and downloads verified original content', asy
   await expect(page.getByRole('button', { name: '保存设置', exact: true })).toHaveCount(0);
   await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
   await page.route('**/api/recovery/hardlink-recovery-Valid1/download-ticket', (route) => route.fulfill({
-    json: { id: '12345678-1234-4234-8234-123456789abc' },
-  }));
-  await page.route('**/api/downloads/12345678-1234-4234-8234-123456789abc', (route) => route.fulfill({
-    body: 'old contents', contentType: 'application/octet-stream',
-    headers: { 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent('报告.txt') },
+    json: { id: '12345678-1234-4234-8234-123456789ab3' },
   }));
   const pending = page.waitForEvent('download');
   await page.getByRole('button', { name: '下载备份 报告.txt' }).click();
-  expect((await pending).suggestedFilename()).toBe('报告.txt');
+  const downloaded = await pending;
+  expect(downloaded.suggestedFilename()).toBe('报告.txt');
+  expect(await readFile((await downloaded.path())!, 'utf8')).toBe('old contents');
   await noOverflow(page);
 });
 

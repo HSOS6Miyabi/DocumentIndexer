@@ -320,6 +320,49 @@ fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
+#[cfg(target_os = "macos")]
+fn configure_macos_fonts(command: &mut Command, renderer: &FsPath, directory: &FsPath) -> Result<()> {
+    if std::env::var_os("FONTCONFIG_FILE").is_some() {
+        return Ok(());
+    }
+    let config_directory = directory.join("fontconfig");
+    let cache = config_directory.join("cache");
+    fs::create_dir_all(&cache)?;
+    let mut directories = vec![
+        PathBuf::from("/System/Library/Fonts"),
+        PathBuf::from("/Library/Fonts"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        directories.push(PathBuf::from(home).join("Library/Fonts"));
+    }
+    if let Some(contents) = renderer.parent().and_then(FsPath::parent) {
+        directories.push(contents.join("Resources/fonts"));
+    }
+    let mut config = String::from(
+        "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\"><fontconfig>",
+    );
+    for path in directories.iter().filter(|path| path.is_dir()) {
+        config.push_str("<dir>");
+        config.push_str(&quick_xml::escape::escape(path.to_string_lossy()));
+        config.push_str("</dir>");
+    }
+    config.push_str("<cachedir>");
+    config.push_str(&quick_xml::escape::escape(cache.to_string_lossy()));
+    config.push_str("</cachedir>");
+    config.push_str(
+        "<alias><family>sans-serif</family><prefer><family>Liberation Sans</family><family>Noto Sans CJK SC</family><family>PingFang SC</family></prefer></alias>",
+    );
+    config.push_str(
+        "<alias><family>serif</family><prefer><family>Liberation Serif</family><family>Noto Serif CJK SC</family><family>Songti SC</family></prefer></alias></fontconfig>",
+    );
+    let config_file = config_directory.join("fonts.conf");
+    fs::write(&config_file, config)?;
+    command
+        .env("FONTCONFIG_FILE", config_file)
+        .env("FONTCONFIG_PATH", config_directory);
+    Ok(())
+}
+
 fn convert(
     renderer: &FsPath,
     data_directory: &FsPath,
@@ -381,6 +424,8 @@ fn convert(
             command.env(key, value);
         }
     }
+    #[cfg(target_os = "macos")]
+    configure_macos_fonts(&mut command, renderer, dir)?;
     #[cfg(windows)]
     let windows_directory = reqwest::Url::from_directory_path(dir)
         .ok()
@@ -844,6 +889,13 @@ mod tests {
             let result = convert(&renderer, &directory, extension, bytes, &shutdown)?;
             assert!(is_pdf(&result), "{extension}");
             assert!(result.len() > 500, "{extension}");
+            if matches!(extension, "docx" | "xlsx" | "pptx") {
+                let text = pdf_extract::extract_text_from_mem(&result)?;
+                assert!(
+                    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                    "{extension}: converted PDF must retain Chinese text: {text:?}"
+                );
+            }
         }
         assert_eq!(fs::read_dir(&directory)?.count(), 0);
         shutdown.cancel();

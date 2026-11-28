@@ -43,6 +43,8 @@ export default function SettingsView({
   const [deleting, setDeleting] = useState<ModelConfig | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<string[]>([]);
+  const [visionTesting, setVisionTesting] = useState(false);
+  const [visionResult, setVisionResult] = useState('');
   const [rebuilding, setRebuilding] = useState(false);
   const [error, setError] = useState('');
   const [confirmRebuild, setConfirmRebuild] = useState(false);
@@ -141,6 +143,21 @@ export default function SettingsView({
       notify(errorText(error), 'error');
     } finally {
       setTesting((ids) => ids.filter((item) => item !== id));
+    }
+  }
+  async function testVision() {
+    const id = draft.indexing.vision?.model_id;
+    if (!id || visionTesting) return;
+    setVisionTesting(true);
+    setVisionResult('');
+    try {
+      const result = await post<{ ok: boolean; description: string }>('/providers/test', { id, vision: true });
+      setVisionResult(result.description);
+      notify('视觉模型连接成功');
+    } catch (error) {
+      notify(errorText(error), 'error');
+    } finally {
+      setVisionTesting(false);
     }
   }
   async function rebuild() {
@@ -544,7 +561,8 @@ export default function SettingsView({
                   <select
                     aria-label="视觉模型"
                     value={draft.indexing.vision?.model_id ?? ''}
-                    onChange={(e) => indexing('vision', { max_images: draft.indexing.vision?.max_images ?? 20, model_id: e.target.value || null })}
+                    disabled={visionTesting}
+                    onChange={(e) => { setVisionResult(''); indexing('vision', { max_images: draft.indexing.vision?.max_images ?? 20, model_id: e.target.value || null }); }}
                   >
                     <option value="">关闭视觉分析</option>
                     {draft.models.filter((model) => model.kind === 'llm' && ['openai_chat', 'openai_responses', 'anthropic', 'ollama'].includes(model.protocol)).map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
@@ -560,6 +578,16 @@ export default function SettingsView({
                     onChange={(e) => indexing('vision', { model_id: draft.indexing.vision?.model_id ?? null, max_images: Number(e.target.value) })}
                   />
                 </Field>
+              </div>
+              <div className="setting-row">
+                <div>
+                  <strong>视觉模型测试</strong>
+                  <p>使用内置测试图片确认模型能接收图片并生成描述，不会发送资料库中的文件。</p>
+                  {visionResult && <p className="vision-test-result" role="status">{visionResult}</p>}
+                </div>
+                <Button variant="secondary" disabled={!draft.indexing.vision?.model_id || visionTesting || saving} onClick={testVision}>
+                  {visionTesting ? '正在测试…' : '测试视觉模型'}
+                </Button>
               </div>
               <p>启用后，图片将发送到所选模型的接口。使用本地视觉模型可在服务器本地分析。PDF 需要安装 Poppler；保存后重新检查资料库。</p>
             </section>

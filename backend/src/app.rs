@@ -648,6 +648,8 @@ async fn document(
 #[derive(Deserialize)]
 struct ModelRequest {
     id: String,
+    #[serde(default)]
+    vision: bool,
 }
 async fn test_provider(
     State(state): State<Arc<AppState>>,
@@ -659,6 +661,17 @@ async fn test_provider(
         .iter()
         .find(|m| m.id == request.id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "模型不存在".into()))?;
+    if request.vision {
+        // A synthetic picture is used for the connection test; no library file is sent.
+        const SAMPLE: &str = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAA40lEQVR42u3UMQ3AIBRF0dLgoyLAvwIQwczCzIQJGhJyrgCGd/IJfcxH53pNAACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAGhf8b+nW043LfWV6gJ8QQIAQAAACAAAAQAgAAAEAIAAABAAAAIAQAAACAAAAQAgAAAEAIAAABAAAAIAQAAACAAAAQAgAAAACAAAAQAgAAAEAIAAABAAAAIAQAAACAAAAQAgAAAEAIAAABCAOwp9TCu4AAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAoE0tHaMJq01gGX4AAAAASUVORK5CYII=";
+        let description = state
+            .providers
+            .describe_image(model, "image/png", SAMPLE)
+            .await?;
+        return Ok(Json(
+            json!({"ok":true,"message":"视觉模型连接成功","description":description}),
+        ));
+    }
     let result = state.providers.test_model(model).await?;
     Ok(Json(
         json!({"ok":true,"message":"连接成功，接口响应有效", "details":result}),

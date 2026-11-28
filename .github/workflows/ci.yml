@@ -14,6 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  resolve-pdf-dependencies:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve PDF parser dependencies
+        run: |
+          cargo update -p pdf-extract -p lopdf
+          git diff -- Cargo.lock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resolved-cargo-lock
+          path: Cargo.lock
+
   native:
     name: Native / ${{ matrix.os }}
     strategy:
@@ -201,7 +215,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [native, browser, container]
+    needs: [native, browser, container, resolve-pdf-dependencies]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     permissions:

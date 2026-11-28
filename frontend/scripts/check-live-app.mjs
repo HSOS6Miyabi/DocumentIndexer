@@ -80,6 +80,12 @@ const provider = createServer(async (request, response) => {
         results: body.documents.map((_, index) => ({ index, relevance_score: 1 - index / 100 })),
       }),
     );
+  } else if (request.url === '/vision') {
+    const image = body.messages?.[0]?.content?.find((item) => item.type === 'image_url');
+    assert.match(image?.image_url?.url || '', /^data:image\/(png|jpeg);base64,/);
+    assert.equal(body.stream, false);
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ choices: [{ message: { content: '图片展示了示例图形和可辨认的文字。' }, finish_reason: 'stop' }] }));
   } else if (request.url === '/chat') {
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     const slow = body.messages.at(-1).content.includes('慢速');
@@ -257,12 +263,14 @@ try {
     model('chat', '本地接口测试', 'llm', 'openai_chat', '/chat'),
     model('embedding', '本地嵌入测试', 'embedding', 'openai_embeddings', '/embeddings'),
     model('reranker', '本地重排测试', 'reranker', 'cohere', '/rerank'),
+    model('vision', '本地视觉测试', 'llm', 'openai_chat', '/vision'),
   ];
   config.default_llm_id = 'chat';
   config.rag.embedding_model_id = 'embedding';
   config.rag.reranker_model_id = 'reranker';
   config.rag.top_k = 3;
   await api('/config', config, 'PUT');
+  assert.equal((await api('/providers/test', { id: 'vision', vision: true })).ok, true);
   browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
   });
@@ -546,6 +554,23 @@ try {
   await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'recovery-narrow.png') });
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   await mobile.close();
+  const visionConfig = await api('/config');
+  visionConfig.indexing.vision = { model_id: 'vision', max_images: 1 };
+  await api('/config', visionConfig, 'PUT');
+  const visionRoots = await api('/roots');
+  let visionRoot = visionRoots.find((root) => root.name === 'OCR 文档测试');
+  if (!visionRoot) {
+    visionRoot = await api('/roots', { path: containerImage ? '/ocr-documents' : ocrFolder, name: '视觉文档测试', watch: false });
+  }
+  const visualQuery = { query: '示例图形', mode: 'keyword', root_ids: [visionRoot.id], top_k: 10 };
+  const visualHit = await eventually(async () => (await api('/search', visualQuery)).results.find((hit) => hit.extension === 'png' && hit.visual_source === '原始图片'), 120000);
+  const imageResponse = await fetch(url + '/api/documents/' + visualHit.document_id + '/image', { headers: { Authorization: 'Bearer ' + accessToken } });
+  assert.equal(imageResponse.ok, true);
+  assert.deepEqual(Buffer.from(await imageResponse.arrayBuffer()), await readFile(join(ocrFolder, 'ocr-sample.png')));
+  await eventually(async () => (await api('/search', { ...visualQuery, mode: 'vector' })).results.some((hit) => hit.document_id === visualHit.document_id), 120000);
+  visionConfig.indexing.vision.model_id = null;
+  await api('/config', visionConfig, 'PUT');
+  await eventually(async () => !(await api('/search', visualQuery)).results.some((hit) => hit.visual_source), 120000);
   assert.deepEqual(pageErrors, []);
   const beforeRestart = await eventually(async () => {
     const status = await api('/status');
@@ -657,6 +682,11 @@ try {
       await expect(viewer.getByLabel('PDF 总页数')).toContainText('/ 3');
       await viewer.getByRole('button', { name: '下一 PDF 页', exact: true }).click();
       await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '2');
+      const exported = page.waitForEvent('download');
+      await viewer.getByRole('button', { name: '下载预览 PDF', exact: true }).click();
+      const pdf = await exported;
+      assert.equal(pdf.suggestedFilename(), 'sample.pdf');
+      assert.deepEqual(await readFile(await pdf.path()), await readFile(join(officeFolder, name)));
     }
     await page.screenshot({ animations: 'disabled', path: join(screenshots, 'preview-' + name + '.png'), fullPage: true });
     await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
@@ -696,7 +726,8 @@ try {
           'directory creation',
           'directory browsing and document viewer',
           'Office 97-2003 DOC/XLS/PPT and modern DOCX/XLSX/PPTX original previews',
-          'original PDF and image-only PDF previews',
+          'original PDF and image-only PDF previews, byte-exact PDF export',
+          'vision model connection, image indexing, vector search, original image retrieval and index removal',
           ...(ocrAvailable ? ['real image and mixed PDF OCR, search and disabling OCR'] : []),
           ...(previewCapabilities.office_layout ? ['LibreOffice layout rendering of all six Office fixtures'] : []),
           ...(containerImage ? ['file download and read-only mutation rejection'] : ['create, edit, rename, upload, copy, move, download and delete original files', 'batch rename, ZIP operations, recycle and restore, readonly permissions and hard links']),

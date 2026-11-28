@@ -5570,6 +5570,8 @@ select {
 
 
 .layout-toolbar .office-zoom { flex-wrap: wrap; }
+.layout-toolbar .office-zoom select { width: auto; flex: 0 1 auto; max-width: 150px; }
+.vision-test-result { white-space: pre-wrap; overflow-wrap: anywhere; }
 .layout-page-input { display: flex; align-items: center; }
 .layout-page-input .input { width: 62px; text-align: center; min-height: 30px; }
 .layout-stage { display: flex; flex-direction: column; }
