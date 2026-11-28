@@ -1797,7 +1797,11 @@ mod tests {
         assert_eq!(job.status, "completed_with_errors");
         assert_eq!(job.removed, 1);
         assert!(engine.keyword_search(&query, 10)?.is_empty());
-        assert!(engine.vector_search(&query, "test", &[1.0, 0.0], 10)?.is_empty());
+        assert!(
+            engine
+                .vector_search(&query, "test", &[1.0, 0.0], 10)?
+                .is_empty()
+        );
         assert_eq!(engine.embedding_count("test")?, 0);
         drop(engine);
 
@@ -1806,7 +1810,9 @@ mod tests {
         fs::write(&path, "RecoveredDocumentMarker")?;
         assert_eq!(engine.reconcile(&root.id, &config)?.indexed, 1);
         assert_eq!(
-            engine.keyword_search(&request("RecoveredDocumentMarker"), 10)?.len(),
+            engine
+                .keyword_search(&request("RecoveredDocumentMarker"), 10)?
+                .len(),
             1
         );
         Ok(())

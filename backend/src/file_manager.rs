@@ -1111,8 +1111,11 @@ pub(crate) async fn write_text(
                         "文本内容超过编辑器处理限制"
                     );
                     ensure!(
-                        !request.content.chars().any(|character| character.is_control()
-                            && !matches!(character, '\n' | '\r' | '\t')),
+                        !request
+                            .content
+                            .chars()
+                            .any(|character| character.is_control()
+                                && !matches!(character, '\n' | '\r' | '\t')),
                         "文本包含不支持的控制字符"
                     );
                     let path = selected(&state.engine, &id, &request.path)?;

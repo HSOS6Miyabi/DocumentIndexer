@@ -961,7 +961,10 @@ async fn folder_upload_reuses_existing_directories_without_overwriting_files() {
         )
         .await;
     assert!(report["items"][0]["error"].is_string());
-    assert_eq!(fs::read(source.join("folder/old.txt")).unwrap(), b"original");
+    assert_eq!(
+        fs::read(source.join("folder/old.txt")).unwrap(),
+        b"original"
+    );
     let (status, bytes) = app
         .request(
             "PUT",
