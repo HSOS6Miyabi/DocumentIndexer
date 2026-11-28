@@ -13,7 +13,7 @@ import type { Document, PreviewTarget } from './types';
 import { api, errorText } from './api';
 import { Button, CopyButton, FileBadge, IconButton, formatDate } from './ui';
 import OfficePreview from './OfficePreview';
-import { officeKind } from './officeTypes';
+import { canPreviewFile } from './officeTypes';
 
 const PAGE_SIZE = 50_000;
 
@@ -125,7 +125,7 @@ export default function SourcePreview({
         <div className="source-path">{reference.path}</div>
         <div className="preview-actions">
           <CopyButton text={reference.path} label="复制路径" />
-          {officeKind(reference.extension) && <Button variant="secondary" onClick={() => setOfficeOpen(true)}>Office 预览</Button>}
+          {canPreviewFile(reference.extension) && <Button variant="secondary" onClick={() => setOfficeOpen(true)} >{reference.extension.toLowerCase() === 'pdf' ? 'PDF 预览' : 'Office 预览'}</Button>}
           <button
             className="text-button"
             onClick={() => sectionRef.current?.scrollIntoView({ behavior: 'smooth' })}

@@ -1,9 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, FileText, LoaderCircle, Minus, Plus, RefreshCw, X, Maximize2, ArrowDownToLine, AlertCircle, Grid3X3, Presentation } from 'lucide-react';
 import { api, authHeaders, errorText, requireOk } from './api';
 import { Button, CopyButton, FileBadge, IconButton, TextInput } from './ui';
-import type { OfficeBlock, OfficeData, OfficeFile, OfficeSection, PageSetup, SheetCell } from './officeTypes';
+import type { LayoutCapabilities, OfficeBlock, OfficeData, OfficeFile, OfficeSection, PageSetup, SheetCell } from './officeTypes';
+import { officeKind } from './officeTypes';
+const LayoutViewer = lazy(() => import('./LayoutViewer'));
 import { RichBlocks, bounded, position, rgb, twips } from './OfficeRich';
 
 interface Request {
@@ -278,6 +280,11 @@ function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; 
 }
 
 export default function OfficePreview({ file, onClose, onReadText }: { file: OfficeFile; onClose: () => void; onReadText?: () => void }) {
+  const isPdf = file.extension.toLowerCase() === 'pdf';
+  const nativeAvailable = officeKind(file.extension) !== null;
+  const [mode, setMode] = useState<'structured' | 'layout'>(nativeAvailable ? 'structured' : 'layout');
+  const [capabilities, setCapabilities] = useState<LayoutCapabilities | null>(null);
+  const [layoutRefresh, setLayoutRefresh] = useState(0);
   const [request, setRequest] = useState<Request>({ attempt: 0 });
   const [data, setData] = useState<OfficeData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -290,6 +297,14 @@ export default function OfficePreview({ file, onClose, onReadText }: { file: Off
   const url = previewPath(file, request);
   useEffect(() => {
     const controller = new AbortController();
+    api<LayoutCapabilities>('/preview/capabilities', { signal: controller.signal })
+      .then((value) => { if (!controller.signal.aborted) setCapabilities(value); })
+      .catch(() => { if (!controller.signal.aborted) setCapabilities({ office_layout: false, pdf: true, max_file_size_mb: 256 }); });
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
+    if (mode !== 'structured') { setLoading(false); return; }
+    const controller = new AbortController();
     setLoading(true);
     setError('');
     api<OfficeData>(url, { signal: controller.signal }).then((value) => {
@@ -300,7 +315,7 @@ export default function OfficePreview({ file, onClose, onReadText }: { file: Off
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, [url, request.attempt]);
+  }, [url, request.attempt, mode]);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const handler = (event: KeyboardEvent) => {
@@ -331,6 +346,7 @@ export default function OfficePreview({ file, onClose, onReadText }: { file: Off
     setRequest((current) => ({ ...current, sheet: data?.sheet?.index, row: data?.sheet?.row, column: data?.sheet?.column, ...change, revision: data?.revision, attempt: current.attempt + 1 }));
   }
   function reload() {
+    if (mode === 'layout') { setLayoutRefresh((value) => value + 1); return; }
     setData(null);
     setRequest((current) => ({ attempt: current.attempt + 1 }));
   }
@@ -349,27 +365,35 @@ export default function OfficePreview({ file, onClose, onReadText }: { file: Off
     finally { setDownloading(false); }
   }
   return createPortal(<div className="office-overlay">
-    <section className="office-dialog" role="dialog" aria-modal="true" aria-label="Office 文档预览" ref={panel}>
+    <section className="office-dialog" role="dialog" aria-modal="true" aria-label={isPdf ? "PDF 文档预览" : "Office 文档预览"} ref={panel}>
       <header className="office-dialog-header">
         <div className="office-document-name">
           <FileBadge extension={file.extension} />
-          <div><h2 title={file.title}>{file.title}</h2><p>{file.extension.toUpperCase()} · Office 预览{data?.author ? ' · ' + data.author : ''}</p></div>
+          <div><h2 title={file.title}>{file.title}</h2><p>{file.extension.toUpperCase()} · {mode === 'layout' ? '版式预览' : 'Office 预览'}{data?.author ? ' · ' + data.author : ''}</p></div>
         </div>
         <div className="office-header-actions">
+          {nativeAvailable && capabilities?.office_layout && <Button variant={mode === 'layout' ? 'primary' : 'secondary'} onClick={() => setMode(mode === 'layout' ? 'structured' : 'layout')}>{mode === 'layout' ? '结构化预览' : '版式预览'}</Button>}
           {onReadText && <Button variant="secondary" onClick={onReadText}><FileText size={16} />索引正文</Button>}
           {file.root_id && file.relative_path !== undefined && <IconButton label="下载原始文件" disabled={downloading} onClick={() => void download()}><ArrowDownToLine size={18} /></IconButton>}
-          <IconButton label="刷新 Office 预览" disabled={loading} onClick={reload}><RefreshCw size={17} /></IconButton>
-          <IconButton label="关闭 Office 预览" onClick={onClose}><X size={22} /></IconButton>
+          <IconButton label={isPdf ? "刷新 PDF 预览" : "刷新 Office 预览"} disabled={mode === "structured" && loading} onClick={reload}><RefreshCw size={17} /></IconButton>
+          <IconButton label={isPdf ? "关闭 PDF 预览" : "关闭 Office 预览"} onClick={onClose}><X size={22} /></IconButton>
         </div>
       </header>
-      {(error || downloadError) && <div className="office-error" role="alert"><AlertCircle size={18} /><span>{error || downloadError}</span>{error && <Button variant="secondary" onClick={reload}>重新读取文件</Button>}</div>}
-      {data?.warnings.length ? <details className="office-warnings"><summary>{data.warnings.length} 条解析提示</summary><ul>{data.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul></details> : null}
-      {loading && !data ? <div className="office-empty" role="status"><LoaderCircle className="spin" size={24} />正在解析原始 Office 文件…</div> : null}
-      {data && data.kind === 'word' && <WordViewer sections={data.sections} />}
-      {data && data.kind === 'slides' && <SlidesViewer sections={data.sections} />}
-      {data && data.kind === 'workbook' && <WorkbookViewer data={data} request={request} onRequest={update} busy={loading} />}
-      {!data && error && <div className="office-empty"><FileText size={32} />无法读取原始文件。{onReadText && <Button onClick={onReadText}>查看已索引正文</Button>}</div>}
-      <footer className="office-statusbar"><span title={file.path}>{file.path}</span>{loading && data && <span role="status">正在读取工作表…</span>}<span>本地解析 · 只读预览</span></footer>
+      {((mode === "structured" && error) || downloadError) && <div className="office-error" role="alert"><AlertCircle size={18} /><span>{downloadError || error}</span>{mode === "structured" && error && <Button variant="secondary" onClick={reload}>重新读取文件</Button>}</div>}
+      {mode === "structured" && data?.warnings.length ? <details className="office-warnings"><summary>{data.warnings.length} 条解析提示</summary><ul>{data.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul></details> : null}
+      {mode === "structured" && loading && !data ? <div className="office-empty" role="status"><LoaderCircle className="spin" size={24} />正在解析原始 Office 文件…</div> : null}
+      {mode === "structured" && data && data.kind === 'word' && <WordViewer sections={data.sections} />}
+      {mode === "structured" && data && data.kind === 'slides' && <SlidesViewer sections={data.sections} />}
+      {mode === "structured" && data && data.kind === 'workbook' && <WorkbookViewer data={data} request={request} onRequest={update} busy={loading} />}
+      {mode === "structured" && !data && error && <div className="office-empty"><FileText size={32} />无法读取原始文件。{onReadText && <Button onClick={onReadText}>查看已索引正文</Button>}</div>}
+      {mode === 'layout' && (isPdf || capabilities?.office_layout) && (
+        <Suspense fallback={<div className="office-empty" role="status"><LoaderCircle className="spin" size={22} />正在加载版式阅读器…</div>}>
+          <LayoutViewer file={file} refresh={layoutRefresh} />
+        </Suspense>
+      )}
+      {mode === 'layout' && !isPdf && capabilities === null && <div className="office-empty" role="status">正在读取版式预览配置…</div>}
+      {mode === 'layout' && !isPdf && capabilities && !capabilities.office_layout && <div className="office-empty"><FileText size={28} /><strong>此格式需要启用 LibreOffice 版式预览</strong><span>请在服务器上安装 LibreOffice 并设置 DOCUMENT_INDEXER_OFFICE_RENDERER 为其可执行文件的绝对路径。</span>{onReadText && <Button onClick={onReadText}>查看已索引正文</Button>}</div>}
+      <footer className="office-statusbar"><span title={file.path}>{file.path}</span>{mode === "structured" && loading && data && <span role="status">正在读取工作表…</span>}<span>本地解析 · 只读预览</span></footer>
     </section>
   </div>, document.body);
 }

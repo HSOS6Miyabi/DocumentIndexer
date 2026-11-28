@@ -35,9 +35,9 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 
 | 系统 | 压缩包 |
 | --- | --- |
-| Windows x64 | `document-indexer-0.1.4-windows-x64.zip` |
-| Linux x64 | `document-indexer-0.1.4-linux-x64.tar.gz` |
-| macOS Apple Silicon | `document-indexer-0.1.4-macos-arm64.tar.gz` |
+| Windows x64 | `document-indexer-0.1.5-windows-x64.zip` |
+| Linux x64 | `document-indexer-0.1.5-linux-x64.tar.gz` |
+| macOS Apple Silicon | `document-indexer-0.1.5-macos-arm64.tar.gz` |
 
 解压后即可运行其中的可执行文件。Linux 发布包在 Ubuntu 24.04 构建；容器镜像在 Debian Bookworm 构建。发布页面同时提供 `SHA256SUMS.txt`，可用于核对下载文件。
 
@@ -148,6 +148,29 @@ Docker 默认只读文档挂载适合检索与下载。如需管理文件，请�
 - PowerPoint（PPT、PPTX 及兼容扩展名）：逐张浏览幻灯片、背景色、文本框、图片、表格、演讲者备注和隐藏幻灯片；可切换至完整内容视图。
 
 预览在服务器使用 Rust 解析原文件，在浏览器中绘制。无需安装 Microsoft Office 或 LibreOffice，也不向第三方上传文档。版式采用解析出的文档结构、坐标及当前系统可用字体生成；复杂排版、图表、部分矢量图像和原软件打印分页可能存在差异。宏、外部链接及公式不会执行。预览支持最大 64 MiB 的源文件，单次 JSON 响应上限为 64 MiB。
+
+### PDF 与版式预览
+
+PDF 文件可直接打开内置阅读器，支持分页、缩放、旋转、密码输入、文本选择及下载。无需先建立索引。阅读器使用本地部署的 PDF.js，按需读取 PDF 字节范围，不调用外部服务。
+
+服务器可选安装 LibreOffice，并设置环境变量 `DOCUMENT_INDEXER_OFFICE_RENDERER` 为其可执行文件的绝对路径，重启服务后，Office 查看器会提供“版式预览”切换入口。该模式生成 PDF 以显示复杂表格、图表、图片与打印版式，也支持 ODT、ODP 和 RTF 等格式。默认仍使用 Rust 原生解析，适合快速阅读和检索。
+
+Linux 示例：
+
+```bash
+DOCUMENT_INDEXER_OFFICE_RENDERER=/usr/bin/soffice document-indexer serve
+```
+
+Windows PowerShell 示例：
+
+```powershell
+$env:DOCUMENT_INDEXER_OFFICE_RENDERER = 'C:\Program Files\LibreOffice\program\soffice.com'
+.\document-indexer.exe serve
+```
+
+macOS 使用 `/Applications/LibreOffice.app/Contents/MacOS/soffice`。Docker 可使用 `--build-arg INSTALL_OFFICE_RENDERER=1` 构建带转换程序的镜像，并在运行时传入 `-e DOCUMENT_INDEXER_OFFICE_RENDERER=/usr/bin/soffice`。
+
+版式预览在独立临时目录中使用隔离的 LibreOffice 用户配置，禁用宏、活动内容与自动更新外部链接。管理员应只对可信文档启用转换程序；对于不受信任的文件，建议使用默认原生结构化预览或在操作系统隔离环境中运行转换服务。PDF 输入及转换输出分别限制为 256 MiB，转换任务限制为 90 秒。使用有限容量的临时内存缓存，关闭后缓存可复用，闲置 15 分钟后失效。
 
 ## 文档格式
 

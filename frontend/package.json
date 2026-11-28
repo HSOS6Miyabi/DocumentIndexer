@@ -11,7 +11,9 @@
     "test:e2e": "playwright test",
     "test:live": "node scripts/check-live-app.mjs",
     "format": "prettier --write src tests *.ts *.json index.html public/*.svg",
-    "format:check": "prettier --check src tests *.ts *.json index.html public/*.svg"
+    "format:check": "prettier --check src tests *.ts *.json index.html public/*.svg",
+    "predev": "node scripts/prepare-pdfjs.mjs",
+    "prebuild": "node scripts/prepare-pdfjs.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

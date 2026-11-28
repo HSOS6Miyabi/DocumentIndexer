@@ -90,9 +90,11 @@ impl LayoutStore {
         while sessions.len() >= MAX_SESSIONS
             || sessions.iter().map(|s| s.data.len()).sum::<usize>().saturating_add(data.len()) > MAX_CACHED
         {
-            if sessions.pop_front().is_none() {
-                bail!("预览文件超出缓存容量");
-            }
+            let index = sessions
+                .iter()
+                .position(|session| session.clients == 0)
+                .context("版式预览缓存已满，请关闭其他预览窗口")?;
+            sessions.remove(index);
         }
         let ticket = LayoutTicket {
             id: uuid::Uuid::new_v4().to_string(),
@@ -202,10 +204,12 @@ const PROFILE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop>
   </item>
   <item oor:path="/org.openoffice.Office.Writer/Content/Update">
-    <prop oor:name="Link" oor:op="fuse"><value>0</value></prop>
+    <prop oor:name="Link" oor:op="fuse"><value>2</value></prop>
+    <prop oor:name="Field" oor:op="fuse"><value>false</value></prop>
+    <prop oor:name="Chart" oor:op="fuse"><value>false</value></prop>
   </item>
   <item oor:path="/org.openoffice.Office.Calc/Content/Update">
-    <prop oor:name="Link" oor:op="fuse"><value>2</value></prop>
+    <prop oor:name="Link" oor:op="fuse"><value>1</value></prop>
   </item>
 </oor:items>"#;
 

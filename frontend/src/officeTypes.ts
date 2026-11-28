@@ -15,6 +15,20 @@ export function officeKind(extension: string): OfficeKind | null {
   return null;
 }
 
+export function isLayoutOnly(extension: string) {
+  return ['pdf', 'odt', 'ott', 'odp', 'otp', 'ots', 'rtf'].includes(extension.toLowerCase());
+}
+
+export function canPreviewFile(extension: string) {
+  return officeKind(extension) !== null || isLayoutOnly(extension);
+}
+
+export interface LayoutCapabilities {
+  office_layout: boolean;
+  pdf: boolean;
+  max_file_size_mb: number;
+}
+
 export type OfficeKind = 'word' | 'workbook' | 'slides';
 export type RGB = [number, number, number];
 export type Alignment = 'left' | 'center' | 'right' | 'justify' | 'distribute';

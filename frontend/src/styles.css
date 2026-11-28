@@ -5562,3 +5562,25 @@ select {
   .office-formula-bar strong { min-width: 42px; }
   .office-flow-view { padding: 16px; }
 }
+
+
+.layout-toolbar .office-zoom { flex-wrap: wrap; }
+.layout-page-input { display: flex; align-items: center; }
+.layout-page-input .input { width: 62px; text-align: center; min-height: 30px; }
+.layout-stage { display: flex; flex-direction: column; }
+.layout-page-host { flex: 1; display: flex; align-items: safe center; justify-content: safe center; min-width: max-content; }
+.layout-page { position: relative; flex-shrink: 0; margin: 0 auto; background: white; box-shadow: 0 3px 15px rgba(0,0,0,.17); overflow: hidden; }
+.layout-canvas { display: block; }
+.layout-loading { flex-shrink: 0; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--muted); padding: 8px; font-size: 12px; }
+.layout-password { width: min(360px,100%); display: flex; flex-direction: column; gap: 14px; margin: 24px auto; padding: 20px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface); }
+.layout-text-layer { position: absolute; inset: 0; overflow: clip; line-height: 1; letter-spacing: normal; word-spacing: normal; text-size-adjust: none; transform-origin: 0 0; color: transparent; user-select: text; --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
+.layout-text-layer :is(span,br) { position: absolute; color: transparent; white-space: pre; transform-origin: 0 0; cursor: text; }
+.layout-text-layer > :not(.markedContent), .layout-text-layer .markedContent span:not(.markedContent) { --font-height: 0; --scale-x: 1; --rotate: 0deg; font-size: calc(var(--text-scale-factor) * var(--font-height)); transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
+.layout-text-layer .markedContent { display: contents; }
+.layout-text-layer ::selection { background: rgba(33, 120, 220, .32); color: transparent; }
+@media (max-width: 760px) {
+  .layout-page-input .input { width: 47px; }
+  .layout-toolbar .office-zoom select { max-width: 95px; }
+  .office-header-actions .button { max-width: 82px; }
+  .office-header-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 62%; }
+}

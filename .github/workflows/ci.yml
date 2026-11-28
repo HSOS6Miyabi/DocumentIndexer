@@ -14,22 +14,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  dependencies:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Resolve frontend dependencies
-        working-directory: frontend
-        run: |
-          npm install --package-lock-only --ignore-scripts
-          git diff -- package-lock.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: frontend-lockfile
-          path: frontend/package-lock.json
   native:
     name: Native / ${{ matrix.os }}
     strategy:
@@ -67,9 +51,12 @@ jobs:
           cache-on-failure: true
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Install POSIX ACL tools
+      - name: Install Linux ACL and document rendering tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y acl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk
+          echo "DOCUMENT_INDEXER_OFFICE_RENDERER=/usr/bin/soffice" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
       - name: Install browser for application test

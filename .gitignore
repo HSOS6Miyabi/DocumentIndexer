@@ -17,3 +17,4 @@
 *.sqlite-shm
 .DS_Store
 Thumbs.db
+/frontend/public/pdfjs/

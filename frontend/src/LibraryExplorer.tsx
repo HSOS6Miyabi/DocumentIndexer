@@ -14,7 +14,7 @@ import type { DirectoryEntries, DirectoryScope, DocumentReference, FileClipboard
 import { api, errorText } from './api';
 import { Button, EmptyState, FileBadge, PageHeader, formatDate } from './ui';
 import FileManager from './FileManager';
-import { officeKind, type OfficeFile } from './officeTypes';
+import { canPreviewFile, type OfficeFile } from './officeTypes';
 
 function formatSize(size: number | null) {
   if (size == null) return '';
@@ -210,11 +210,11 @@ export default function LibraryExplorer({
                     />
                     <button
                       className="explorer-entry-main"
-                      disabled={managing || entry.kind === 'symlink' || (entry.kind === 'file' && !entry.document_id && !officeKind(entry.extension))}
+                      disabled={managing || entry.kind === 'symlink' || (entry.kind === 'file' && !entry.document_id && !canPreviewFile(entry.extension))}
                       aria-label={`${entry.kind === 'directory' ? '打开目录' : '查看文档'} ${entry.name}`}
                       onClick={() => {
                         if (entry.kind === 'directory') onNavigate(entry.path);
-                        else if (entry.kind === 'file' && officeKind(entry.extension)) {
+                        else if (entry.kind === 'file' && canPreviewFile(entry.extension)) {
                           onOffice({
                             document_id: entry.document_id,
                             root_id: root.id,
@@ -247,8 +247,8 @@ export default function LibraryExplorer({
                           {entry.kind === 'directory'
                             ? '文件夹'
                             : entry.kind === 'symlink' ? '符号链接 · 选择后查看属性' : entry.document_id
-                              ? officeKind(entry.extension) ? '已索引 · Office 预览' : '已索引 · 可阅读正文'
-                              : officeKind(entry.extension) ? '尚未索引 · Office 预览' : '尚未索引'}
+                              ? canPreviewFile(entry.extension) ? '已索引 · 文档预览' : '已索引 · 可阅读正文'
+                              : canPreviewFile(entry.extension) ? '尚未索引 · 文档预览' : '尚未索引'}
                         </small>
                       </span>
                       {entry.kind === 'directory' ? (
