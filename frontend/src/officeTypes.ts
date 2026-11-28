@@ -19,8 +19,12 @@ export function isLayoutOnly(extension: string) {
   return ['pdf', 'odt', 'ott', 'odp', 'otp', 'ots', 'rtf'].includes(extension.toLowerCase());
 }
 
+export function isImage(extension: string) {
+  return ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(extension.toLowerCase());
+}
+
 export function canPreviewFile(extension: string) {
-  return officeKind(extension) !== null || isLayoutOnly(extension);
+  return officeKind(extension) !== null || isLayoutOnly(extension) || isImage(extension);
 }
 
 export interface LayoutCapabilities {

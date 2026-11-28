@@ -318,7 +318,7 @@ export default function SearchView({
                     <div className="result-meta">
                       <span>
                         <BookOpen size={13} />
-                        片段 {hit.chunk_index + 1}
+                        {hit.visual_source ? '图片语义 · ' + hit.visual_source : '片段 ' + (hit.chunk_index + 1)}
                       </span>
                       <span>{roots.find((root) => root.id === hit.root_id)?.name || '资料库'}</span>
                       <div>

@@ -73,6 +73,8 @@ pub(crate) struct Output {
     pub text: String,
     pub warnings: Vec<String>,
     pub retry: bool,
+    pub visual_offset: Option<usize>,
+    pub visuals: Vec<(String, String)>,
 }
 
 impl Output {
@@ -81,6 +83,8 @@ impl Output {
             text,
             warnings: Vec::new(),
             retry: false,
+            visual_offset: None,
+            visuals: Vec::new(),
         }
     }
 }

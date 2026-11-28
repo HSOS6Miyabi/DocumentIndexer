@@ -461,6 +461,7 @@ export default function ChatView({
                             <span>{sourceIndex + 1}</span>
                             <FileBadge extension={source.extension} />
                             <strong>{source.title}</strong>
+                            {source.visual_source && <span title={source.visual_source}>图片语义</span>}
                           </button>
                         ))}
                       </div>

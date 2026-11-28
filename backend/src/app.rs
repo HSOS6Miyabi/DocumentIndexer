@@ -301,6 +301,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/search", post(search))
         .route("/api/documents/{id}", get(document))
         .route(
+            "/api/documents/{id}/image",
+            get(crate::office_preview::indexed_image),
+        )
+        .route(
+            "/api/roots/{id}/image",
+            get(crate::office_preview::original_image),
+        )
+        .route(
             "/api/documents/{id}/office",
             get(crate::office_preview::indexed),
         )

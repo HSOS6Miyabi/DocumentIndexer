@@ -231,6 +231,8 @@ pub struct SearchHit {
     pub text: String,
     pub snippet: String,
     pub chunk_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_source: Option<String>,
     pub score: f32,
     pub lexical_score: Option<f32>,
     pub vector_score: Option<f32>,

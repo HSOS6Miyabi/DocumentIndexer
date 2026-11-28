@@ -170,7 +170,7 @@ impl Engine {
             CREATE TABLE IF NOT EXISTS chunks (
                 pk INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
                 document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                chunk_index INTEGER NOT NULL, text TEXT NOT NULL);
+                chunk_index INTEGER NOT NULL, text TEXT NOT NULL, visual_source TEXT);
             CREATE INDEX IF NOT EXISTS chunks_document ON chunks(document_id);
             CREATE TABLE IF NOT EXISTS vector_namespaces (namespace TEXT PRIMARY KEY, dimensions INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS embeddings (
@@ -179,6 +179,14 @@ impl Engine {
                 PRIMARY KEY(namespace,chunk_id));
             CREATE INDEX IF NOT EXISTS embeddings_chunk ON embeddings(chunk_id);
             CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, data TEXT NOT NULL, started_at TEXT NOT NULL);")?;
+        let has_visual_source: bool = db.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name='visual_source'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_visual_source {
+            db.execute("ALTER TABLE chunks ADD COLUMN visual_source TEXT", [])?;
+        }
         db.execute(
             "UPDATE roots SET status='pending',error=NULL WHERE status='indexing'",
             [],
@@ -814,8 +822,8 @@ impl Engine {
                 .to_ascii_lowercase();
             let use_ocr = config.indexing.ocr.enabled
                 && (extension == "pdf" || crate::ocr::is_image(&extension));
-            let vision_model = crate::vision::model(config)
-                .filter(|_| crate::vision::supports(&extension));
+            let vision_model =
+                crate::vision::model(config).filter(|_| crate::vision::supports(&extension));
             let use_vision = vision_model.is_some();
             if !extract::supported_extension(&extension) && !use_ocr && !use_vision {
                 job.skipped += 1;
@@ -957,6 +965,8 @@ impl Engine {
                 continue;
             }
             let mut chunk_spec = chunk_spec;
+            let mut visual_offset = None;
+            let mut visual_chunks = Vec::new();
             let content = match extracted {
                 Ok(output) => {
                     for warning in output.warnings {
@@ -1011,6 +1021,16 @@ impl Engine {
                         push_error(job, format!("{}: 未提取到文本", path.display()));
                         continue;
                     }
+                    visual_offset = output.visual_offset;
+                    for (label, description) in output.visuals {
+                        for text in extract::chunk_text(
+                            &description,
+                            config.rag.chunk_size,
+                            config.rag.chunk_overlap,
+                        ) {
+                            visual_chunks.push((text, Some(label.clone())));
+                        }
+                    }
                     output.text
                 }
                 Err(error) => {
@@ -1023,24 +1043,30 @@ impl Engine {
                             |row| row.get(0),
                         )
                         .optional()?;
-                    if (!use_ocr && !use_vision) || previous_hash.as_deref() != Some(hash.as_str()) {
+                    if (!use_ocr && !use_vision) || previous_hash.as_deref() != Some(hash.as_str())
+                    {
                         invalidated.insert(id);
                     }
                     push_error(job, format!("{}: {error:#}", path.display()));
                     continue;
                 }
             };
-            let chunks =
-                extract::chunk_text(&content, config.rag.chunk_size, config.rag.chunk_overlap);
+            let chunks = extract::chunk_text(
+                &content[..visual_offset.unwrap_or(content.len())],
+                config.rag.chunk_size,
+                config.rag.chunk_overlap,
+            )
+            .into_iter()
+            .map(|text| (text, None))
+            .chain(visual_chunks);
             let title = path
                 .file_name()
                 .and_then(|x| x.to_str())
                 .unwrap_or(&path_string)
                 .to_owned();
             let hits: Vec<SearchHit> = chunks
-                .into_iter()
                 .enumerate()
-                .map(|(i, text)| SearchHit {
+                .map(|(i, (text, visual_source))| SearchHit {
                     chunk_id: if use_ocr || use_vision {
                         stable_id(&format!(
                             "{id}\0{hash}\0{}\0{i}\0{}",
@@ -1056,6 +1082,7 @@ impl Engine {
                     path: path_string.clone(),
                     extension: extension.clone(),
                     chunk_index: i,
+                    visual_source,
                     snippet: text.chars().take(320).collect(),
                     text,
                     ..Default::default()
@@ -1076,8 +1103,8 @@ impl Engine {
             tx.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
             for hit in &hits {
                 tx.execute(
-                    "INSERT INTO chunks(id,document_id,chunk_index,text) VALUES(?1,?2,?3,?4)",
-                    params![hit.chunk_id, id, hit.chunk_index as i64, hit.text],
+                    "INSERT INTO chunks(id,document_id,chunk_index,text,visual_source) VALUES(?1,?2,?3,?4,?5)",
+                    params![hit.chunk_id, id, hit.chunk_index as i64, hit.text, hit.visual_source],
                 )?;
             }
             tx.execute(
@@ -1209,7 +1236,7 @@ impl Engine {
         let mut text = lock(&self.text)?;
         text.writer.delete_all_documents()?;
         let db = lock(&self.db)?;
-        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index FROM chunks c JOIN documents d ON d.id=c.document_id")?;
+        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source FROM chunks c JOIN documents d ON d.id=c.document_id")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             text.add(&row_to_hit(row)?)?;
@@ -1290,7 +1317,7 @@ impl Engine {
             }
         }
         let db = lock(&self.db)?;
-        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.id=?1")?;
+        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.id=?1")?;
         let mut hits = Vec::with_capacity(scored.len());
         for (id, score) in scored {
             if let Some(mut hit) = stmt.query_row([id], row_to_hit).optional()?
@@ -1530,7 +1557,7 @@ impl Engine {
                 })?
         };
         let db = lock(&self.db)?;
-        let mut stmt=db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.pk=?1")?;
+        let mut stmt=db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.pk=?1")?;
         let mut hits = Vec::with_capacity(matches.keys.len());
         for (key, distance) in matches.keys.into_iter().zip(matches.distances) {
             if let Some(mut hit) = stmt.query_row([key as i64], row_to_hit).optional()?
@@ -1662,6 +1689,7 @@ fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
         snippet: text.chars().take(320).collect(),
         text,
         chunk_index: row.get::<_, i64>(7)? as usize,
+        visual_source: row.get(8)?,
         ..Default::default()
     })
 }

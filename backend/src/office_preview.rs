@@ -140,11 +140,11 @@ fn read_file(path: &FsPath) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         ordinary(&metadata) && metadata.is_file(),
-        "请选择普通 Office 文件"
+        "请选择普通文件"
     );
     ensure!(
         metadata.len() <= INPUT_LIMIT as u64,
-        "Office 预览支持最大 64 MiB 的文件"
+        "原始文件预览支持最大 64 MiB 的文件"
     );
     let file = File::open(path)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -426,6 +426,54 @@ pub(crate) async fn indexed(
     Query(request): Query<PreviewRequest>,
 ) -> ApiResult<Response> {
     render(state, None, id, request).await
+}
+
+async fn image_response(
+    state: Arc<AppState>,
+    root: Option<String>,
+    id: String,
+    request: PreviewRequest,
+) -> ApiResult<Response> {
+    let (bytes, mime) = blocking(move || {
+        state.engine.with_file_read(|| {
+            let path = if let Some(root) = root {
+                selected(
+                    &state.engine,
+                    &root,
+                    request.path.as_deref().context("缺少原始文件路径")?,
+                )?
+            } else {
+                indexed_path(&state.engine, &id)?
+            };
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            ensure!(crate::vision::is_image(&extension), "不支持此图片格式");
+            let bytes = read_file(&path)?;
+            let mime = crate::vision::mime(&bytes).context("图片格式无效")?;
+            Ok((bytes, mime))
+        })
+    })
+    .await?;
+    Ok(([(header::CONTENT_TYPE, mime)], Body::from(bytes)).into_response())
+}
+
+pub(crate) async fn original_image(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<PreviewRequest>,
+) -> ApiResult<Response> {
+    image_response(state, Some(id), String::new(), request).await
+}
+
+pub(crate) async fn indexed_image(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<PreviewRequest>,
+) -> ApiResult<Response> {
+    image_response(state, None, id, request).await
 }
 
 #[cfg(test)]

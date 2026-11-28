@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, FileText, LoaderCircle, Minus, Plus, RefreshCw, X, Maximize2, ArrowDownToLine, AlertCircle, Grid3X3, Presentation } from 'lucide-react';
-import { api, authHeaders, errorText, requireOk } from './api';
+import { api, authHeaders, errorText, saveDownload } from './api';
 import { Button, CopyButton, FileBadge, IconButton, TextInput } from './ui';
 import type { LayoutCapabilities, OfficeBlock, OfficeData, OfficeFile, OfficeSection, PageSetup, SheetCell } from './officeTypes';
-import { officeKind } from './officeTypes';
+import { isImage, officeKind } from './officeTypes';
+import ImagePreview from './ImagePreview';
 const LayoutViewer = lazy(() => import('./LayoutViewer'));
 import { RichBlocks, bounded, position, rgb, twips } from './OfficeRich';
 
@@ -279,7 +280,12 @@ function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; 
   </>;
 }
 
-export default function OfficePreview({ file, onClose, onReadText }: { file: OfficeFile; onClose: () => void; onReadText?: () => void }) {
+type PreviewProps = { file: OfficeFile; onClose: () => void; onReadText?: () => void };
+export default function OfficePreview(props: PreviewProps) {
+  return isImage(props.file.extension) ? <ImagePreview {...props} /> : <DocumentPreview {...props} />;
+}
+
+function DocumentPreview({ file, onClose, onReadText }: PreviewProps) {
   const isPdf = file.extension.toLowerCase() === 'pdf';
   const nativeAvailable = officeKind(file.extension) !== null;
   const [mode, setMode] = useState<'structured' | 'layout'>(nativeAvailable ? 'structured' : 'layout');
@@ -355,12 +361,8 @@ export default function OfficePreview({ file, onClose, onReadText }: { file: Off
     setDownloading(true);
     setDownloadError('');
     try {
-      const response = await fetch('/api/roots/' + encodeURIComponent(file.root_id) + '/file?' + new URLSearchParams({ path: file.relative_path }), { headers: authHeaders() });
-      await requireOk(response);
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement('a');
-      link.href = url; link.download = file.title; document.body.append(link); link.click(); link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const url = '/api/roots/' + encodeURIComponent(file.root_id) + '/file?' + new URLSearchParams({ path: file.relative_path });
+      await saveDownload(file.title, () => fetch(url, { headers: authHeaders() }));
     } catch (error) { setDownloadError(errorText(error)); }
     finally { setDownloading(false); }
   }

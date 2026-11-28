@@ -120,6 +120,7 @@ export interface SearchHit {
   text: string;
   snippet: string;
   chunk_index: number;
+  visual_source?: string | null;
   score: number;
   lexical_score: number | null;
   vector_score: number | null;

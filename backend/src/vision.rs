@@ -51,7 +51,7 @@ pub(crate) fn settings_changed(previous: &AppConfig, current: &AppConfig) -> boo
 }
 
 pub(crate) fn chunk_spec(base: &str, model: &ModelConfig, max_images: usize) -> String {
-    format!("{base}:vision1:{}:{max_images}", embedding_namespace(model))
+    format!("{base}:vision2:{}:{max_images}", embedding_namespace(model))
 }
 
 pub(crate) fn is_image(extension: &str) -> bool {
@@ -75,14 +75,34 @@ pub(crate) fn mime(bytes: &[u8]) -> Option<&'static str> {
 fn package(extension: &str) -> bool {
     matches!(
         extension,
-        "docx" | "docm" | "dotx" | "dotm" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx"
-            | "potm" | "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xlsb" | "odt" | "odp"
-            | "ods" | "epub"
+        "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "pptx"
+            | "pptm"
+            | "ppsx"
+            | "ppsm"
+            | "potx"
+            | "potm"
+            | "xlsx"
+            | "xlsm"
+            | "xltx"
+            | "xltm"
+            | "xlam"
+            | "xlsb"
+            | "odt"
+            | "odp"
+            | "ods"
+            | "epub"
     )
 }
 
 fn legacy(extension: &str) -> bool {
-    matches!(extension, "doc" | "dot" | "ppt" | "pps" | "pot" | "xls" | "xlt")
+    matches!(
+        extension,
+        "doc" | "dot" | "ppt" | "pps" | "pot" | "xls" | "xlt"
+    )
 }
 
 pub(crate) fn supports(extension: &str) -> bool {
@@ -147,13 +167,18 @@ impl Analyzer<'_> {
                 }
             }
         };
-        let label: String = label.chars().filter(|ch| !ch.is_control()).take(500).collect();
+        let label: String = label
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(500)
+            .collect();
         let fragment = format!("\n\n[图片语义：{label}]\n{text}");
         ensure!(
             self.output.text.len() + fragment.len() <= MAX_EXTRACTED_BYTES,
             "图片描述超过文档文本大小限制"
         );
         self.output.text.push_str(&fragment);
+        self.output.visuals.push((label, text));
         Ok(())
     }
 
@@ -264,7 +289,7 @@ impl Analyzer<'_> {
                 } else if let Some(array) = item.as_array() {
                     stack.extend(array.iter().rev());
                 } else if let Some(object) = item.as_object() {
-                    stack.extend(object.values().rev());
+                    stack.extend(object.values());
                 }
             }
         }
@@ -287,6 +312,8 @@ pub(crate) fn augment(
             text: String::new(),
             warnings: vec![format!("正文提取失败：{error}")],
             retry: true,
+            visual_offset: None,
+            visuals: Vec::new(),
         },
     };
     // The scanner is synchronous. Own the async runtime on a separate thread
@@ -333,7 +360,9 @@ pub(crate) fn augment(
                 output.text.len() + analyzed.text.len() <= MAX_EXTRACTED_BYTES,
                 "文档及图片描述超过文本大小限制"
             );
+            output.visual_offset = Some(output.text.len());
             output.text.push_str(&analyzed.text);
+            output.visuals = analyzed.visuals;
         }
         Err(error) => {
             output.retry = true;
