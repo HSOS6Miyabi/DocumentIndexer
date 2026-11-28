@@ -293,6 +293,9 @@ mod windows {
 
     pub(super) fn write(path: &Path, acl: &str) -> Result<()> {
         ensure!(acl.starts_with("D:"), "请输入 D: 开头的 Windows DACL SDDL");
+        if read(path)?.1 == acl {
+            return Ok(());
+        }
         let path = wide(path);
         let acl: Vec<u16> = acl.encode_utf16().chain([0]).collect();
         let mut descriptor = ptr::null_mut();

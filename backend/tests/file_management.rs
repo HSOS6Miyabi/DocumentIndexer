@@ -512,6 +512,26 @@ async fn hard_links_properties_and_readonly_permissions() {
             )
             .await;
         assert_eq!(after["acl"], acl);
+        #[cfg(windows)]
+        {
+            // Protect the existing access entries without changing their grants.
+            let (flags, entries) = acl.split_once('(').unwrap();
+            if !flags.contains('P') {
+                let protected = format!("D:P({entries}");
+                succeeded(&app.operation(&app.source, json!({"action":"permissions","path":"original.txt","acl":protected})).await);
+                let (_, changed) = app
+                    .json(
+                        "GET",
+                        &app.source,
+                        "properties?path=original.txt",
+                        Value::Null,
+                    )
+                    .await;
+                let updated = changed["acl"].as_str().unwrap();
+                assert!(updated.split_once('(').unwrap().0.contains('P'));
+                assert_eq!(fs::read_to_string(&path).unwrap(), "hard link");
+            }
+        }
     } else {
         assert!(properties["acl_error"].is_string());
     }
