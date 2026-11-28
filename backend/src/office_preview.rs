@@ -74,6 +74,7 @@ pub(crate) fn open_office(bytes: Vec<u8>, extension: &str, strict: bool) -> Resu
 #[derive(Default, Deserialize)]
 pub(crate) struct PreviewRequest {
     path: Option<String>,
+    asset: Option<String>,
     sheet: Option<usize>,
     row: Option<u32>,
     column: Option<u32>,
@@ -447,8 +448,13 @@ async fn image_response(
                 .and_then(|value| value.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            ensure!(crate::vision::is_image(&extension), "不支持此图片格式");
             let bytes = read_file(&path)?;
+            let bytes = if let Some(asset) = &request.asset {
+                crate::vision::embedded_image(&extension, &bytes, asset)?
+            } else {
+                ensure!(crate::vision::is_image(&extension), "不支持此图片格式");
+                bytes
+            };
             let mime = crate::vision::mime(&bytes).context("图片格式无效")?;
             Ok((bytes, mime))
         })

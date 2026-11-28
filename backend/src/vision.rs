@@ -98,6 +98,42 @@ fn package(extension: &str) -> bool {
     )
 }
 
+fn media_path(extension: &str, name: &str) -> bool {
+    let media = name.starts_with("word/media/")
+        || name.starts_with("ppt/media/")
+        || name.starts_with("xl/media/")
+        || name.starts_with("Pictures/")
+        || extension == "epub";
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    media && is_image(&ext)
+}
+
+pub(crate) fn embedded_image(extension: &str, bytes: &[u8], asset: &str) -> Result<Vec<u8>> {
+    ensure!(
+        package(extension) && media_path(extension, asset),
+        "不支持此文档图片资源"
+    );
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let entry = archive.by_name(asset)?;
+    ensure!(
+        !entry.is_dir() && entry.size() <= IMAGE_LIMIT as u64,
+        "图片资源超过大小限制"
+    );
+    let mut image = Vec::new();
+    entry
+        .take(IMAGE_LIMIT as u64 + 1)
+        .read_to_end(&mut image)?;
+    ensure!(
+        image.len() <= IMAGE_LIMIT && mime(&image).is_some(),
+        "图片资源无效"
+    );
+    Ok(image)
+}
+
 fn legacy(extension: &str) -> bool {
     matches!(
         extension,
@@ -191,17 +227,7 @@ impl Analyzer<'_> {
             }
             let mut entry = archive.by_index(index)?;
             let name = entry.name().to_owned();
-            let media = name.starts_with("word/media/")
-                || name.starts_with("ppt/media/")
-                || name.starts_with("xl/media/")
-                || name.starts_with("Pictures/")
-                || extension == "epub";
-            let ext = Path::new(&name)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !media || !is_image(&ext) || entry.is_dir() {
+            if !media_path(extension, &name) || entry.is_dir() {
                 continue;
             }
             if entry.size() > IMAGE_LIMIT as u64 {
@@ -220,7 +246,7 @@ impl Analyzer<'_> {
     async fn pdf_pages(&mut self, data_dir: &Path, bytes: &[u8]) -> Result<()> {
         let renderer = ocr::executable("DOCUMENT_INDEXER_PDFTOPPM", "pdftoppm")
             .context("PDF 图片语义分析需要安装 Poppler")?;
-        let count = pdf_extract::extract_text_from_mem_by_pages(bytes)?.len();
+        let count = lopdf::Document::load_mem(bytes)?.get_pages().len();
         let workspace = ocr::workspace(data_dir)?;
         let directory = workspace.path();
         std::fs::write(directory.join("input.pdf"), bytes)?;

@@ -5,6 +5,8 @@ export interface OfficeFile {
   title: string;
   path: string;
   extension: string;
+  image_asset?: string;
+  initial_page?: number;
 }
 
 export function officeKind(extension: string): OfficeKind | null {
@@ -21,6 +23,13 @@ export function isLayoutOnly(extension: string) {
 
 export function isImage(extension: string) {
   return ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(extension.toLowerCase());
+}
+
+export function isEmbeddedImage(extension: string, source?: string | null) {
+  return !!source && isImage(source.split('.').at(-1) || '') &&
+    (source.startsWith('word/media/') || source.startsWith('ppt/media/') ||
+      source.startsWith('xl/media/') || source.startsWith('Pictures/') ||
+      extension.toLowerCase() === 'epub');
 }
 
 export function canPreviewFile(extension: string) {

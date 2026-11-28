@@ -282,7 +282,7 @@ function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; 
 
 type PreviewProps = { file: OfficeFile; onClose: () => void; onReadText?: () => void };
 export default function OfficePreview(props: PreviewProps) {
-  return isImage(props.file.extension) ? <ImagePreview {...props} /> : <DocumentPreview {...props} />;
+  return props.file.image_asset || isImage(props.file.extension) ? <ImagePreview {...props} /> : <DocumentPreview {...props} />;
 }
 
 function DocumentPreview({ file, onClose, onReadText }: PreviewProps) {

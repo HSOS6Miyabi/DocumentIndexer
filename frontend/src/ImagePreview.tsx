@@ -10,9 +10,14 @@ export default function ImagePreview({ file, onClose, onReadText }: {
   onClose: () => void;
   onReadText?: () => void;
 }) {
-  const endpoint = file.root_id && file.relative_path !== undefined
-    ? '/api/roots/' + encodeURIComponent(file.root_id) + '/image?' + new URLSearchParams({ path: file.relative_path })
-    : '/api/documents/' + encodeURIComponent(file.document_id || '') + '/image';
+  const query = new URLSearchParams();
+  if (file.relative_path !== undefined) query.set('path', file.relative_path);
+  if (file.image_asset) query.set('asset', file.image_asset);
+  const endpoint = (file.root_id && file.relative_path !== undefined
+    ? '/api/roots/' + encodeURIComponent(file.root_id) + '/image'
+    : '/api/documents/' + encodeURIComponent(file.document_id || '') + '/image') + (query.size ? '?' + query : '');
+  const title = file.image_asset ? file.image_asset.split('/').at(-1) || file.title : file.title;
+  const extension = title.split('.').at(-1) || file.extension;
   const [image, setImage] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -89,8 +94,8 @@ export default function ImagePreview({ file, onClose, onReadText }: {
       <section className="office-dialog" role="dialog" aria-modal="true" aria-label="图片预览" ref={panel}>
         <header className="office-dialog-header">
           <div className="office-document-name">
-            <FileBadge extension={file.extension} />
-            <div><h2 title={file.title}>{file.title}</h2><p>{file.extension.toUpperCase()}{dimensions && ' · ' + dimensions}</p></div>
+            <FileBadge extension={extension} />
+            <div><h2 title={title}>{title}</h2><p>{extension.toUpperCase()}{dimensions && ' · ' + dimensions}</p></div>
           </div>
           <div className="office-header-actions">
             <Button variant="secondary" disabled={!image || !!error} onClick={() => setFit((value) => !value)}>
@@ -104,9 +109,9 @@ export default function ImagePreview({ file, onClose, onReadText }: {
         {error && <div className="office-error" role="alert"><AlertCircle size={18} /><span>{error}</span></div>}
         {loading && <div className="office-empty" role="status"><LoaderCircle className="spin" size={24} />正在读取图片…</div>}
         {image && !error && <div className={'image-preview-stage' + (fit ? ' fit' : '')}>
-          <img src={image} alt={file.title} onLoad={(event) => setDimensions(event.currentTarget.naturalWidth + ' × ' + event.currentTarget.naturalHeight)} onError={() => setError('无法解码此图片')} />
+          <img src={image} alt={title} onLoad={(event) => setDimensions(event.currentTarget.naturalWidth + ' × ' + event.currentTarget.naturalHeight)} onError={() => setError('无法解码此图片')} />
         </div>}
-        <footer className="office-statusbar"><span title={file.path}>{file.path}</span><span>原始图片 · 只读预览</span></footer>
+        <footer className="office-statusbar"><span title={file.path}>{file.path}</span><span>{file.image_asset ? '文档内嵌图片' : '原始图片'} · 只读预览</span></footer>
       </section>
     </div>,
     document.body,

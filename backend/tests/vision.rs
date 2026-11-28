@@ -131,6 +131,20 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
 
     scan(engine.clone(), root.id.clone(), config.clone()).await;
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    if std::env::var_os("DOCUMENT_INDEXER_TEST_OCR").is_some() {
+        fs::write(
+            folder.join("sample.pdf"),
+            include_bytes!("../test-data/sample.pdf"),
+        )
+        .unwrap();
+        config.indexing.vision.max_images = 1;
+        scan(engine.clone(), root.id.clone(), config.clone()).await;
+        let pdf = engine.keyword_search(&query, 10).unwrap();
+        assert!(
+            pdf.iter()
+                .any(|hit| hit.visual_source.as_deref() == Some("PDF 第 1 页"))
+        );
+    }
     config.indexing.vision.model_id = None;
     scan(engine.clone(), root.id.clone(), config).await;
     assert!(engine.keyword_search(&query, 10).unwrap().is_empty());

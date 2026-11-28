@@ -13,7 +13,7 @@ import type { Document, PreviewTarget } from './types';
 import { api, errorText } from './api';
 import { Button, CopyButton, FileBadge, IconButton, formatDate } from './ui';
 import OfficePreview from './OfficePreview';
-import { canPreviewFile, isImage } from './officeTypes';
+import { canPreviewFile, isEmbeddedImage, isImage } from './officeTypes';
 
 const PAGE_SIZE = 50_000;
 
@@ -27,7 +27,10 @@ export default function SourcePreview({
   const hit = target.type === 'source' ? target.hit : null;
   const reference = target.type === 'source' ? target.hit : target.document;
   const title = hit ? '来源预览' : '文档查看';
-  const [officeOpen, setOfficeOpen] = useState(false);
+  const [officeOpen, setOfficeOpen] = useState<'document' | 'asset' | null>(null);
+  const visualSource = hit?.visual_source;
+  const embedded = isEmbeddedImage(reference.extension, visualSource);
+  const pdfPage = reference.extension.toLowerCase() === 'pdf' ? Number(/^PDF 第 (\d+) 页$/.exec(visualSource || '')?.[1] || 1) : undefined;
   const [pageRequest, setPageRequest] = useState({
     documentId: reference.document_id,
     offset: 0,
@@ -125,7 +128,8 @@ export default function SourcePreview({
         <div className="source-path">{reference.path}</div>
         <div className="preview-actions">
           <CopyButton text={reference.path} label="复制路径" />
-          {canPreviewFile(reference.extension) && <Button variant="secondary" onClick={() => setOfficeOpen(true)} >{isImage(reference.extension) ? '图片预览' : reference.extension.toLowerCase() === 'pdf' ? 'PDF 预览' : 'Office 预览'}</Button>}
+          {canPreviewFile(reference.extension) && <Button variant="secondary" onClick={() => setOfficeOpen('document')} >{isImage(reference.extension) ? '图片预览' : reference.extension.toLowerCase() === 'pdf' ? 'PDF 预览' : 'Office 预览'}</Button>}
+          {embedded && <Button variant="secondary" onClick={() => setOfficeOpen('asset')}>查看内嵌图片</Button>}
           <button
             className="text-button"
             onClick={() => sectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
@@ -200,7 +204,7 @@ export default function SourcePreview({
           {document && <pre>{document.content || '本页没有可显示的文本。'}</pre>}
         </section>
       </div>
-      {officeOpen && <OfficePreview file={reference} onClose={() => setOfficeOpen(false)} onReadText={() => setOfficeOpen(false)} />}
+      {officeOpen && <OfficePreview file={{ ...reference, initial_page: pdfPage, image_asset: officeOpen === 'asset' ? visualSource || undefined : undefined }} onClose={() => setOfficeOpen(null)} onReadText={() => setOfficeOpen(null)} />}
     </aside>
   );
 }

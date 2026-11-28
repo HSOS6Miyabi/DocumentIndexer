@@ -1690,6 +1690,47 @@ test('failed PDF loading releases its preview session without closing the viewer
 });
 
 
+test('vision settings persist model and per-document limit', async ({ page }) => {
+  const state = await setup(page);
+  await navigate(page, '模型与设置');
+  await page.getByRole('tab', { name: '索引与监听' }).click();
+  await page.getByRole('combobox', { name: '视觉模型', exact: true }).selectOption('llm1');
+  await page.getByRole('spinbutton', { name: /每份文档分析数量上限/ }).fill('12');
+  await page.getByRole('button', { name: '保存设置', exact: true }).click();
+  await expect.poll(() => state.config().indexing.vision).toEqual({ model_id: 'llm1', max_images: 12 });
+  await page.reload();
+  await navigate(page, '模型与设置');
+  await page.getByRole('tab', { name: '索引与监听' }).click();
+  await expect(page.getByRole('combobox', { name: '视觉模型', exact: true })).toHaveValue('llm1');
+  await expect(page.getByRole('spinbutton', { name: /每份文档分析数量上限/ })).toHaveValue('12');
+});
+
+test('visual search result displays the exact embedded image', async ({ page }, info) => {
+  await setup(page);
+  const visual = { ...hit, document_id: 'visual-doc', title: '插图.docx', extension: 'docx', visual_source: 'word/media/image1.png', text: '森林和山脉', snippet: '森林和山脉' };
+  const png = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'ocr-sample.png'));
+  await page.route('**/api/search', (route) => route.fulfill({ json: { results: [visual], mode: 'hybrid', took_ms: 5, warnings: [] } }));
+  await page.route('**/api/documents/visual-doc?**', (route) => route.fulfill({ json: { ...visual, id: visual.document_id, content: visual.text, modified_at: null, offset: 0, total_characters: 5, next_offset: null } }));
+  await page.route('**/api/documents/visual-doc/image?**', (route) => {
+    expect(new URL(route.request().url()).searchParams.get('asset')).toBe('word/media/image1.png');
+    return route.fulfill({ body: png, contentType: 'image/png' });
+  });
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('山地自然景观');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.getByRole('heading', { name: visual.title, exact: true }).click();
+  const source = page.getByRole('complementary', { name: '来源预览' });
+  await expect(source.getByText('图片语义 · word/media/image1.png', { exact: true })).toBeVisible();
+  await source.getByRole('button', { name: '查看内嵌图片' }).click();
+  const viewer = page.getByRole('dialog', { name: '图片预览' });
+  await expect(viewer.getByRole('img', { name: 'image1.png' })).toBeVisible();
+  await expect.poll(() => viewer.getByRole('img', { name: 'image1.png' }).evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+  await page.screenshot({ path: info.outputPath('embedded-image-preview.png'), fullPage: true, animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  await expect(source).toBeVisible();
+});
+
 test('OCR settings check installed engines and persist languages and page limits', async ({ page }) => {
   const state = await setup(page);
   await navigate(page, '模型与设置');

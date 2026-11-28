@@ -824,6 +824,7 @@ dependencies = [
  "globset",
  "http-body-util",
  "libc",
+ "lopdf",
  "mime_guess",
  "notify",
  "office_oxide",

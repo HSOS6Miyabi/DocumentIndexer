@@ -126,6 +126,9 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
         if (!disposed) {
           passwordCallback.current = null;
           setPasswordPrompt('');
+          const initialPage = Math.min(document.numPages, Math.max(1, file.initial_page || 1));
+          setPage(initialPage);
+          setPageInput(String(initialPage));
           setPdf(document);
           setStatus('正在绘制页面…');
         }
@@ -148,7 +151,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
       passwordCallback.current = null;
       disposeSession();
     };
-  }, [url, refresh, attempt]);
+  }, [url, refresh, attempt, file.initial_page]);
 
   useEffect(() => {
     if (!ticket) return;
