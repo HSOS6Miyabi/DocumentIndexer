@@ -89,6 +89,8 @@ async function setup(page: Page, populated = true) {
         indexing: false,
         last_error: null,
       });
+    if (path === '/api/ocr/capabilities')
+      return json({ image_ocr: true, pdf_ocr: true, languages: ['chi_sim', 'eng'], error: null });
     if (path === '/api/config') {
       if (method === 'PUT') {
         config = body;
@@ -1672,4 +1674,21 @@ test('failed PDF loading releases its preview session without closing the viewer
   await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
   await expect(viewer).toHaveCount(0);
   expect(released).toBe(1);
+});
+
+
+test('OCR settings check installed engines and persist languages and page limits', async ({ page }) => {
+  const state = await setup(page);
+  await navigate(page, '模型与设置');
+  await page.getByRole('tab', { name: '索引与监听' }).click();
+  await expect(page.getByText('图片与 PDF OCR 可用', { exact: true })).toBeVisible();
+  await page.getByRole('switch', { name: '启用 OCR', exact: true }).click();
+  await page.getByRole('textbox', { name: 'OCR 语言', exact: true }).fill('eng');
+  await page.getByRole('spinbutton', { name: /PDF OCR 页数上限/ }).fill('12');
+  await page.getByRole('button', { name: '保存设置', exact: true }).click();
+  await expect.poll(() => state.config().indexing.ocr).toEqual({ enabled: true, languages: 'eng', max_pages: 12 });
+  await expect(page.getByRole('switch', { name: '启用 OCR', exact: true })).toBeChecked();
+  await page.getByRole('button', { name: '重新检查', exact: true }).click();
+  await expect(page.getByText('图片与 PDF OCR 可用', { exact: true })).toBeVisible();
+  await noOverflow(page);
 });

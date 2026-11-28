@@ -15,6 +15,7 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 - **三种检索模式**：经典全文检索、向量检索、混合检索。可以独立搜索，也可以在对话中选择检索模式。
 - **中文全文检索**：Tantivy 倒排索引与 Jieba 中文分词，支持文件名、路径和正文搜索，以及目录和文件类型过滤。
 - **目录与文档查看**：浏览资料库中的文件夹和文件，使用面包屑返回上级目录，打开已索引文档并分页阅读正文。
+- **本地 OCR**：识别扫描版 PDF 和 PNG、JPEG、TIFF、BMP、WebP 图片，支持简体中文及其他已安装语言。
 - **Office 预览**：在浏览器中阅读 Word 文档、Excel 工作簿和 PowerPoint 幻灯片，支持 Office 97–2003 二进制格式。
 - **文件管理**：新建、重命名、复制、移动、批量删除、文件及目录上传下载、原始文本编辑与文件内容替换。
 - **当前目录检索**：从目录查看器进入搜索或对话，默认仅检索当前目录的文件，也可以选择包含子目录。经典、向量与混合检索使用相同的范围设置。
@@ -35,9 +36,9 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 
 | 系统 | 压缩包 |
 | --- | --- |
-| Windows x64 | `document-indexer-0.1.8-windows-x64.zip` |
-| Linux x64 | `document-indexer-0.1.8-linux-x64.tar.gz` |
-| macOS Apple Silicon | `document-indexer-0.1.8-macos-arm64.tar.gz` |
+| Windows x64 | `document-indexer-0.1.9-windows-x64.zip` |
+| Linux x64 | `document-indexer-0.1.9-linux-x64.tar.gz` |
+| macOS Apple Silicon | `document-indexer-0.1.9-macos-arm64.tar.gz` |
 
 解压后即可运行其中的可执行文件。Linux 发布包在 Ubuntu 24.04 构建；容器镜像在 Debian Bookworm 构建。发布页面同时提供 `SHA256SUMS.txt`，可用于核对下载文件。
 
@@ -172,6 +173,17 @@ macOS 使用 `/Applications/LibreOffice.app/Contents/MacOS/soffice`。Docker 可
 
 版式预览在独立临时目录中使用隔离的 LibreOffice 用户配置，禁用宏、活动内容与自动更新外部链接。管理员应只对可信文档启用转换程序；对于不受信任的文件，建议使用默认原生结构化预览或在操作系统隔离环境中运行转换服务。PDF 输入及转换输出分别限制为 256 MiB，转换任务限制为 90 秒。使用有限容量的临时内存缓存。每个预览窗口使用独立的访问标识，关闭窗口后立即撤销该标识，其他窗口不受影响。缓存可以复用，后台定期清理闲置超过 15 分钟的内容。停止服务时取消正在执行的版式转换。
 
+## 光学字符识别（OCR）
+
+在“模型与设置 → 索引与监听 → 光学字符识别”中启用 OCR，选择已经安装的语言（默认 `chi_sim+eng`）和单份 PDF 的识别页数上限。保存后重新检查资料库。识别文本参与经典、向量、混合检索以及 RAG 和 MCP。
+
+- Debian/Ubuntu：`sudo apt install tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng poppler-utils`。
+- macOS：`brew install tesseract tesseract-lang poppler`。
+- Windows：安装 Tesseract、需要的语言数据及 Poppler；将其可执行程序目录加入 PATH，或配置绝对路径。
+- Docker：使用 `--build-arg INSTALL_OCR=1` 构建包含简体中文和英语 OCR 引擎的镜像。
+
+管理员可设置 `DOCUMENT_INDEXER_TESSERACT` 和 `DOCUMENT_INDEXER_PDFTOPPM` 为对应可执行文件的绝对路径，使用 `TESSDATA_PREFIX` 指定语言数据位置。配置程序路径后重启服务。OCR 默认关闭；原始文件不被修改。识别限制为每份 PDF 1–100 个无文本页、每份文档 120 秒、单张图片 64 MiB。PDF 页面栅格化限制为长边 2400 像素；含少量可提取文本但同时包含扫描图片的页面暂时不执行额外识别。处理不受信任的文件时应使用受操作系统隔离的服务。
+
 ## 文档格式
 
 | 类别 | 格式 |
@@ -183,7 +195,7 @@ macOS 使用 `/Applications/LibreOffice.app/Contents/MacOS/soffice`。Docker 可
 | 办公文档 | DOC、DOT、DOCX、DOCM、DOTX、DOTM、PPT、PPS、POT、PPTX、PPTM、PPSX、PPSM、POTX、POTM、ODT、ODP |
 | 表格 | XLS、XLT、XLSX、XLSM、XLTX、XLTM、XLAM、XLSB、ODS，保留工作表名称 |
 
-Office Word 和 PowerPoint 文档使用 Office Oxide 解析（包括旧版二进制格式），Excel 和 ODS 使用 Calamine。文本编码支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。扫描 PDF 与图片需要先经过 OCR；当前程序直接索引可提取的文本。文件解析失败、没有文本或超过大小限制时，资料库会显示处理结果；确认原文件内容无效后移除旧索引，资料库暂时离线或文件暂时无法读取时保留已有索引。
+Office Word 和 PowerPoint 文档使用 Office Oxide 解析（包括旧版二进制格式），Excel 和 ODS 使用 Calamine。文本编码支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。启用 OCR 后，扫描 PDF 的无文本页以及 PNG、JPEG、TIFF、BMP、WebP 图片会在服务器本地识别；已有文本页直接提取。文件解析失败、没有文本或超过大小限制时，资料库会显示处理结果；确认原文件内容无效后移除旧索引，资料库暂时离线或文件暂时无法读取时保留已有索引。
 
 默认单个源文件上限为 32 MiB，可以在设置中调整。提取后的文本上限为 32 MiB。目录扫描默认跳过符号链接、应用数据目录，以及 `.git`、`node_modules`、`target`、`.venv` 等排除项。
 

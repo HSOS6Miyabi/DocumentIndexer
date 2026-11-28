@@ -45,7 +45,25 @@ export default function SettingsView({
   const [rebuilding, setRebuilding] = useState(false);
   const [error, setError] = useState('');
   const [confirmRebuild, setConfirmRebuild] = useState(false);
+  const [ocrCapabilities, setOcrCapabilities] = useState<{
+    image_ocr: boolean;
+    pdf_ocr: boolean;
+    languages: string[];
+    error: string | null;
+  } | null>(null);
+  const [ocrError, setOcrError] = useState('');
+  const [ocrRefresh, setOcrRefresh] = useState(0);
   useEffect(() => setDraft(config), [config]);
+  useEffect(() => {
+    if (tab !== 'indexing') return;
+    const request = new AbortController();
+    setOcrCapabilities(null);
+    setOcrError('');
+    api<NonNullable<typeof ocrCapabilities>>('/ocr/capabilities', { signal: request.signal })
+      .then((value) => { if (!request.signal.aborted) setOcrCapabilities(value); })
+      .catch((error) => { if (!request.signal.aborted) setOcrError(errorText(error)); });
+    return () => request.abort();
+  }, [tab, ocrRefresh]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(config);
   async function save(next: AppConfig, quiet = false) {
     setSaving(true);
@@ -503,6 +521,55 @@ export default function SettingsView({
                   spellCheck={false}
                 />
               </Field>
+            </section>
+            <section className="settings-section">
+              <h2><Network size={18} />光学字符识别（OCR）</h2>
+              <div className="setting-row">
+                <div>
+                  <strong>扫描文档和图片索引</strong>
+                  <p>识别图片及 PDF 中没有文本层的页面。识别在服务器本地完成。</p>
+                </div>
+                <Switch
+                  label="启用 OCR"
+                  checked={draft.indexing.ocr.enabled}
+                  disabled={!draft.indexing.ocr.enabled && !ocrCapabilities?.image_ocr}
+                  onChange={(enabled) => indexing('ocr', { ...draft.indexing.ocr, enabled })}
+                />
+              </div>
+              <div className="setting-row">
+                <div>
+                  <strong>引擎状态</strong>
+                  <p role="status">{ocrError || (ocrCapabilities
+                    ? ocrCapabilities.image_ocr
+                      ? ocrCapabilities.pdf_ocr ? '图片与 PDF OCR 可用' : '图片 OCR 可用；尚未安装 Poppler'
+                      : ocrCapabilities.error || 'OCR 引擎不可用'
+                    : '正在检查 OCR 引擎…')}</p>
+                </div>
+                <Button variant="secondary" onClick={() => setOcrRefresh((value) => value + 1)}>重新检查</Button>
+              </div>
+              <div className="form-grid">
+                <Field label="OCR 语言" hint={ocrCapabilities?.languages.length
+                  ? '已安装：' + ocrCapabilities.languages.join(', ')
+                  : '语言代码使用 + 分隔，例如 chi_sim+eng'}>
+                  <TextInput
+                    aria-label="OCR 语言"
+                    value={draft.indexing.ocr.languages}
+                    disabled={!draft.indexing.ocr.enabled}
+                    onChange={(e) => indexing('ocr', { ...draft.indexing.ocr, languages: e.target.value })}
+                  />
+                </Field>
+                <Field label="PDF OCR 页数上限" hint="仅统计需要识别的页面，每份文档最多处理 120 秒。">
+                  <TextInput
+                    type="number"
+                    min="1"
+                    max="100"
+                    value={draft.indexing.ocr.max_pages}
+                    disabled={!draft.indexing.ocr.enabled}
+                    onChange={(e) => indexing('ocr', { ...draft.indexing.ocr, max_pages: Number(e.target.value) })}
+                  />
+                </Field>
+              </div>
+              <p>保存后重新检查所有资料库。OCR 需要服务器安装 Tesseract 和相应语言数据；扫描 PDF 另需 Poppler。</p>
             </section>
           </>
         )}

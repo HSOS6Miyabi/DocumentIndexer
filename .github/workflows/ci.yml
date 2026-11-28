@@ -55,8 +55,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends acl libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends acl libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim poppler-utils
           echo "DOCUMENT_INDEXER_OFFICE_RENDERER=/usr/bin/soffice" >> "$GITHUB_ENV"
+          echo "DOCUMENT_INDEXER_TEST_OCR=1" >> "$GITHUB_ENV"
       - name: Install Windows Office renderer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -76,6 +77,24 @@ jobs:
           fi
           test -x /Applications/LibreOffice.app/Contents/MacOS/soffice
           echo "DOCUMENT_INDEXER_OFFICE_RENDERER=/Applications/LibreOffice.app/Contents/MacOS/soffice" >> "$GITHUB_ENV"
+      - name: Install macOS OCR engines
+        if: runner.os == 'macOS'
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install tesseract tesseract-lang poppler
+          echo "DOCUMENT_INDEXER_TEST_OCR=1" >> "$GITHUB_ENV"
+      - name: Install Windows OCR engines
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install tesseract poppler --yes --no-progress --limit-output
+          if ($LASTEXITCODE -notin @(0, 3010, 1641)) { exit $LASTEXITCODE }
+          $tesseract = Join-Path $env:ProgramFiles 'Tesseract-OCR\tesseract.exe'
+          if (!(Test-Path -LiteralPath $tesseract)) { throw 'Tesseract executable not found' }
+          $poppler = Get-ChildItem -LiteralPath (Join-Path $env:ChocolateyInstall 'lib\poppler') -Recurse -Filter pdftoppm.exe | Select-Object -First 1
+          if (!$poppler) { throw 'Poppler executable not found' }
+          "DOCUMENT_INDEXER_TESSERACT=$tesseract" >> $env:GITHUB_ENV
+          "DOCUMENT_INDEXER_PDFTOPPM=$($poppler.FullName)" >> $env:GITHUB_ENV
+          "DOCUMENT_INDEXER_TEST_OCR=1" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
       - name: Install browser for application test
@@ -144,7 +163,9 @@ jobs:
           context: .
           file: Dockerfile
           tags: document-indexer:test
-          build-args: INSTALL_OFFICE_RENDERER=${{ matrix.renderer }}
+          build-args: |
+            INSTALL_OFFICE_RENDERER=${{ matrix.renderer }}
+            INSTALL_OCR=${{ matrix.renderer }}
           load: true
           push: false
           cache-from: |
@@ -166,6 +187,7 @@ jobs:
         env:
           DOCUMENT_INDEXER_CONTAINER_IMAGE: document-indexer:test
           DOCUMENT_INDEXER_OFFICE_RENDERER: ${{ matrix.renderer == 1 && '/usr/bin/soffice' || '' }}
+          DOCUMENT_INDEXER_TEST_OCR: ${{ matrix.renderer == 1 && '1' || '' }}
       - name: Upload container application test results
         uses: actions/upload-artifact@v4
         if: failure()

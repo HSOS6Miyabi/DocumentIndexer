@@ -120,6 +120,16 @@
 
 `/mcp` 使用官方 MCP SDK 处理 JSON-RPC。支持的工具及客户端配置参见项目 README。
 
+## OCR
+
+`GET /api/ocr/capabilities` 返回 `image_ocr`、`pdf_ocr`、`languages` 和 `error`。在应用配置的 `indexing.ocr` 中设置：
+
+```json
+{"enabled":true,"languages":"chi_sim+eng","max_pages":30}
+```
+
+启用前检查 Tesseract 及所选语言是否可用；扫描 PDF 需要 Poppler。修改 OCR 参数会安排资料库重新扫描。
+
 ## 文件管理
 
 文件操作使用资料库 ID 和相对路径，适用于已注册的资料库。原始文件内容由服务器所在文件系统读写。

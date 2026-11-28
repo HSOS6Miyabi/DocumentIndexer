@@ -51,6 +51,11 @@ for (const [path, content] of [
 }
 const documentCount = 6;
 const officeFolder = join(temporary, 'office-documents');
+const ocrFolder = join(temporary, 'ocr-documents');
+await mkdir(ocrFolder, { recursive: true });
+for (const name of ['ocr-sample.png', 'ocr-mixed.pdf']) {
+  await copyFile(join(repository, 'backend', 'test-data', name), join(ocrFolder, name));
+}
 await mkdir(officeFolder);
 const officeFixtures = ['legacy.doc', 'legacy.xls', 'legacy.ppt', 'sample.docx', 'sample.xlsx', 'sample.pptx'];
 for (const name of [...officeFixtures, 'sample.pdf', 'image-only.pdf']) await copyFile(join(repository, 'backend', 'test-data', name), join(officeFolder, name));
@@ -156,6 +161,8 @@ async function startBackend() {
         `type=bind,source=${folder},target=/documents,readonly`,
         '--mount',
         `type=bind,source=${officeFolder},target=/office-documents,readonly`,
+        '--mount',
+        `type=bind,source=${ocrFolder},target=/ocr-documents,readonly`,
         containerImage,
       ]
     : ['serve', '--listen', '127.0.0.1:0', '--data-dir', join(temporary, 'data')];
@@ -628,6 +635,27 @@ try {
     await page.screenshot({ path: join(screenshots, 'preview-' + name + '.png'), fullPage: true });
     await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
   }
+  const ocrCapabilities = await api('/ocr/capabilities');
+  const ocrAvailable = ocrCapabilities.image_ocr && ocrCapabilities.pdf_ocr;
+  if (process.env.DOCUMENT_INDEXER_TEST_OCR) assert.equal(ocrAvailable, true, 'OCR engines must be available');
+  if (ocrAvailable) {
+    const next = await api('/config');
+    next.indexing.ocr = {
+      enabled: true,
+      languages: ocrCapabilities.languages.includes('chi_sim') ? 'chi_sim+eng' : 'eng',
+      max_pages: 10,
+    };
+    await api('/config', next, 'PUT');
+    const ocrRoot = await api('/roots', { path: containerImage ? '/ocr-documents' : ocrFolder, name: 'OCR 文档测试', watch: false });
+    await eventually(async () => (await api('/roots')).find((root) => root.id === ocrRoot.id)?.file_count === 2, 120000);
+    const query = { query: 'OCR SAMPLE ALPHA', mode: 'keyword', root_ids: [ocrRoot.id], top_k: 10 };
+    const found = await api('/search', query);
+    assert.equal(found.hits.length, 2, JSON.stringify(found));
+    next.indexing.ocr.enabled = false;
+    await api('/config', next, 'PUT');
+    await eventually(async () => (await api('/roots')).find((root) => root.id === ocrRoot.id)?.file_count === 1, 120000);
+    assert.equal((await api('/search', query)).hits.length, 0);
+  }
   assert.deepEqual(pageErrors, []);
   console.log(
     JSON.stringify(
@@ -641,6 +669,7 @@ try {
           'directory browsing and document viewer',
           'Office 97-2003 DOC/XLS/PPT and modern DOCX/XLSX/PPTX original previews',
           'original PDF and image-only PDF previews',
+          ...(ocrAvailable ? ['real image and mixed PDF OCR, search and disabling OCR'] : []),
           ...(previewCapabilities.office_layout ? ['LibreOffice layout rendering of all six Office fixtures'] : []),
           ...(containerImage ? ['file download and read-only mutation rejection'] : ['create, edit, rename, upload, copy, move, download and delete original files', 'batch rename, ZIP operations, recycle and restore, readonly permissions and hard links']),
           'current-directory search in all three modes',
