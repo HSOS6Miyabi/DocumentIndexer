@@ -29,6 +29,12 @@ function endpoint(id: string, suffix: string) {
 function join(parent: string, name: string) {
   return parent ? parent + '/' + name : name;
 }
+function duplicateName(entry: DirectoryEntry) {
+  const dot = entry.name.lastIndexOf('.');
+  return entry.kind === 'file' && dot > 0
+    ? entry.name.slice(0, dot) + ' 副本' + entry.name.slice(dot)
+    : entry.name + ' 副本';
+}
 function fileUrl(id: string, path: string, replace = false) {
   return endpoint(id, 'file?' + new URLSearchParams({ path, replace: String(replace) }));
 }
@@ -85,6 +91,7 @@ export default function FileManager(props: Props) {
   const [destinationError, setDestinationError] = useState('');
   const [destinationBusy, setDestinationBusy] = useState(false);
   const [text, setText] = useState<TextDocument | null>(null);
+  const [originalText, setOriginalText] = useState('');
   const [replacement, setReplacement] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -122,7 +129,7 @@ export default function FileManager(props: Props) {
   }, [root.id, path]);
 
   function open(next: Dialog) {
-    setName(next === 'rename' && single ? single.name : next === 'duplicate' && single ? single.name + ' 副本' : '');
+    setName(next === 'rename' && single ? single.name : next === 'duplicate' && single ? duplicateName(single) : '');
     setDestinationRoot(root.id);
     setDestinationPath(path);
     setText(null);
@@ -134,12 +141,13 @@ export default function FileManager(props: Props) {
       const request = new AbortController();
       editorRequest.current = request;
       api<TextDocument>(textUrl(root.id, single.path), { signal: request.signal })
-        .then((value) => { if (!request.signal.aborted) setText(value); })
+        .then((value) => { if (!request.signal.aborted) { setText(value); setOriginalText(value.content); } })
         .catch((error) => { if (!request.signal.aborted) setDialogError(errorText(error)); });
     }
   }
   function close() {
     if (operationLock.current) return;
+    if (dialog === 'edit' && text && text.content !== originalText && !window.confirm('放弃未保存的修改？')) return;
     editorRequest.current?.abort();
     setDialog(null);
   }

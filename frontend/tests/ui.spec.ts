@@ -1140,3 +1140,59 @@ test('directory conversations retain their scope in history and clear it only on
   await expect.poll(() => state.chat().directory).toBeNull();
   expect(state.chat().root_ids).toEqual([]);
 });
+
+
+test('file management creates, renames, edits, transfers and confirms deletion', async ({ page }) => {
+  await directorySetup(page);
+  const requests: Record<string, unknown>[] = [];
+  const respond = (path: string, error: string | null = null) => ({
+    items: [{ path, error }], index_errors: [],
+  });
+  await page.route('**/api/roots/*/operations', async (route) => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ json: respond(body.name || body.path || body.paths[0]) });
+  });
+  await page.route('**/api/roots/root1/text**', async (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { content: '原始文本', revision: 'revision1' } });
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ json: respond(body.path) });
+  });
+  await openProjectDirectory(page);
+  await page.getByRole('button', { name: '新建文件夹', exact: true }).click();
+  await page.getByRole('textbox', { name: '文件名称' }).fill('新增目录');
+  await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'create', directory: '项目', name: '新增目录', folder: true });
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+  await page.getByRole('button', { name: '重命名', exact: true }).click();
+  await page.getByRole('textbox', { name: '文件名称' }).fill('更新方案.md');
+  await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'rename', path: '项目/方案.md', name: '更新方案.md' });
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+  await page.getByRole('button', { name: '编辑文本', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: '原始文件内容' })).toHaveValue('原始文本');
+  await page.getByRole('textbox', { name: '原始文件内容' }).fill('新文本');
+  await page.getByRole('button', { name: '保存文件', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ path: '项目/方案.md', revision: 'revision1', content: '新文本' });
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+  await page.getByRole('button', { name: '剪切', exact: true }).click();
+  await page.getByRole('button', { name: '打开目录 子目录', exact: true }).click();
+  await page.getByRole('button', { name: '粘贴 1 项', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'transfer', paths: ['项目/方案.md'], destination_root: 'root1', directory: '项目/子目录', move_files: true });
+  await expect(page.getByRole('button', { name: '粘贴 1 项', exact: true })).toHaveCount(0);
+  await page.getByRole('checkbox', { name: '选择 详细说明.txt', exact: true }).check();
+  await page.getByRole('button', { name: '删除', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: '永久删除' })).toBeVisible();
+  await expect(page.getByRole('dialog')).toContainText('详细说明.txt');
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  expect(requests.at(-1)?.action).toBe('transfer');
+  await page.getByRole('button', { name: '删除', exact: true }).click();
+  await page.getByRole('button', { name: '确认永久删除', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'delete', paths: ['项目/子目录/详细说明.txt'] });
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await noOverflow(page);
+});

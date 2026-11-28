@@ -63,7 +63,6 @@ export default function LibraryExplorer({
     setBusy(true);
     setError('');
     setRetryOffset(offset);
-    if (offset === 0) setListing(null);
     try {
       const query = new URLSearchParams({ path, offset: String(offset), limit: '200' });
       const data = await api<DirectoryEntries>(

@@ -213,7 +213,16 @@ fn copy_file(source: &FsPath, target: &FsPath) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(target)?;
-    let result = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    let result = (|| -> io::Result<()> {
+        let metadata = input.metadata()?;
+        io::copy(&mut input, &mut output)?;
+        let mut times = fs::FileTimes::new();
+        if let Ok(modified) = metadata.modified() {
+            times = times.set_modified(modified);
+        }
+        output.set_times(times)?;
+        output.sync_all()
+    })();
     drop(output);
     if let Err(error) = result {
         let _ = fs::remove_file(target);
@@ -344,7 +353,6 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                         None => source.file_name().and_then(|name| name.to_str()).context("文件名称无效")?,
                     };
                     let target = destination(&parent, filename)?;
-                    absent(&target)?;
                     report.changed.extend([source.clone(), target.clone()]);
                     transfer(engine, &source, &target, move_files)
                 })();
@@ -624,26 +632,26 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
     for path in paths {
         let parent = path.parent().context("没有上级目录")?;
         for entry in WalkDir::new(path).follow_links(false) {
-        let entry = entry?;
-        let metadata = fs::symlink_metadata(entry.path())?;
-        ensure!(ordinary(&metadata), "目录包含特殊文件");
-        let name = entry
-            .path()
-            .strip_prefix(parent)?
-            .components()
-            .map(|component| {
-                let name = component.as_os_str().to_str().context("文件名称无效")?;
-                validate_name(name)?;
-                Ok(name)
-            })
-            .collect::<Result<Vec<_>>>()?
-            .join("/");
-        if metadata.is_dir() {
-            archive.add_directory(format!("{name}/"), options)?;
-        } else {
-            archive.start_file(name, options)?;
-            io::copy(&mut File::open(entry.path())?, &mut archive)?;
-        }
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            ensure!(ordinary(&metadata), "目录包含特殊文件");
+            let name = entry
+                .path()
+                .strip_prefix(parent)?
+                .components()
+                .map(|component| {
+                    let name = component.as_os_str().to_str().context("文件名称无效")?;
+                    validate_name(name)?;
+                    Ok(name)
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join("/");
+            if metadata.is_dir() {
+                archive.add_directory(format!("{name}/"), options)?;
+            } else {
+                archive.start_file(name, options)?;
+                io::copy(&mut File::open(entry.path())?, &mut archive)?;
+            }
     }
     }
     let file = archive.finish()?;
@@ -677,7 +685,7 @@ pub(crate) async fn download(
                 .and_then(|name| name.to_str())
                 .context("文件名称无效")?;
             let (file, temporary, name) = if path.is_dir() {
-                let (temporary, file) = zip_paths(&state.engine, &[path.clone()])?;
+                let (temporary, file) = zip_paths(&state.engine, std::slice::from_ref(&path))?;
                 (file, Some(temporary), format!("{name}.zip"))
             } else {
                 (File::open(&path)?, None, name.to_owned())

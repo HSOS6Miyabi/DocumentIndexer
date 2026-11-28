@@ -119,3 +119,35 @@
 ## MCP
 
 `/mcp` 使用官方 MCP SDK 处理 JSON-RPC。支持的工具及客户端配置参见项目 README。
+
+## 文件管理
+
+文件操作使用资料库 ID 和相对路径，适用于已注册的资料库。原始文件内容由服务器所在文件系统读写。
+
+| 方法 | 地址 | 用途 |
+|---|---|---|
+| POST | /api/roots/{id}/operations | 创建、重命名、批量复制、移动、删除 |
+| GET | /api/roots/{id}/file?path=... | 下载原始文件；目录下载为 ZIP |
+| PUT | /api/roots/{id}/file?path=... | 上传原始字节；replace=true 时显式替换普通文件 |
+| POST | /api/roots/{id}/archive | 将多个文件或目录打包为 ZIP，JSON 参数 paths |
+| GET | /api/roots/{id}/text?path=... | 读取 UTF-8 原始文本及内容版本 |
+| PUT | /api/roots/{id}/text | 保存 UTF-8 文本，JSON 参数 path、revision、content |
+
+operations 请求示例：
+
+```json
+{"action":"create","directory":"项目","name":"新建.md","folder":false}
+```
+```json
+{"action":"rename","path":"项目/新建.md","name":"方案.md"}
+```
+```json
+{"action":"transfer","paths":["项目/方案.md"],"destination_root":"目标资料库 ID","directory":"归档","move_files":false}
+```
+```json
+{"action":"delete","paths":["项目/方案.md"]}
+```
+
+复制或移动支持多个路径。单个文件或目录可附带 name 指定目标名称。普通上传、创建、复制和移动遇到同名目标时报告冲突；显式替换文件使用 PUT 的 replace 参数。文本保存必须提供读取时得到的 revision，防止使用过期内容覆盖文件。
+
+修改接口返回 items 数组（每项含 path 和 error，成功时 error 为 null）及 index_errors 数组。文件操作后更新所有包含受影响文件的资料库索引；关闭监听时也会更新。批量操作逐项报告结果。删除为永久删除。服务器文件系统的权限仍然有效，符号链接、特殊文件和应用数据目录不参与文件管理。内置文本编辑器处理不超过 2 MiB 的 UTF-8 普通文本；其他文件可以下载、上传和替换原始内容。
