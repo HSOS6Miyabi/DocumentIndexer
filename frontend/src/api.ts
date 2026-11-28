@@ -127,7 +127,11 @@ type SavePicker = (options: { suggestedName: string }) => Promise<{
   createWritable: () => Promise<WritableStream<Uint8Array>>;
 }>;
 
-export async function saveDownload(name: string, fetchResponse: () => Promise<Response>) {
+export async function saveDownload(
+  name: string,
+  fetchResponse: () => Promise<Response>,
+  ticket: () => Promise<{ id: string }>,
+) {
   const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
   if (picker) {
     try {
@@ -142,14 +146,13 @@ export async function saveDownload(name: string, fetchResponse: () => Promise<Re
       if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
     }
   }
-  const response = await fetchResponse();
-  await requireOk(response);
-  const object = URL.createObjectURL(await response.blob());
+  const { id } = await ticket();
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('下载凭据无效');
   const anchor = document.createElement('a');
-  anchor.href = object;
+  anchor.href = '/api/downloads/' + encodeURIComponent(id);
   anchor.download = name;
+  anchor.rel = 'noreferrer';
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(object), 60_000);
 }

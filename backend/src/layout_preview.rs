@@ -187,6 +187,19 @@ impl LayoutStore {
         Ok(Some(result))
     }
 
+    fn access_for_lease(&self, id: &str) -> Result<Arc<AtomicBool>> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
+        Self::prune(&mut sessions);
+        sessions
+            .iter()
+            .find(|session| session.leases.contains_key(id))
+            .map(|session| session.access.clone())
+            .context("版式预览已失效，请重新打开文件")
+    }
+
     fn release(&self, id: &str) -> Result<()> {
         let mut sessions = self
             .sessions
@@ -614,6 +627,26 @@ pub(crate) async fn pdf(
         header::HeaderValue::from_static("attachment; filename=\"preview.pdf\""),
     );
     Ok(response)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DownloadName {
+    name: String,
+}
+
+pub(crate) async fn download_ticket(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<DownloadName>,
+) -> ApiResult<Json<crate::download::Ticket>> {
+    let access = state.layout_preview.access_for_lease(&id)?;
+    let mut response = pdf(State(state.clone()), Path(id), HeaderMap::new()).await?;
+    let name = crate::file_manager::attachment(&request.name.chars().take(255).collect::<String>());
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_str(&name).map_err(anyhow::Error::from)?,
+    );
+    Ok(Json(state.downloads.issue(response, Some(access))?))
 }
 
 pub(crate) async fn release(

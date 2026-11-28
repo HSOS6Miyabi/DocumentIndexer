@@ -362,7 +362,7 @@ function DocumentPreview({ file, onClose, onReadText }: PreviewProps) {
     setDownloadError('');
     try {
       const url = '/api/roots/' + encodeURIComponent(file.root_id) + '/file?' + new URLSearchParams({ path: file.relative_path });
-      await saveDownload(file.title, () => fetch(url, { headers: authHeaders() }));
+      await saveDownload(file.title, () => fetch(url, { headers: authHeaders() }), () => api<{ id: string }>('/roots/' + encodeURIComponent(file.root_id!) + '/download-ticket', { method: 'POST', body: JSON.stringify({ paths: [file.relative_path] }) }));
     } catch (error) { setDownloadError(errorText(error)); }
     finally { setDownloading(false); }
   }

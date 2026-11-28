@@ -42,6 +42,7 @@ pub struct AppState {
     pub embedding_lock: tokio::sync::Mutex<()>,
     pub(crate) office_preview_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) layout_preview: crate::layout_preview::LayoutStore,
+    pub(crate) downloads: crate::download::DownloadStore,
     embedding_rebuilds: AtomicUsize,
     pub shutdown: CancellationToken,
     pub token: Option<String>,
@@ -72,6 +73,7 @@ impl AppState {
             embedding_lock: tokio::sync::Mutex::new(()),
             office_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             layout_preview: crate::layout_preview::LayoutStore::new(),
+            downloads: crate::download::DownloadStore::default(),
             embedding_rebuilds: AtomicUsize::new(0),
             shutdown,
             token,
@@ -93,6 +95,7 @@ impl AppState {
                     break;
                 };
                 state.layout_preview.prune_idle();
+                state.downloads.prune();
             }
         });
     }
@@ -263,6 +266,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/ocr/capabilities", get(ocr_capabilities))
         .route("/api/recovery", get(crate::recovery::list))
         .route("/api/recovery/{id}", get(crate::recovery::download))
+        .route(
+            "/api/recovery/{id}/download-ticket",
+            post(crate::recovery::download_ticket),
+        )
+        .route("/api/downloads/{id}", get(crate::download::redeem))
+        .route(
+            "/api/roots/{id}/download-ticket",
+            post(crate::file_manager::download_ticket),
+        )
+        .route(
+            "/api/layout/{id}/download-ticket",
+            post(crate::layout_preview::download_ticket),
+        )
         .route("/api/roots", get(roots).post(add_root))
         .route(
             "/api/roots/{id}",
@@ -383,7 +399,13 @@ async fn security(
     }
     let protected =
         request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/mcp");
-    if protected && let Some(token) = &state.token {
+    let one_time_download = request.method() == Method::GET
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/api/downloads/")
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+    if protected && !one_time_download && let Some(token) = &state.token {
         let candidate = request
             .headers()
             .get(header::AUTHORIZATION)

@@ -3,6 +3,7 @@ pub mod chat;
 pub mod config;
 pub mod conversations;
 pub mod core;
+mod download;
 pub mod extract;
 mod file_manager;
 mod file_metadata;

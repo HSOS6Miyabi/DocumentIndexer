@@ -351,6 +351,9 @@ export default function FileManager(props: Props) {
         method: archive ? 'POST' : 'GET',
         headers: { ...authHeaders(), ...(archive ? { 'Content-Type': 'application/json' } : {}) },
         ...(archive ? { body: JSON.stringify({ paths: selected.map((entry) => entry.path) }) } : {}),
+      }), () => api<{ id: string }>(endpoint(root.id, 'download-ticket'), {
+        method: 'POST',
+        body: JSON.stringify({ paths: selected.map((entry) => entry.path) }),
       }));
     });
   }

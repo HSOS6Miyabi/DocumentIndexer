@@ -185,6 +185,14 @@ pub(crate) async fn download(
     Ok(download_recovery(file, &entry.original_name, entry.size))
 }
 
+pub(crate) async fn download_ticket(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<crate::download::Ticket>> {
+    let response = download(State(state.clone()), Path(id)).await?;
+    Ok(Json(state.downloads.issue(response, None)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

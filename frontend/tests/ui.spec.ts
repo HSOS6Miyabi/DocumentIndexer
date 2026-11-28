@@ -1229,10 +1229,14 @@ test('file manager handles cross-library selection, directory upload, replacemen
     uploads.push({ path: params.get('path'), replace: params.get('replace'), body: route.request().postDataBuffer() });
     return route.fulfill({ json: report(params.get('path') || '') });
   });
-  await page.route('**/api/roots/root1/archive', async (route) => {
+  await page.route('**/api/roots/root1/download-ticket', async (route) => {
     archivePaths = route.request().postDataJSON().paths;
-    return route.fulfill({ body: Buffer.from('zip content'), contentType: 'application/octet-stream' });
+    return route.fulfill({ json: { id: '12345678-1234-4234-8234-123456789abc' } });
   });
+  await page.route('**/api/downloads/12345678-1234-4234-8234-123456789abc', (route) => route.fulfill({
+    body: Buffer.from('zip content'), contentType: 'application/octet-stream',
+    headers: { 'Content-Disposition': 'attachment; filename="files.zip"' },
+  }));
   await openProjectDirectory(page);
   const manager = page.getByRole('region', { name: '文件管理' });
   for (const [label, move] of [['复制到…', false], ['移动到…', true]] as const) {
@@ -1567,6 +1571,14 @@ test('PDF reader opens unindexed files, renders pages, selects text, rotates and
   await expect(viewer).toContainText('旋转 90°');
   await viewer.getByRole('button', { name: '适应页面', exact: true }).click();
   await expect(viewer.getByRole('combobox', { name: 'PDF 缩放' })).toHaveValue('page');
+  await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
+  await page.route('**/api/layout/*/download-ticket', (route) => route.fulfill({
+    json: { id: '12345678-1234-4234-8234-123456789abc' },
+  }));
+  await page.route('**/api/downloads/12345678-1234-4234-8234-123456789abc', (route) => route.fulfill({
+    body: fixture, contentType: 'application/pdf',
+    headers: { 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent('待索引.pdf') },
+  }));
   const downloadPromise = page.waitForEvent('download');
   await viewer.getByRole('button', { name: '下载预览 PDF', exact: true }).click();
   const download = await downloadPromise;
@@ -1717,6 +1729,13 @@ test('recovery panel lists backups and downloads verified original content', asy
   await expect(page.getByRole('button', { name: '下载备份 报告.txt' })).toBeEnabled();
   await expect(page.getByRole('button', { name: '保存设置', exact: true })).toHaveCount(0);
   await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
+  await page.route('**/api/recovery/hardlink-recovery-Valid1/download-ticket', (route) => route.fulfill({
+    json: { id: '12345678-1234-4234-8234-123456789abc' },
+  }));
+  await page.route('**/api/downloads/12345678-1234-4234-8234-123456789abc', (route) => route.fulfill({
+    body: 'old contents', contentType: 'application/octet-stream',
+    headers: { 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent('报告.txt') },
+  }));
   const pending = page.waitForEvent('download');
   await page.getByRole('button', { name: '下载备份 报告.txt' }).click();
   expect((await pending).suggestedFilename()).toBe('报告.txt');

@@ -50,7 +50,7 @@ export default function RecoveryPanel() {
       await saveDownload(entry.original_name, () => fetch(
         '/api/recovery/' + encodeURIComponent(entry.id),
         { headers: authHeaders() },
-      ));
+      ), () => api<{ id: string }>('/recovery/' + encodeURIComponent(entry.id) + '/download-ticket', { method: 'POST' }));
     } catch (error) {
       setError(errorText(error));
     } finally {

@@ -4,7 +4,7 @@ import {
   type PDFDocumentProxy, type PDFDocumentLoadingTask, type RenderTask,
 } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { AlertCircle, ChevronLeft, ChevronRight, Download, LoaderCircle, Maximize2, Minus, Plus, RotateCw } from 'lucide-react';
-import { api, authHeaders, errorText, requireOk } from './api';
+import { api, authHeaders, errorText, saveDownload } from './api';
 import { Button, IconButton, TextInput } from './ui';
 import type { OfficeFile } from './officeTypes';
 
@@ -240,16 +240,8 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     if (!pdf || !ticket || exporting) return;
     setExporting(true);
     try {
-      const response = await fetch(pdfUrl(ticket), { headers: authHeaders() });
-      await requireOk(response);
-      const blob = URL.createObjectURL(await response.blob());
-      const anchor = document.createElement('a');
-      anchor.href = blob;
-      anchor.download = file.title.replace(/\.[^.]+$/, '') + '.pdf';
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(blob), 60_000);
+      const name = file.title.replace(/\.[^.]+$/, '') + '.pdf';
+      await saveDownload(name, () => fetch(pdfUrl(ticket), { headers: authHeaders() }), () => api<{ id: string }>('/layout/' + encodeURIComponent(ticket.id) + '/download-ticket', { method: 'POST', body: JSON.stringify({ name }) }));
     } catch (error) { setError(errorText(error)); }
     finally { setExporting(false); }
   }

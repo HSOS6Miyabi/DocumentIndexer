@@ -1549,7 +1549,7 @@ fn extract_zip_into(source: &FsPath, target: &FsPath) -> Result<()> {
     result
 }
 
-fn attachment(name: &str) -> String {
+pub(crate) fn attachment(name: &str) -> String {
     let mut encoded = String::new();
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_') {
@@ -1616,6 +1616,28 @@ pub(crate) async fn archive(
         "files.zip",
         length,
     ))
+}
+
+pub(crate) async fn download_ticket(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(mut request): Json<ArchiveRequest>,
+) -> ApiResult<Json<crate::download::Ticket>> {
+    let access = state.engine.root_access_token(&id)?;
+    let response = if request.paths.len() == 1 {
+        download(
+            State(state.clone()),
+            Path(id),
+            Query(FileRequest {
+                path: request.paths.remove(0),
+                replace: false,
+            }),
+        )
+        .await?
+    } else {
+        archive(State(state.clone()), Path(id), Json(request)).await?
+    };
+    Ok(Json(state.downloads.issue(response, Some(access))?))
 }
 
 pub(crate) fn download_recovery(file: File, name: &str, length: u64) -> Response {
