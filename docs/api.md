@@ -150,4 +150,20 @@ operations 请求示例：
 
 复制或移动支持多个路径。单个文件或目录可附带 name 指定目标名称。普通上传、创建、复制和移动遇到同名目标时报告冲突；显式替换文件使用 PUT 的 replace 参数。文本保存必须提供读取时得到的 revision，防止使用过期内容覆盖文件。
 
-修改接口返回 items 数组（每项含 path 和 error，成功时 error 为 null）及 index_errors 数组。文件操作后更新所有包含受影响文件的资料库索引；关闭监听时也会更新。批量操作逐项报告结果。删除为永久删除。服务器文件系统的权限仍然有效，符号链接、特殊文件和应用数据目录不参与文件管理。内置文本编辑器处理不超过 2 MiB 的 UTF-8 普通文本；其他文件可以下载、上传和替换原始内容。
+修改接口返回 items 数组（每项含 path 和 error，成功时 error 为 null）及 index_errors 数组。文件操作后更新所有包含受影响文件的资料库索引；关闭监听时也会更新。批量操作逐项报告结果。删除为永久删除。服务器文件系统的权限仍然有效，符号链接可以作为条目管理，不能通过符号链接访问目标；特殊文件和应用数据目录不参与文件管理。内置文本编辑器处理不超过 2 MiB 的 UTF-8、带 BOM 的 UTF-16 和 GB18030 普通文本；其他文件可以下载、上传和替换原始内容。
+
+### 回收站、链接及权限
+
+GET /api/roots/{id}/trash 返回回收站条目（id、original_path、original_name、kind、deleted_at）。GET /api/roots/{id}/properties?path=... 返回元数据和系统支持的访问控制列表。操作接口支持以下 JSON：
+
+```json
+{"action":"recycle","paths":["项目/方案.md"]}
+{"action":"restore","ids":["回收站条目 UUID"],"directory":null}
+{"action":"purge","ids":["回收站条目 UUID"]}
+{"action":"link","directory":"项目","name":"链接.md","target":"项目/方案.md","hard":false}
+{"action":"permissions","path":"项目/方案.md","readonly":true}
+{"action":"permissions","path":"项目/方案.md","mode":384}
+{"action":"permissions","path":"项目/方案.md","acl":"系统原生 ACL 文本"}
+```
+
+恢复时省略 directory 或传入 null 表示原目录，传入空字符串表示资料库根目录。权限操作每次仅修改一种属性。mode 为 Unix 权限位的十进制整数（384 对应八进制 0600）。Windows ACL 使用 D: 开头的 DACL SDDL，Linux 使用 POSIX ACL，macOS 使用原生 ACE 列表。编辑时返回原始文本编码及内容版本；保存使用原编码。

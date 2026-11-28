@@ -79,7 +79,7 @@ async function setup(page: Page, populated = true) {
       route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
     if (path === '/api/status')
       return json({
-        version: '0.1.2',
+        version: '0.1.3',
         documents: populated ? 12 : 0,
         chunks: populated ? 48 : 0,
         embedded_chunks: populated ? 48 : 0,
@@ -1271,5 +1271,69 @@ test('file manager handles cross-library selection, directory upload, replacemen
   await manager.getByRole('button', { name: '下载', exact: true }).click();
   expect((await downloading).suggestedFilename()).toBe('files.zip');
   expect(archivePaths).toEqual(['项目/子目录', '项目/方案.md']);
+  await noOverflow(page);
+});
+
+
+test('recycle bin, links and file properties can be managed from the directory page', async ({ page }) => {
+  await directorySetup(page);
+  let trash: Record<string, unknown>[] = [];
+  let readonly = false;
+  let acl = 'user::rw-\ngroup::r--\nother::r--';
+  const requests: Record<string, unknown>[] = [];
+  await page.route('**/api/roots/root1/trash', (route) => route.fulfill({ json: trash }));
+  await page.route('**/api/roots/root1/properties?**', (route) => route.fulfill({
+    json: { kind: 'file', size: 128, readonly, created_at: null, modified_at: null, accessed_at: null, link_target: null, mode: 420, uid: 1000, gid: 1000, hard_links: 1, acl_format: 'POSIX ACL', acl, acl_error: null },
+  }));
+  await page.route('**/api/roots/root1/operations', async (route) => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    if (body.action === 'recycle') {
+      trash = [{ id: 'trash1', original_path: '项目/方案.md', original_name: '方案.md', kind: 'file', deleted_at: '2026-01-01T00:00:00Z' }];
+    }
+    if (body.action === 'restore' || body.action === 'purge') trash = [];
+    if (body.action === 'permissions') {
+      if (body.readonly !== undefined) readonly = body.readonly;
+      if (body.acl !== undefined) acl = body.acl;
+    }
+    return route.fulfill({ json: { items: [{ path: body.path || body.name || body.ids?.[0] || body.paths?.[0], error: null }], index_errors: [] } });
+  });
+  page.on('dialog', (dialog) => dialog.accept());
+  await openProjectDirectory(page);
+  const manager = page.getByRole('region', { name: '文件管理' });
+  await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+  await manager.getByRole('button', { name: '属性与权限', exact: true }).click();
+  const properties = page.getByRole('dialog', { name: '文件属性与权限' });
+  await expect(properties).toContainText('128 B');
+  await properties.getByRole('button', { name: '设为只读' }).click();
+  await expect(properties.getByRole('button', { name: '取消只读' })).toBeVisible();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'permissions', path: '项目/方案.md', readonly: true });
+  await properties.getByRole('textbox', { name: 'Unix 权限（八进制）' }).fill('0600');
+  await properties.getByRole('button', { name: '保存权限', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'permissions', mode: 384 });
+  await expect(properties.getByRole('button', { name: '保存权限', exact: true })).toBeEnabled();
+  await properties.getByRole('textbox', { name: '访问控制列表', exact: true }).fill('user::rw-\ngroup::---\nother::---');
+  await properties.getByRole('button', { name: '保存访问控制列表', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'permissions', acl: 'user::rw-\ngroup::---\nother::---' });
+  await properties.getByRole('button', { name: '关闭', exact: true }).last().click();
+  await manager.getByRole('button', { name: '创建链接', exact: true }).click();
+  const link = page.getByRole('dialog', { name: '创建链接' });
+  await link.getByRole('textbox', { name: '文件名称' }).fill('方案链接.md');
+  await link.getByRole('textbox', { name: /链接目标/ }).fill('项目/方案.md');
+  await link.getByRole('combobox', { name: '链接类型' }).selectOption('hard');
+  await link.getByRole('button', { name: '确认', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'link', directory: '项目', name: '方案链接.md', target: '项目/方案.md', hard: true });
+  await expect(link).toHaveCount(0);
+  await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+  await manager.getByRole('button', { name: '移入回收站', exact: true }).click();
+  await page.getByRole('button', { name: '确认移入回收站', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'recycle', paths: ['项目/方案.md'] });
+  await manager.getByRole('button', { name: '回收站', exact: true }).click();
+  const recycle = page.getByRole('dialog', { name: '回收站' });
+  await recycle.getByRole('checkbox', { name: '选择已删除项 项目/方案.md' }).check();
+  await recycle.getByRole('button', { name: '恢复到原位置', exact: true }).click();
+  await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'restore', ids: ['trash1'] });
+  await expect(recycle).toContainText('回收站为空。');
+  await recycle.getByRole('button', { name: '关闭', exact: true }).last().click();
   await noOverflow(page);
 });
