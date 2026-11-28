@@ -14,6 +14,7 @@ import type { DirectoryEntries, DirectoryScope, DocumentReference, FileClipboard
 import { api, errorText } from './api';
 import { Button, EmptyState, FileBadge, PageHeader, formatDate } from './ui';
 import FileManager from './FileManager';
+import { officeKind, type OfficeFile } from './officeTypes';
 
 function formatSize(size: number | null) {
   if (size == null) return '';
@@ -34,6 +35,7 @@ export default function LibraryExplorer({
   onSearch,
   onChat,
   onDocument,
+  onOffice,
 }: {
   root: SourceRoot;
   roots: SourceRoot[];
@@ -46,6 +48,7 @@ export default function LibraryExplorer({
   onSearch: (directory: DirectoryScope) => void;
   onChat: (directory: DirectoryScope) => void;
   onDocument: (document: DocumentReference) => void;
+  onOffice: (file: OfficeFile) => void;
 }) {
   const [selection, setSelection] = useState<string[]>([]);
   const [managing, setManaging] = useState(false);
@@ -207,11 +210,20 @@ export default function LibraryExplorer({
                     />
                     <button
                       className="explorer-entry-main"
-                      disabled={managing || entry.kind === 'symlink' || (entry.kind === 'file' && !entry.document_id)}
+                      disabled={managing || entry.kind === 'symlink' || (entry.kind === 'file' && !entry.document_id && !officeKind(entry.extension))}
                       aria-label={`${entry.kind === 'directory' ? '打开目录' : '查看文档'} ${entry.name}`}
                       onClick={() => {
                         if (entry.kind === 'directory') onNavigate(entry.path);
-                        else if (entry.document_id)
+                        else if (entry.kind === 'file' && officeKind(entry.extension)) {
+                          onOffice({
+                            document_id: entry.document_id,
+                            root_id: root.id,
+                            relative_path: entry.path,
+                            title: entry.name,
+                            path: entry.absolute_path,
+                            extension: entry.extension,
+                          });
+                        } else if (entry.document_id)
                           onDocument({
                             document_id: entry.document_id,
                             title: entry.name,
@@ -235,8 +247,8 @@ export default function LibraryExplorer({
                           {entry.kind === 'directory'
                             ? '文件夹'
                             : entry.kind === 'symlink' ? '符号链接 · 选择后查看属性' : entry.document_id
-                              ? '已索引 · 可阅读正文'
-                              : '尚未索引'}
+                              ? officeKind(entry.extension) ? '已索引 · Office 预览' : '已索引 · 可阅读正文'
+                              : officeKind(entry.extension) ? '尚未索引 · Office 预览' : '尚未索引'}
                         </small>
                       </span>
                       {entry.kind === 'directory' ? (

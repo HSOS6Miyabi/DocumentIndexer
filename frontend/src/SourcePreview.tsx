@@ -12,6 +12,8 @@ import {
 import type { Document, PreviewTarget } from './types';
 import { api, errorText } from './api';
 import { Button, CopyButton, FileBadge, IconButton, formatDate } from './ui';
+import OfficePreview from './OfficePreview';
+import { officeKind } from './officeTypes';
 
 const PAGE_SIZE = 50_000;
 
@@ -19,12 +21,13 @@ export default function SourcePreview({
   target,
   onClose,
 }: {
-  target: PreviewTarget;
+  target: Exclude<PreviewTarget, { type: 'office' }>;
   onClose: () => void;
 }) {
   const hit = target.type === 'source' ? target.hit : null;
   const reference = target.type === 'source' ? target.hit : target.document;
   const title = hit ? '来源预览' : '文档查看';
+  const [officeOpen, setOfficeOpen] = useState(false);
   const [pageRequest, setPageRequest] = useState({
     documentId: reference.document_id,
     offset: 0,
@@ -86,11 +89,11 @@ export default function SourcePreview({
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape' && !officeOpen) onClose();
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [onClose]);
+  }, [onClose, officeOpen]);
 
   function goToPage(offset: number) {
     setPageRequest((request) => ({
@@ -122,6 +125,7 @@ export default function SourcePreview({
         <div className="source-path">{reference.path}</div>
         <div className="preview-actions">
           <CopyButton text={reference.path} label="复制路径" />
+          {officeKind(reference.extension) && <Button variant="secondary" onClick={() => setOfficeOpen(true)}>Office 预览</Button>}
           <button
             className="text-button"
             onClick={() => sectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
@@ -196,6 +200,7 @@ export default function SourcePreview({
           {document && <pre>{document.content || '本页没有可显示的文本。'}</pre>}
         </section>
       </div>
+      {officeOpen && <OfficePreview file={reference} onClose={() => setOfficeOpen(false)} onReadText={() => setOfficeOpen(false)} />}
     </aside>
   );
 }

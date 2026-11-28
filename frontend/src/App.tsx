@@ -39,6 +39,7 @@ import LibraryView from './LibraryView';
 import SettingsView from './SettingsView';
 import McpView from './McpView';
 import SourcePreview from './SourcePreview';
+import OfficePreview from './OfficePreview';
 import LibraryExplorer from './LibraryExplorer';
 
 type Page = 'chat' | 'search' | 'library' | 'directory' | 'settings' | 'mcp';
@@ -442,6 +443,7 @@ export default function App() {
                     setChatDirectory(directory);
                   }}
                   onDocument={(document) => setPreview({ type: 'document', document })}
+                  onOffice={(file) => setPreview({ type: 'office', file })}
                 />
               ) : (
                 <EmptyState
@@ -466,7 +468,17 @@ export default function App() {
           </>
         )}
       </main>
-      {preview && <SourcePreview target={preview} onClose={() => setPreview(null)} />}
+      {preview?.type === 'office' ? (
+        <OfficePreview
+          key={preview.file.root_id + ':' + preview.file.relative_path}
+          file={preview.file}
+          onClose={() => setPreview(null)}
+          onReadText={preview.file.document_id ? () => {
+            const file = preview.file;
+            if (file.document_id) setPreview({ type: 'document', document: { ...file, document_id: file.document_id } });
+          } : undefined}
+        />
+      ) : preview ? <SourcePreview target={preview} onClose={() => setPreview(null)} /> : null}
       {toast && (
         <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
           {toast.type === 'error' ? <AlertCircle size={19} /> : <CheckCircle2 size={19} />}

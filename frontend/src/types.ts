@@ -93,7 +93,9 @@ export interface DocumentReference {
   extension: string;
 }
 export type PreviewTarget =
-  { type: 'source'; hit: SearchHit } | { type: 'document'; document: DocumentReference };
+  | { type: 'source'; hit: SearchHit }
+  | { type: 'document'; document: DocumentReference }
+  | { type: 'office'; file: import('./officeTypes').OfficeFile };
 export interface IndexJob {
   id: string;
   root_id: string;
