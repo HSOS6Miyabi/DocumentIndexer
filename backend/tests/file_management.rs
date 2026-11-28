@@ -361,6 +361,8 @@ async fn invalid_paths_collisions_and_root_protection() {
         let report = app
             .operation(&app.source, json!({"action":"delete","paths":["link.md"]}))
             .await;
-        assert!(report["items"][0]["error"].is_string());
+        succeeded(&report);
+        assert!(!source.join("link.md").exists());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "protected");
     }
 }

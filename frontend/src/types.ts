@@ -71,7 +71,7 @@ export interface DirectoryEntry {
   name: string;
   path: string;
   absolute_path: string;
-  kind: 'directory' | 'file';
+  kind: 'directory' | 'file' | 'symlink';
   document_id: string | null;
   extension: string;
   size: number | null;

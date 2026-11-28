@@ -4,6 +4,7 @@ import {
   ChevronRight,
   FileText,
   FolderOpen,
+  Link2,
   LoaderCircle,
   MessageSquare,
   RefreshCw,
@@ -206,7 +207,7 @@ export default function LibraryExplorer({
                     />
                     <button
                       className="explorer-entry-main"
-                      disabled={managing || (entry.kind === 'file' && !entry.document_id)}
+                      disabled={managing || entry.kind === 'symlink' || (entry.kind === 'file' && !entry.document_id)}
                       aria-label={`${entry.kind === 'directory' ? '打开目录' : '查看文档'} ${entry.name}`}
                       onClick={() => {
                         if (entry.kind === 'directory') onNavigate(entry.path);
@@ -223,6 +224,8 @@ export default function LibraryExplorer({
                         <span className="explorer-folder">
                           <FolderOpen size={23} />
                         </span>
+                      ) : entry.kind === 'symlink' ? (
+                        <span className="explorer-folder"><Link2 size={23} /></span>
                       ) : (
                         <FileBadge extension={entry.extension} />
                       )}
@@ -231,7 +234,7 @@ export default function LibraryExplorer({
                         <small>
                           {entry.kind === 'directory'
                             ? '文件夹'
-                            : entry.document_id
+                            : entry.kind === 'symlink' ? '符号链接 · 选择后查看属性' : entry.document_id
                               ? '已索引 · 可阅读正文'
                               : '尚未索引'}
                         </small>

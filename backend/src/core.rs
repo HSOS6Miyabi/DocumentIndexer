@@ -711,7 +711,7 @@ impl Engine {
             .filter(|p| p.try_exists().unwrap_or(true))
             .flat_map(|path| {
                 WalkDir::new(path)
-                    .follow_links(false)
+                    .follow_links(false).follow_root_links(false)
                     .into_iter()
                     .filter_entry(|entry| {
                         entry.path() == root_path

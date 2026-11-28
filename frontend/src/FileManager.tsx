@@ -1,14 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine, ClipboardPaste, Copy, FilePlus2, FolderPlus, FolderOpen,
-  Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X,
+  Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw,
 } from 'lucide-react';
 import type { DirectoryEntry, DirectoryEntries, FileClipboard, FileOperationReport, SourceRoot } from './types';
 import { api, authHeaders, errorText, post, requireOk } from './api';
 import { Button, Field, Modal, Select, TextInput, CopyButton } from './ui';
 
-type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace';
-type TextDocument = { content: string; revision: string };
+type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties';
+type TextDocument = { content: string; revision: string; encoding?: string };
+type TrashEntry = { id: string; original_path: string; original_name: string; kind: string; deleted_at: string };
+type Properties = {
+  kind: string; size: number; readonly: boolean; created_at: string | null; modified_at: string | null;
+  accessed_at: string | null; link_target: string | null; mode: number | null; uid: number | null;
+  gid: number | null; hard_links: number | null; acl_format: string | null; acl: string | null;
+  acl_error: string | null;
+};
 type Props = {
   root: SourceRoot;
   roots: SourceRoot[];
@@ -92,6 +99,14 @@ export default function FileManager(props: Props) {
   const [destinationBusy, setDestinationBusy] = useState(false);
   const [text, setText] = useState<TextDocument | null>(null);
   const [originalText, setOriginalText] = useState('');
+  const [trash, setTrash] = useState<TrashEntry[] | null>(null);
+  const [trashSelection, setTrashSelection] = useState<string[]>([]);
+  const [details, setDetails] = useState<Properties | null>(null);
+  const [detailPath, setDetailPath] = useState('');
+  const [permissionMode, setPermissionMode] = useState('');
+  const [acl, setAcl] = useState('');
+  const [linkTarget, setLinkTarget] = useState('');
+  const [hardLink, setHardLink] = useState(false);
   const [replacement, setReplacement] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -128,6 +143,12 @@ export default function FileManager(props: Props) {
     editorRequest.current?.abort();
   }, [root.id, path]);
 
+  function applyDetails(value: Properties) {
+    setDetails(value);
+    setPermissionMode(value.mode == null ? '' : value.mode.toString(8).padStart(4, '0'));
+    setAcl(value.acl || '');
+  }
+
   function open(next: Dialog) {
     setName(next === 'rename' && single ? single.name : next === 'duplicate' && single ? duplicateName(single) : '');
     setDestinationRoot(root.id);
@@ -136,6 +157,26 @@ export default function FileManager(props: Props) {
     setReplacement(null);
     setDialogError('');
     setDialog(next);
+    setDetails(null);
+    setTrash(null);
+    setTrashSelection([]);
+    setLinkTarget(single && single.kind !== 'symlink' ? single.path : '');
+    setHardLink(false);
+    if (next === 'trash' || next === 'properties') {
+      editorRequest.current?.abort();
+      const request = new AbortController();
+      editorRequest.current = request;
+      if (next === 'trash') {
+        api<TrashEntry[]>(endpoint(root.id, 'trash'), { signal: request.signal })
+          .then((value) => { if (!request.signal.aborted) setTrash(value); })
+          .catch((error) => { if (!request.signal.aborted) setDialogError(errorText(error)); });
+      } else if (single) {
+        setDetailPath(single.path);
+        api<Properties>(endpoint(root.id, 'properties?' + new URLSearchParams({ path: single.path })), { signal: request.signal })
+          .then((value) => { if (!request.signal.aborted) applyDetails(value); })
+          .catch((error) => { if (!request.signal.aborted) setDialogError(errorText(error)); });
+      }
+    }
     if (next === 'edit' && single) {
       editorRequest.current?.abort();
       const request = new AbortController();
@@ -178,6 +219,34 @@ export default function FileManager(props: Props) {
     if (refresh) await onChanged();
     return succeeded.length;
   }
+  async function trashAction(action: 'restore' | 'purge', directory?: string) {
+    if (action === 'purge' && !window.confirm('永久清除选中的回收站条目？此操作无法撤销。')) return;
+    await run(async () => {
+      const report = await post<FileOperationReport>(endpoint(root.id, 'operations'), {
+        action, ids: trashSelection, directory,
+      });
+      setTrashSelection(report.items.filter((item) => item.error).map((item) => item.path));
+      setTrash(await api<TrashEntry[]>(endpoint(root.id, 'trash')));
+      await finish(report);
+      setDialogError(errors(report).join('\n'));
+    });
+  }
+
+  async function changePermissions(change: { readonly?: boolean; mode?: number; acl?: string }) {
+    if (!details || !window.confirm('修改文件权限可能影响后续访问，确认修改？')) return;
+    await run(async () => {
+      const report = await post<FileOperationReport>(endpoint(root.id, 'operations'), {
+        action: 'permissions', path: detailPath, ...change,
+      });
+      await finish(report, '权限修改完成', false);
+      setDialogError(errors(report).join('\n'));
+      if (report.items.every((item) => !item.error)) {
+        const next = await api<Properties>(endpoint(root.id, 'properties?' + new URLSearchParams({ path: detailPath })));
+        applyDetails(next);
+      }
+    });
+  }
+
   async function transfer(value: FileClipboard, targetRoot: string, targetPath: string, newName?: string) {
     const report = await post<FileOperationReport>(endpoint(value.root_id, 'operations'), {
       action: 'transfer', paths: value.paths, destination_root: targetRoot, directory: targetPath,
@@ -242,8 +311,10 @@ export default function FileManager(props: Props) {
         report = await post(operationUrl, { action: 'rename', path: single.path, name });
       } else if (dialog === 'duplicate' && single) {
         report = await transfer({ root_id: root.id, paths: [single.path], move: false }, root.id, path, name);
-      } else if (dialog === 'delete') {
-        report = await post(operationUrl, { action: 'delete', paths: selected.map((entry) => entry.path) });
+      } else if (dialog === 'delete' || dialog === 'recycle') {
+        report = await post(operationUrl, { action: dialog, paths: selected.map((entry) => entry.path) });
+      } else if (dialog === 'link') {
+        report = await post(operationUrl, { action: 'link', directory: path, name, target: linkTarget, hard: hardLink });
       } else if (destinationDialog) {
         report = await transfer({ root_id: root.id, paths: selected.map((entry) => entry.path), move: dialog === 'move' }, destinationRoot, destinationPath);
       } else if (dialog === 'edit' && single && text) {
@@ -285,18 +356,28 @@ export default function FileManager(props: Props) {
   const labels: Record<Dialog, string> = {
     file: '新建文件', folder: '新建文件夹', rename: '重命名', duplicate: '创建副本', delete: '永久删除',
     copy: '复制到目录', move: '移动到目录', edit: '编辑原始文本', replace: '替换原始文件',
+    recycle: '移入回收站', trash: '回收站', link: '创建链接', properties: '文件属性与权限',
   };
-  const requiresName = dialog === 'file' || dialog === 'folder' || dialog === 'rename' || dialog === 'duplicate';
-  const invalid = requiresName && !name.trim() || dialog === 'edit' && !text ||
+  const requiresName = dialog === 'file' || dialog === 'folder' || dialog === 'rename' || dialog === 'duplicate' || dialog === 'link';
+  const invalid = requiresName && !name.trim() || dialog === 'link' && !linkTarget.trim() || dialog === 'edit' && !text ||
     dialog === 'replace' && !replacement || destinationDialog && (!destinationEntries || destinationBusy);
 
   return (
-    <section className="file-manager" aria-label="文件管理">
+    <section className="file-manager" aria-label="文件管理"
+      onDragOver={(event) => { if (!blocked && event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+      onDrop={(event) => {
+        if (blocked || !event.dataTransfer.types.includes('Files')) return;
+        event.preventDefault();
+        void uploadFiles(Array.from(event.dataTransfer.files), false);
+      }}
+    >
       <div className="file-actions">
         <Button variant="secondary" disabled={blocked} onClick={() => open('folder')}><FolderPlus size={16} />新建文件夹</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => open('file')}><FilePlus2 size={16} />新建文件</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => fileInput.current?.click()}><Upload size={16} />上传文件</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => folderInput.current?.click()}><FolderOpen size={16} />上传文件夹</Button>
+        <Button variant="secondary" disabled={blocked} onClick={() => open('link')}><Link2 size={16} />创建链接</Button>
+        <Button variant="secondary" disabled={blocked} onClick={() => open('trash')}><ArchiveRestore size={16} />回收站</Button>
         <input hidden multiple type="file" aria-label="选择上传文件" ref={fileInput} onChange={(event) => {
           const files = Array.from(event.target.files || []);
           event.target.value = '';
@@ -327,9 +408,11 @@ export default function FileManager(props: Props) {
           <Button variant="secondary" disabled={blocked} onClick={() => setClipboard(true)}><Scissors size={15} />剪切</Button>
           <Button variant="secondary" disabled={blocked} onClick={() => open('copy')}><Copy size={15} />复制到…</Button>
           <Button variant="secondary" disabled={blocked} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
-          <Button variant="secondary" disabled={blocked} onClick={download}><ArrowDownToLine size={15} />下载</Button>
+          <Button variant="secondary" disabled={blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={download}><ArrowDownToLine size={15} />下载</Button>
           <Button variant="secondary" disabled={blocked || single?.kind !== 'file'} onClick={() => open('edit')}><FilePenLine size={15} />编辑文本</Button>
           <Button variant="secondary" disabled={blocked || single?.kind !== 'file'} onClick={() => open('replace')}><FileUp size={15} />替换文件</Button>
+          <Button variant="secondary" disabled={blocked || !single} onClick={() => open('properties')}><Info size={15} />属性与权限</Button>
+          <Button variant="secondary" disabled={blocked} onClick={() => open('recycle')}><ArchiveRestore size={15} />移入回收站</Button>
           <Button variant="danger" disabled={blocked} onClick={() => open('delete')}><Trash2 size={15} />删除</Button>
           {single && <CopyButton text={single.absolute_path} label="复制路径" />}
         </div>
@@ -338,10 +421,77 @@ export default function FileManager(props: Props) {
       {!busy && message && <p role="status" className="file-operation-progress">{message}</p>}
       {!dialog && issues.length > 0 && <div className="error-card file-operation-errors" role="alert">{issues.map((issue, index) => <div key={index}>{issue}</div>)}</div>}
       {dialog && (
-        <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || destinationDialog}>
-          <form onSubmit={(event) => { event.preventDefault(); if (!invalid && !busy) void submit(); }}>
+        <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || destinationDialog}>
+          <form onSubmit={(event) => { event.preventDefault(); if (!invalid && !busy && dialog !== 'trash' && dialog !== 'properties') void submit(); }}>
             {requiresName && <Field label="文件名称"><TextInput autoFocus value={name} disabled={busy} onChange={(event) => setName(event.target.value)} required /></Field>}
-            {dialog === 'delete' && <div className="file-delete-confirmation"><p>将永久删除以下 {selected.length} 项及文件夹中的全部内容。</p><ul>{selected.map((entry) => <li key={entry.path}>{entry.name}</li>)}</ul></div>}
+            {(dialog === 'delete' || dialog === 'recycle') && <div className="file-delete-confirmation"><p>{dialog === 'delete' ? '将永久删除' : '将移入回收站'}以下 {selected.length} 项及文件夹中的全部内容。</p><ul>{selected.map((entry) => <li key={entry.path}>{entry.name}</li>)}</ul></div>}
+            {dialog === 'link' && (
+              <div className="file-advanced-fields">
+                <Field label="链接目标（资料库内相对路径）" hint="例如 项目/方案.md。符号链接不会被跟随或建立索引。">
+                  <TextInput value={linkTarget} disabled={busy} onChange={(event) => setLinkTarget(event.target.value)} required />
+                </Field>
+                <Field label="链接类型">
+                  <Select label="链接类型" value={hardLink ? 'hard' : 'symbolic'} disabled={busy} onChange={(value) => setHardLink(value === 'hard')}>
+                    <option value="symbolic">符号链接</option><option value="hard">硬链接（同一文件系统内的文件）</option>
+                  </Select>
+                </Field>
+              </div>
+            )}
+            {dialog === 'trash' && (
+              <div className="file-advanced-fields">
+                {trash === null && !dialogError && <p role="status">正在读取回收站…</p>}
+                {trash?.length === 0 && <p className="field-hint">回收站为空。</p>}
+                {trash && trash.length > 0 && <>
+                  <label className="trash-select-all"><input type="checkbox" disabled={busy} checked={trash.every((item) => trashSelection.includes(item.id))} onChange={(event) => setTrashSelection(event.target.checked ? trash.map((item) => item.id) : [])} />全选（{trashSelection.length} / {trash.length}）</label>
+                  <div className="trash-list">{trash.map((item) => (
+                    <label className="trash-entry" key={item.id}>
+                      <input type="checkbox" disabled={busy} aria-label={'选择已删除项 ' + item.original_path} checked={trashSelection.includes(item.id)} onChange={(event) => setTrashSelection((previous) => event.target.checked ? [...previous, item.id] : previous.filter((id) => id !== item.id))} />
+                      <span><strong>{item.original_name}</strong><small>{item.original_path} · {new Date(item.deleted_at).toLocaleString()}</small></span>
+                    </label>
+                  ))}</div>
+                  <div className="file-actions">
+                    <Button type="button" variant="secondary" disabled={busy || !trashSelection.length} onClick={() => void trashAction('restore')}><RotateCcw size={15} />恢复到原位置</Button>
+                    <Button type="button" variant="secondary" disabled={busy || !trashSelection.length} onClick={() => void trashAction('restore', path)}>恢复到当前目录</Button>
+                    <Button type="button" variant="danger" disabled={busy || !trashSelection.length} onClick={() => void trashAction('purge')}>永久清除</Button>
+                  </div>
+                </>}
+                {message && <p className="field-hint" role="status">{message}</p>}
+              </div>
+            )}
+            {dialog === 'properties' && (
+              <div className="file-advanced-fields">
+                {!details && !dialogError && <p role="status">正在读取属性…</p>}
+                {details && <>
+                  <dl className="file-properties">
+                    <dt>路径</dt><dd>{detailPath}</dd>
+                    <dt>类型</dt><dd>{details.kind === 'symlink' ? '符号链接' : details.kind === 'directory' ? '文件夹' : '文件'}</dd>
+                    {details.kind === 'file' && <><dt>大小</dt><dd>{details.size.toLocaleString()} B</dd></>}
+                    <dt>创建时间</dt><dd>{details.created_at ? new Date(details.created_at).toLocaleString() : '不可用'}</dd>
+                    <dt>修改时间</dt><dd>{details.modified_at ? new Date(details.modified_at).toLocaleString() : '不可用'}</dd>
+                    <dt>访问时间</dt><dd>{details.accessed_at ? new Date(details.accessed_at).toLocaleString() : '不可用'}</dd>
+                    {details.link_target !== null && <><dt>链接目标</dt><dd>{details.link_target}</dd></>}
+                    {details.uid !== null && <><dt>所有者 UID / GID</dt><dd>{details.uid} / {details.gid}</dd></>}
+                    {details.hard_links !== null && <><dt>硬链接数量</dt><dd>{details.hard_links}</dd></>}
+                    <dt>只读状态</dt><dd>{details.readonly ? '只读' : '可写'}</dd>
+                  </dl>
+                  {details.kind !== 'symlink' && <>
+                    <Button type="button" variant="secondary" disabled={busy} onClick={() => void changePermissions({ readonly: !details.readonly })}>{details.readonly ? '取消只读' : '设为只读'}</Button>
+                    {details.mode !== null && <Field label="Unix 权限（八进制）" hint="例如 0644 或 0755。">
+                      <div className="permission-edit">
+                        <TextInput value={permissionMode} disabled={busy} onChange={(event) => setPermissionMode(event.target.value)} />
+                        <Button type="button" variant="secondary" disabled={busy || !/^[0-7]{1,4}$/.test(permissionMode)} onClick={() => void changePermissions({ mode: parseInt(permissionMode, 8) })}>保存权限</Button>
+                      </div>
+                    </Field>}
+                    {details.acl !== null && <Field label={'访问控制列表 · ' + details.acl_format} hint="使用本操作系统的原生 ACL 格式；保存将替换现有访问控制列表。">
+                      <textarea className="acl-editor" aria-label="访问控制列表" value={acl} disabled={busy} spellCheck={false} onChange={(event) => setAcl(event.target.value)} />
+                    </Field>}
+                    {details.acl !== null && <Button type="button" variant="secondary" disabled={busy || acl === details.acl} onClick={() => void changePermissions({ acl })}>保存访问控制列表</Button>}
+                    {details.acl_error && <p className="field-hint">{details.acl_error}</p>}
+                  </>}
+                </>}
+                {message && <p className="field-hint" role="status">{message}</p>}
+              </div>
+            )}
             {destinationDialog && (
               <div className="file-destination">
                 <Field label="目标资料库"><Select label="目标资料库" disabled={busy} value={destinationRoot} onChange={(value) => { setDestinationRoot(value); setDestinationPath(''); }}>
@@ -365,15 +515,15 @@ export default function FileManager(props: Props) {
             )}
             {dialog === 'edit' && (
               <div className="file-editor">
-                <p className="field-hint">{single?.name} · UTF-8 文本</p>
+                <p className="field-hint">{single?.name} · {text?.encoding || '文本'}</p>
                 {text ? <textarea aria-label="原始文件内容" disabled={busy} spellCheck={false} value={text.content} onChange={(event) => setText({ ...text, content: event.target.value })} /> : !dialogError && <p role="status">正在读取文件…</p>}
               </div>
             )}
             {dialog === 'replace' && <Field label={'替换 ' + single?.name} hint="将使用上传文件的内容替换原始文件，保留原文件名。"><input type="file" disabled={busy} onChange={(event) => setReplacement(event.target.files?.[0] || null)} /></Field>}
             {dialogError && <div className="error-card file-operation-errors" role="alert">{dialogError}</div>}
             <div className="modal-actions">
-              <Button type="button" variant="secondary" disabled={busy} onClick={close}>取消</Button>
-              <Button type="submit" variant={dialog === 'delete' || dialog === 'replace' ? 'danger' : 'primary'} disabled={!!invalid} busy={busy}>{dialog === 'delete' ? '确认永久删除' : dialog === 'edit' ? '保存文件' : dialog === 'replace' ? '确认替换' : '确认'}</Button>
+              <Button type="button" variant="secondary" disabled={busy} onClick={close}>{dialog === 'trash' || dialog === 'properties' ? '关闭' : '取消'}</Button>
+              {dialog !== 'trash' && dialog !== 'properties' && <Button type="submit" variant={dialog === 'delete' || dialog === 'replace' ? 'danger' : 'primary'} disabled={!!invalid} busy={busy}>{dialog === 'delete' ? '确认永久删除' : dialog === 'recycle' ? '确认移入回收站' : dialog === 'edit' ? '保存文件' : dialog === 'replace' ? '确认替换' : '确认'}</Button>}
             </div>
           </form>
         </Modal>

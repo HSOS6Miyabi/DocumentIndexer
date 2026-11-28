@@ -739,7 +739,8 @@ async fn directory_validation_and_renames_preserve_scope_boundaries() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|entry| entry["name"] != "escape" && entry["name"] != "alias.md")
+                .filter(|entry| entry["name"] == "escape" || entry["name"] == "alias.md")
+                .all(|entry| entry["kind"] == "symlink" && entry["document_id"].is_null())
         );
         let response = app
             .client

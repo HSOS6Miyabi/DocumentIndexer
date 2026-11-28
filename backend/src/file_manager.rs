@@ -237,7 +237,7 @@ fn absent(path: &FsPath) -> Result<()> {
 }
 
 fn validate_tree(engine: &Engine, path: &FsPath, allow_links: bool) -> Result<()> {
-    for entry in WalkDir::new(path).follow_links(false) {
+    for entry in WalkDir::new(path).follow_links(false).follow_root_links(false) {
         let entry = entry?;
         ensure!(
             (ordinary(&fs::symlink_metadata(entry.path())?)
@@ -325,7 +325,7 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
     }
     fs::create_dir(target)?;
     let result = (|| -> Result<()> {
-        for entry in WalkDir::new(source).min_depth(1).follow_links(false) {
+        for entry in WalkDir::new(source).min_depth(1).follow_links(false).follow_root_links(false) {
             let entry = entry?;
             let path = entry.path();
             let output = target.join(path.strip_prefix(source)?);
@@ -784,6 +784,9 @@ pub(crate) struct FileRequest {
 pub(crate) struct TextDocument {
     content: String,
     revision: String,
+    encoding: String,
+    #[serde(skip)]
+    crlf: bool,
 }
 
 #[derive(Deserialize)]
@@ -801,14 +804,29 @@ fn load_text(path: &FsPath) -> Result<TextDocument> {
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= TEXT_LIMIT, "文本编辑器支持最大 2 MiB 的文件");
     let revision = blake3::hash(&bytes).to_hex().to_string();
-    let content = String::from_utf8(bytes).context("文本编辑器仅支持 UTF-8 文件")?;
+    let (content, encoding) = if let Some(bytes) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let (text, _, invalid) = encoding_rs::UTF_16LE.decode(bytes);
+        ensure!(!invalid, "UTF-16LE 文本无效");
+        (text.into_owned(), "UTF-16LE")
+    } else if let Some(bytes) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let (text, _, invalid) = encoding_rs::UTF_16BE.decode(bytes);
+        ensure!(!invalid, "UTF-16BE 文本无效");
+        (text.into_owned(), "UTF-16BE")
+    } else if let Some(bytes) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        (std::str::from_utf8(bytes)?.to_owned(), "UTF-8 BOM")
+    } else if let Ok(text) = std::str::from_utf8(&bytes) {
+        (text.to_owned(), "UTF-8")
+    } else {
+        let (text, _, invalid) = encoding_rs::GB18030.decode(&bytes);
+        ensure!(!invalid, "无法识别文本编码");
+        (text.into_owned(), "GB18030")
+    };
     ensure!(
-        !content
-            .chars()
-            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t')),
+        !content.chars().any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t')),
         "该文件不是普通文本文件"
     );
-    Ok(TextDocument { content, revision })
+    let crlf = content.contains("\r\n") && !content.replace("\r\n", "").contains('\n');
+    Ok(TextDocument { content, revision, encoding: encoding.into(), crlf })
 }
 
 pub(crate) async fn read_text(
@@ -876,9 +894,32 @@ pub(crate) async fn write_text(
                         current.revision == request.revision,
                         "文件已发生变化，请重新打开后再保存"
                     );
+                    let text = if current.crlf {
+                        request.content.replace("\r\n", "\n").replace('\n', "\r\n")
+                    } else {
+                        request.content
+                    };
+                    let bytes = match current.encoding.as_str() {
+                        "UTF-8 BOM" => [&[0xef, 0xbb, 0xbf], text.as_bytes()].concat(),
+                        "UTF-16LE" | "UTF-16BE" => {
+                            let little = current.encoding == "UTF-16LE";
+                            let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+                            for unit in text.encode_utf16() {
+                                bytes.extend(if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+                            }
+                            bytes
+                        }
+                        "GB18030" => {
+                            let (encoded, _, invalid) = encoding_rs::GB18030.encode(&text);
+                            ensure!(!invalid, "新内容无法使用 GB18030 编码");
+                            encoded.into_owned()
+                        }
+                        _ => text.into_bytes(),
+                    };
+                    ensure!(bytes.len() <= TEXT_LIMIT, "保存后的文本超过 2 MiB");
                     report.changed.push(path.clone());
                     replace_file(&path, |file| {
-                        file.write_all(request.content.as_bytes())?;
+                        file.write_all(&bytes)?;
                         Ok(())
                     })
                 })();
@@ -985,7 +1026,7 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
     let options = SimpleFileOptions::default().large_file(true);
     for path in paths {
         let parent = path.parent().context("没有上级目录")?;
-        for entry in WalkDir::new(path).follow_links(false) {
+        for entry in WalkDir::new(path).follow_links(false).follow_root_links(false) {
             let entry = entry?;
             let metadata = fs::symlink_metadata(entry.path())?;
             ensure!(ordinary(&metadata), "目录包含特殊文件");
