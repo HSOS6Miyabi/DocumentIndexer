@@ -16,7 +16,7 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path as FsPath, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use walkdir::WalkDir;
@@ -904,9 +904,13 @@ pub(crate) async fn operate(
 ) -> ApiResult<Json<Report>> {
     Ok(Json(
         blocking(move || {
-            let mut report = state
-                .engine
-                .with_file_operation(|| apply(&state.engine, &id, operation))?;
+            let mut report = state.engine.with_file_operation(|| {
+                ensure!(
+                    state.engine.list_roots()?.iter().any(|root| root.id == id),
+                    "资料库不存在"
+                );
+                apply(&state.engine, &id, operation)
+            })?;
             if let Err(error) = update_indexes(&state, &mut report) {
                 report.index_errors.push(format!("{error:#}"));
             }
@@ -1114,7 +1118,7 @@ pub(crate) async fn upload(
     let check_parent = parent.clone();
     let check_name = name.clone();
     let replace = request.replace;
-    let (temporary, file) = blocking(move || {
+    let (temporary, file, access) = blocking(move || {
         engine.with_file_operation(|| {
             let target = destination(&directory(&engine, &check_id, &check_parent)?, &check_name)?;
             if replace {
@@ -1124,7 +1128,9 @@ pub(crate) async fn upload(
             } else {
                 absent(&target)?;
             }
-            Temporary::create(engine.data_directory())
+            let access = engine.root_access_token(&check_id)?;
+            let (temporary, file) = Temporary::create(engine.data_directory())?;
+            Ok((temporary, file, access))
         })
     })
     .await?;
@@ -1141,6 +1147,10 @@ pub(crate) async fn upload(
             let mut report = state.engine.with_file_operation(|| {
                 let mut report = Report::default();
                 let result = (|| -> Result<()> {
+                    ensure!(
+                        access.load(Ordering::Acquire),
+                        "资料库已移除，请重新上传文件"
+                    );
                     let target = destination(&directory(&state.engine, &id, &parent)?, &name)?;
                     if replace {
                         let target = selected(&state.engine, &id, &request.path)?;

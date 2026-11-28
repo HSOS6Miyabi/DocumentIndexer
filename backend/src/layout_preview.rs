@@ -130,7 +130,10 @@ impl LayoutStore {
         data: Vec<u8>,
         access: Arc<AtomicBool>,
     ) -> Result<LayoutTicket> {
-        ensure!(access.load(Ordering::Acquire), "资料库已移除，请重新打开文档");
+        ensure!(
+            access.load(Ordering::Acquire),
+            "资料库已移除，请重新打开文档"
+        );
         let mut sessions = self
             .sessions
             .lock()
@@ -164,7 +167,7 @@ impl LayoutStore {
         Ok(ticket)
     }
 
-    fn read(&self, id: &str) -> Result<Option<(String, Bytes)>> {
+    fn read(&self, id: &str) -> Result<Option<Bytes>> {
         let mut sessions = self
             .sessions
             .lock()
@@ -179,7 +182,7 @@ impl LayoutStore {
         if let Some(accessed) = session.leases.get_mut(id) {
             *accessed = now;
         }
-        let result = (session.root.clone(), session.data.clone());
+        let result = session.data.clone();
         sessions.push_back(session);
         Ok(Some(result))
     }
@@ -476,7 +479,10 @@ async fn prepare(
         })?;
         let revision = blake3::hash(&bytes).to_hex().to_string();
         let cached = state.engine.with_file_read(|| {
-            ensure!(access.load(Ordering::Acquire), "资料库已移除，请重新打开文档");
+            ensure!(
+                access.load(Ordering::Acquire),
+                "资料库已移除，请重新打开文档"
+            );
             state.layout_preview.find(&root_id, &extension, &revision)
         })?;
         if let Some(ticket) = cached {
@@ -558,19 +564,9 @@ pub(crate) async fn pdf(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let data = blocking(move || {
-        state.engine.with_file_read(|| {
-            let Some((root, data)) = state.layout_preview.read(&id)? else {
-                return Ok(None);
-            };
-            if !state.engine.list_roots()?.iter().any(|r| r.id == root) {
-                return Ok(None);
-            }
-            Ok(Some(data))
-        })
-    })
-    .await?
-    .ok_or_else(|| ApiError(StatusCode::GONE, "版式预览已失效，请重新打开文件".into()))?;
+    let data = blocking(move || state.engine.with_file_read(|| state.layout_preview.read(&id)))
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::GONE, "版式预览已失效，请重新打开文件".into()))?;
     let len = data.len();
     let mut response = if let Some(range) = headers.get(header::RANGE) {
         let Some((start, end)) = range.to_str().ok().and_then(|value| byte_range(value, len))
@@ -661,7 +657,7 @@ mod tests {
         assert_eq!(first.revision, again.revision);
         assert_eq!(store.sessions.lock().unwrap().len(), 1);
         assert_eq!(
-            store.read(&first.id)?.unwrap().1,
+            store.read(&first.id)?.unwrap(),
             Bytes::from_static(b"%PDF-test")
         );
         assert!(store.find("other", "pdf", "hash")?.is_none());
@@ -771,7 +767,7 @@ mod tests {
             current,
         )?;
         assert_eq!(
-            store.read(&ticket.id)?.unwrap().1,
+            store.read(&ticket.id)?.unwrap(),
             Bytes::from_static(b"%PDF-new")
         );
         Ok(())

@@ -1,4 +1,7 @@
-use axum::{body::Body, http::Request};
+use axum::{
+    body::{Body, Bytes},
+    http::Request,
+};
 use document_indexer::{
     app::{AppState, router},
     types::SearchRequest,
@@ -703,4 +706,106 @@ async fn zip_creation_extraction_and_batch_rename() {
     assert!(report["items"][0]["error"].is_string());
     assert!(!folder.join("outside.txt").exists());
     assert!(!folder.join("unsafe").exists());
+}
+
+#[tokio::test]
+async fn pending_upload_cannot_write_into_a_new_library_registration() {
+    for replace in [false, true] {
+        let app = App::new();
+        let source = app.directory.path().join("source");
+        let target = source.join("pending.txt");
+        if replace {
+            fs::write(&target, "original").unwrap();
+        }
+        let (started, receiving) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        let stream = futures_util::stream::once(async move {
+            started.send(()).unwrap();
+            resumed.await.unwrap();
+            Ok::<_, std::io::Error>(Bytes::from_static(b"stale upload"))
+        });
+        let request = Request::builder()
+            .method("PUT")
+            .uri(format!(
+                "/api/roots/{}/file?path=pending.txt&replace={replace}",
+                app.source
+            ))
+            .header("host", "localhost")
+            .header("authorization", "Bearer test-token")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let state = app.state.clone();
+        let upload = tokio::spawn(async move { router(state).oneshot(request).await.unwrap() });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiving)
+            .await
+            .unwrap()
+            .unwrap();
+        app.state.engine.remove_root(&app.source).unwrap();
+        let added = app
+            .state
+            .engine
+            .add_root(source.to_str().unwrap(), None, false)
+            .unwrap();
+        assert_eq!(added.id, app.source);
+        resume.send(()).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), upload)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(report["items"][0]["error"].is_string(), "{report}");
+        if replace {
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+        } else {
+            assert!(!target.exists());
+        }
+        assert!(
+            fs::read_dir(app.directory.path().join("data"))
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".document-indexer-"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn removed_library_cannot_purge_recycle_bin_entries() {
+    let app = App::new();
+    let source = app.directory.path().join("source");
+    fs::write(source.join("recover.txt"), "recoverable").unwrap();
+    succeeded(
+        &app.operation(
+            &app.source,
+            json!({"action":"recycle","paths":["recover.txt"]}),
+        )
+        .await,
+    );
+    let (_, entries) = app.json("GET", &app.source, "trash", Value::Null).await;
+    let id = entries[0]["id"].as_str().unwrap();
+    app.state.engine.remove_root(&app.source).unwrap();
+    let (status, _) = app
+        .json(
+            "POST",
+            &app.source,
+            "operations",
+            json!({"action":"purge","ids":[id]}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    let added = app
+        .state
+        .engine
+        .add_root(source.to_str().unwrap(), None, false)
+        .unwrap();
+    succeeded(
+        &app.operation(&added.id, json!({"action":"restore","ids":[id]}))
+            .await,
+    );
+    assert_eq!(fs::read(source.join("recover.txt")).unwrap(), b"recoverable");
 }

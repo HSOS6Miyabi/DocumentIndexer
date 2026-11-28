@@ -21,7 +21,7 @@ use std::{
     fs::{self, File},
     io::{self, Cursor, Read, Write},
     path::{Path as FsPath, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 const INPUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -364,15 +364,20 @@ async fn render(
     })?;
     let body = blocking(move || {
         let _permit = permit;
-        let (bytes, title, extension) = state.engine.with_file_read(|| {
-            let path = if let Some(root) = root {
-                selected(
+        let (bytes, title, extension, access) = state.engine.with_file_read(|| {
+            let (root_id, path) = if let Some(root) = root {
+                let path = selected(
                     &state.engine,
                     &root,
                     request.path.as_deref().context("缺少原始文件路径")?,
-                )?
+                )?;
+                (root, path)
             } else {
-                indexed_path(&state.engine, &id)?
+                let (root, _) = state
+                    .engine
+                    .document_location(&id)?
+                    .context("索引文档不存在")?;
+                (root, indexed_path(&state.engine, &id)?)
             };
             let extension = path
                 .extension()
@@ -385,12 +390,19 @@ async fn render(
                 .and_then(|s| s.to_str())
                 .context("文件名称无效")?
                 .to_owned();
-            Ok((read_file(&path)?, title, extension))
+            let access = state.engine.root_access_token(&root_id)?;
+            Ok((read_file(&path)?, title, extension, access))
         })?;
         let preview = parse(bytes, title, extension, &request)?;
         let mut buffer = LimitedBuffer(Vec::new());
         serde_json::to_writer(&mut buffer, &preview).context("无法生成 Office 预览")?;
-        Ok(buffer.0)
+        state.engine.with_file_read(|| {
+            ensure!(
+                access.load(Ordering::Acquire),
+                "资料库已移除，请重新打开文档"
+            );
+            Ok(buffer.0)
+        })
     })
     .await?;
     Ok((
