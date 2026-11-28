@@ -41,6 +41,7 @@ pub struct AppState {
     pub embedding_error: Mutex<Option<String>>,
     pub embedding_lock: tokio::sync::Mutex<()>,
     pub(crate) office_preview_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) layout_preview: crate::layout_preview::LayoutStore,
     embedding_rebuilds: AtomicUsize,
     pub shutdown: CancellationToken,
     pub token: Option<String>,
@@ -69,6 +70,7 @@ impl AppState {
             embedding_error: Mutex::new(None),
             embedding_lock: tokio::sync::Mutex::new(()),
             office_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            layout_preview: crate::layout_preview::LayoutStore::new(),
             embedding_rebuilds: AtomicUsize::new(0),
             shutdown: CancellationToken::new(),
             token,
@@ -285,6 +287,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/roots/{id}/office",
             get(crate::office_preview::original),
         )
+        .route("/api/preview/capabilities", get(crate::layout_preview::capabilities))
+        .route("/api/roots/{id}/layout", post(crate::layout_preview::original))
+        .route("/api/documents/{id}/layout", post(crate::layout_preview::indexed))
+        .route("/api/layout/{id}", get(crate::layout_preview::pdf).delete(crate::layout_preview::release))
         .route("/api/providers/test", post(test_provider))
         .route("/api/embeddings/rebuild", post(rebuild_embeddings))
         .route(
@@ -363,7 +369,7 @@ async fn security(
     response
         .headers_mut()
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"));
+    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"));
     if protected {
         response
             .headers_mut()

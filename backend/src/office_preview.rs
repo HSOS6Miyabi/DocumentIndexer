@@ -160,7 +160,7 @@ fn read_file(path: &FsPath) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn indexed_path(engine: &Engine, id: &str) -> Result<PathBuf> {
+pub(crate) fn indexed_path(engine: &Engine, id: &str) -> Result<PathBuf> {
     let (root_id, path) = engine.document_location(id)?.context("索引文档不存在")?;
     let root = root_path(engine, &root_id)?;
     let path = FsPath::new(&path);
