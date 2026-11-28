@@ -131,10 +131,7 @@ async fn pdf_layout_authentication_ranges_revisions_and_library_removal() {
     assert_eq!(request(&state, "DELETE", &pdf, true, None).await.0, 204);
     assert_eq!(request(&state, "DELETE", &pdf, true, None).await.0, 204);
     assert_eq!(request(&state, "GET", &pdf, true, None).await.0, 410);
-    assert_eq!(
-        request(&state, "GET", &second_pdf, true, None).await.0,
-        200
-    );
+    assert_eq!(request(&state, "GET", &second_pdf, true, None).await.0, 200);
 
     fs::write(
         library.join("report.pdf"),
@@ -164,16 +161,10 @@ async fn pdf_layout_authentication_ranges_revisions_and_library_removal() {
         request(&state, "DELETE", &root_url, true, None).await.0,
         204
     );
-    assert_eq!(
-        request(&state, "GET", &second_pdf, true, None).await.0,
-        410
-    );
+    assert_eq!(request(&state, "GET", &second_pdf, true, None).await.0, 410);
     state
         .engine
         .add_root(library.to_str().unwrap(), None, false)
         .unwrap();
-    assert_eq!(
-        request(&state, "GET", &second_pdf, true, None).await.0,
-        410
-    );
+    assert_eq!(request(&state, "GET", &second_pdf, true, None).await.0, 410);
 }

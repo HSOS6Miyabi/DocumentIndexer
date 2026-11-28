@@ -110,9 +110,10 @@ impl LayoutStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("预览缓存不可用"))?;
         Self::prune(&mut sessions);
-        if let Some(index) = sessions.iter().position(|s| {
-            s.root == root && s.extension == extension && s.revision == revision
-        }) {
+        if let Some(index) = sessions
+            .iter()
+            .position(|s| s.root == root && s.extension == extension && s.revision == revision)
+        {
             let ticket = sessions[index].issue()?;
             let session = sessions.remove(index).expect("session index is valid");
             sessions.push_back(session);
