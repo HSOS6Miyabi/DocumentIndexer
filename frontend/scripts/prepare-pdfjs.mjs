@@ -14,3 +14,4 @@ for (const name of ['cmaps', 'standard_fonts', 'wasm', 'iccs', 'LICENSE']) {
   if (!existsSync(source)) throw new Error('Missing PDF.js resource: ' + source);
   cpSync(source, join(destination, name), { recursive: true });
 }
+cpSync(join(dependency, 'build', 'pdf.worker.min.mjs'), join(destination, 'pdf.worker.min.mjs'));

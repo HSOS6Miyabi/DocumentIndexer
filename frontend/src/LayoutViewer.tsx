@@ -3,14 +3,13 @@ import {
   AnnotationMode, GlobalWorkerOptions, PasswordResponses, TextLayer, getDocument, version,
   type PDFDocumentProxy, type PDFDocumentLoadingTask, type RenderTask,
 } from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { AlertCircle, ChevronLeft, ChevronRight, Download, LoaderCircle, Maximize2, Minus, Plus, RotateCw } from 'lucide-react';
 import { api, authHeaders, errorText, requireOk } from './api';
 import { Button, IconButton, TextInput } from './ui';
 import type { OfficeFile } from './officeTypes';
 
-GlobalWorkerOptions.workerSrc = workerUrl;
 const resourceBase = '/pdfjs/' + version + '/';
+GlobalWorkerOptions.workerSrc = resourceBase + 'pdf.worker.min.mjs';
 const maxPixels = 12_000_000;
 
 interface Ticket {
@@ -106,7 +105,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
           maxImageSize: 48_000_000,
           canvasMaxAreaInBytes: 48_000_000,
         });
-        task.onPassword = (update, reason) => {
+        task.onPassword = (update: (password: string) => void, reason: number) => {
           if (disposed) return;
           passwordCallback.current = update;
           setPassword('');

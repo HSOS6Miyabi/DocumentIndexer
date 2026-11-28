@@ -1,5 +1,5 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { emptyConfig } from '../src/types';
 import type { AppConfig, Conversation, ModelConfig } from '../src/types';
@@ -79,7 +79,7 @@ async function setup(page: Page, populated = true) {
       route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
     if (path === '/api/status')
       return json({
-        version: '0.1.3',
+        version: '0.1.5',
         documents: populated ? 12 : 0,
         chunks: populated ? 48 : 0,
         embedded_chunks: populated ? 48 : 0,
@@ -937,8 +937,8 @@ test('library directories paginate, recover from errors, and open documents with
   await expect(page.getByRole('list', { name: '目录内容' }).getByRole('listitem')).toHaveCount(3);
   await expect(
     page.getByRole('button', { name: '查看文档 待索引.pdf', exact: true }),
-  ).toBeDisabled();
-  await expect(page.getByText('尚未索引', { exact: true })).toBeVisible();
+  ).toBeEnabled();
+  await expect(page.getByText('尚未索引 · 文档预览', { exact: true })).toBeVisible();
   await page.screenshot({
     path: info.outputPath('directory-browser.png'),
     fullPage: true,
@@ -1508,4 +1508,98 @@ test('Office preview opens from an indexed source and returns to its text', asyn
   await viewer.getByRole('button', { name: '索引正文', exact: true }).click();
   await expect(viewer).toHaveCount(0);
   await expect(source.locator('.document-content pre')).toContainText('已索引的旧版 Word 正文');
+});
+
+
+test('PDF reader opens unindexed files, renders pages, selects text, rotates and exports PDF', async ({ page }, info) => {
+  await directorySetup(page);
+  const fixture = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'sample.pdf'));
+  const ticket = { id: 'pdf-preview-ticket', length: fixture.length, revision: 'pdf-revision' };
+  let prepared = 0;
+  let released = 0;
+  await page.route('**/api/preview/capabilities', (route) => route.fulfill({ json: { pdf: true, office_layout: false, max_file_size_mb: 256 } }));
+  await page.route('**/api/roots/root1/layout?**', (route) => {
+    expect(route.request().method()).toBe('POST');
+    expect(new URL(route.request().url()).searchParams.get('path')).toBe('待索引.pdf');
+    prepared++;
+    return route.fulfill({ json: ticket });
+  });
+  await page.route('**/api/layout/pdf-preview-ticket', async (route) => {
+    if (route.request().method() === 'DELETE') {
+      released++;
+      return route.fulfill({ status: 204 });
+    }
+    const header = route.request().headers().range;
+    if (header) {
+      const match = /^bytes=(\d+)-(\d*)$/.exec(header)!;
+      const start = Number(match[1]);
+      const end = Math.min(fixture.length - 1, match[2] ? Number(match[2]) : fixture.length - 1);
+      const body = fixture.subarray(start, end + 1);
+      return route.fulfill({ status: 206, contentType: 'application/pdf', headers: { 'accept-ranges': 'bytes', 'content-length': String(body.length), 'content-range': 'bytes ' + start + '-' + end + '/' + fixture.length }, body });
+    }
+    return route.fulfill({ contentType: 'application/pdf', headers: { 'accept-ranges': 'bytes', 'content-length': String(fixture.length) }, body: fixture });
+  });
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
+  await page.getByRole('button', { name: '加载更多', exact: true }).click();
+  await page.getByRole('button', { name: '查看文档 待索引.pdf', exact: true }).click();
+  const viewer = page.getByRole('dialog', { name: 'PDF 文档预览', exact: true });
+  await expect(viewer.locator('.layout-canvas')).toBeVisible({ timeout: 30000 });
+  await expect(viewer.getByLabel('PDF 总页数')).toContainText('/ 3');
+  await expect(viewer.locator('.layout-text-layer')).toContainText('DocumentIndexer PDF extraction');
+  const ink = await viewer.locator('canvas.layout-canvas').evaluate((canvas: HTMLCanvasElement) => {
+    const ctx = canvas.getContext('2d')!;
+    return ctx.getImageData(0, 0, canvas.width, canvas.height).data.some((value, i) => i % 4 !== 3 && value < 230);
+  });
+  expect(ink).toBe(true);
+  await viewer.getByRole('button', { name: '下一 PDF 页', exact: true }).click();
+  await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '2');
+  await viewer.getByRole('textbox', { name: 'PDF 页码', exact: true }).fill('3');
+  await viewer.getByRole('textbox', { name: 'PDF 页码', exact: true }).press('Enter');
+  await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '3');
+  await expect(viewer.getByRole('button', { name: '下一 PDF 页', exact: true })).toBeDisabled();
+  await viewer.getByRole('combobox', { name: 'PDF 缩放' }).selectOption('150');
+  await expect(viewer.getByRole('combobox', { name: 'PDF 缩放' })).toHaveValue('150');
+  await viewer.getByRole('button', { name: '旋转 PDF', exact: true }).click();
+  await expect(viewer).toContainText('旋转 90°');
+  await viewer.getByRole('button', { name: '适应页面', exact: true }).click();
+  await expect(viewer.getByRole('combobox', { name: 'PDF 缩放' })).toHaveValue('page');
+  const downloadPromise = page.waitForEvent('download');
+  await viewer.getByRole('button', { name: '下载预览 PDF', exact: true }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe('待索引.pdf');
+  expect(await readFile((await download.path())!)).toEqual(fixture);
+  await page.screenshot({ path: info.outputPath('pdf-reader.png'), fullPage: true, animations: 'disabled' });
+  await noOverflow(page);
+  await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
+  await expect(viewer).toHaveCount(0);
+  await expect.poll(() => released).toBe(1);
+  expect(prepared).toBe(1);
+});
+
+test('Office layout mode is optional and can return to structured preview', async ({ page }) => {
+  await directorySetup(page);
+  const fixture = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'sample.pdf'));
+  const file = { name: '复杂表格.docx', path: '项目/复杂表格.docx', absolute_path: root.path + '/项目/复杂表格.docx', kind: 'file', document_id: null, extension: 'docx', size: 2048, modified_at: null };
+  await page.route('**/api/roots/root1/entries?**', (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path') || '';
+    if (path !== '项目') return route.fallback();
+    return route.fulfill({ json: { root_id: 'root1', path, parent: '', entries: [file], total: 1, offset: 0, next_offset: null } });
+  });
+  await page.route('**/api/preview/capabilities', (route) => route.fulfill({ json: { pdf: true, office_layout: true, max_file_size_mb: 256 } }));
+  await page.route('**/api/roots/root1/office?**', (route) => route.fulfill({ json: { kind: 'word', format: 'docx', revision: 'native-r1', title: file.name, author: null, warnings: [], sections: [{ elements: [{ type: 'paragraph', content: [{ type: 'text', text: '结构化文档内容' }] }] }], sheets: [], sheet: null, formatted_available: false, formatted_section: null } }));
+  await page.route('**/api/roots/root1/layout?**', (route) => route.fulfill({ json: { id: 'layout-ticket', length: fixture.length, revision: 'layout-r1' } }));
+  await page.route('**/api/layout/layout-ticket', (route) => route.request().method() === 'DELETE' ? route.fulfill({ status: 204 }) : route.fulfill({ contentType: 'application/pdf', body: fixture }));
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
+  await page.getByRole('button', { name: '打开目录 项目', exact: true }).click();
+  await page.getByRole('button', { name: '查看文档 ' + file.name, exact: true }).click();
+  const viewer = page.getByRole('dialog', { name: 'Office 文档预览', exact: true });
+  await expect(viewer.locator('.office-word-paper')).toBeVisible();
+  await viewer.getByRole('button', { name: '版式预览', exact: true }).click();
+  await expect(viewer.locator('.layout-canvas')).toBeVisible({ timeout: 30000 });
+  await viewer.getByRole('button', { name: '结构化预览', exact: true }).click();
+  await expect(viewer.locator('.office-word-flow')).toContainText('结构化文档内容');
+  await viewer.getByRole('button', { name: '关闭 Office 预览', exact: true }).click();
+  await noOverflow(page);
 });

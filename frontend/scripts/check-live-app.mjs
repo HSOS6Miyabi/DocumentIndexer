@@ -53,7 +53,7 @@ const documentCount = 6;
 const officeFolder = join(temporary, 'office-documents');
 await mkdir(officeFolder);
 const officeFixtures = ['legacy.doc', 'legacy.xls', 'legacy.ppt', 'sample.docx', 'sample.xlsx', 'sample.pptx'];
-for (const name of officeFixtures) await copyFile(join(repository, 'backend', 'test-data', name), join(officeFolder, name));
+for (const name of [...officeFixtures, 'sample.pdf', 'image-only.pdf']) await copyFile(join(repository, 'backend', 'test-data', name), join(officeFolder, name));
 
 const terms = ['中文', '全文', '向量', '混合', '监听', '目录', '模型', '资料'];
 const embed = (text) => [1, ...terms.map((term) => (text.includes(term) ? 1 : 0))];
@@ -543,9 +543,10 @@ try {
   await expect(page.getByRole('region', { name: '目录检索范围' })).toContainText('研发');
   await expect(page.getByRole('checkbox', { name: '包含子目录', exact: true })).not.toBeChecked();
   const officeRoot = await api('/roots', { path: containerImage ? '/office-documents' : officeFolder, name: 'Office 文档测试', watch: false });
-  await eventually(async () => (await api('/roots')).find((root) => root.id === officeRoot.id)?.file_count === officeFixtures.length);
+  await eventually(async () => (await api('/roots')).find((root) => root.id === officeRoot.id)?.file_count === officeFixtures.length + 1);
   await page.getByRole('navigation').getByRole('button', { name: '资料库', exact: true }).click();
   await page.getByRole('button', { name: '浏览目录 Office 文档测试', exact: true }).click();
+  const previewCapabilities = await api('/preview/capabilities');
   for (const name of officeFixtures) {
     console.log('Previewing Office fixture:', name);
     const responsePromise = page.waitForResponse((response) => {
@@ -590,11 +591,32 @@ try {
       }
     }
     await page.screenshot({ path: join(screenshots, 'office-' + name + '.png'), fullPage: true });
+    if (previewCapabilities.office_layout) {
+      await viewer.getByRole('button', { name: '版式预览', exact: true }).click();
+      await expect(viewer.locator('.layout-canvas')).toBeVisible({ timeout: 120000 });
+      await expect(viewer.getByRole('alert')).toHaveCount(0);
+      await page.screenshot({ path: join(screenshots, 'layout-' + name + '.png'), fullPage: true });
+      await viewer.getByRole('button', { name: '结构化预览', exact: true }).click();
+    }
     await expect(viewer.getByRole('alert')).toHaveCount(0);
     await viewer.getByRole('button', { name: '索引正文', exact: true }).click();
     const text = page.getByRole('complementary', { name: '文档查看', exact: true });
     await expect(text.locator('.document-content pre')).not.toBeEmpty();
     await text.getByRole('button', { name: '关闭文档查看', exact: true }).click();
+  }
+  for (const name of ['sample.pdf', 'image-only.pdf']) {
+    console.log('Previewing PDF fixture:', name);
+    await page.getByRole('button', { name: '查看文档 ' + name, exact: true }).click();
+    const viewer = page.getByRole('dialog', { name: 'PDF 文档预览', exact: true });
+    await expect(viewer.locator('.layout-canvas')).toBeVisible({ timeout: 30000 });
+    if (name === 'sample.pdf') {
+      await expect(viewer.locator('.layout-text-layer')).toContainText('DocumentIndexer PDF extraction');
+      await expect(viewer.getByLabel('PDF 总页数')).toContainText('/ 3');
+      await viewer.getByRole('button', { name: '下一 PDF 页', exact: true }).click();
+      await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '2');
+    }
+    await page.screenshot({ path: join(screenshots, 'preview-' + name + '.png'), fullPage: true });
+    await viewer.getByRole('button', { name: '关闭 PDF 预览', exact: true }).click();
   }
   assert.deepEqual(pageErrors, []);
   console.log(
@@ -608,6 +630,8 @@ try {
           'directory creation',
           'directory browsing and document viewer',
           'Office 97-2003 DOC/XLS/PPT and modern DOCX/XLSX/PPTX original previews',
+          'original PDF and image-only PDF previews',
+          ...(previewCapabilities.office_layout ? ['LibreOffice layout rendering of all six Office fixtures'] : []),
           ...(containerImage ? ['file download and read-only mutation rejection'] : ['create, edit, rename, upload, copy, move, download and delete original files', 'batch rename, ZIP operations, recycle and restore, readonly permissions and hard links']),
           'current-directory search in all three modes',
           'recursive directory scope and sibling exclusion',
