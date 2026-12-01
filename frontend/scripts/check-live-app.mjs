@@ -15,7 +15,7 @@ async function fileAction(page, label) {
   const direct = manager.getByRole('button', { name: label, exact: true });
   if (await direct.isVisible()) return direct.click();
   const more = manager.getByRole('button', { name: '更多操作', exact: true });
-  if (await more.isVisible()) await more.click();
+  if (await more.isVisible() && await more.isEnabled()) await more.click();
   else await page.getByRole('button', { name: '当前目录操作', exact: true }).click();
   await page.getByRole('menuitem', { name: label === '删除' ? '永久删除' : label, exact: true }).click();
 }
@@ -422,6 +422,35 @@ try {
     });
     await expect(page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true })).toBeVisible();
     assert.deepEqual(await readFile(join(folder, '研发', '文件管理测试', '二进制.bin')), Buffer.from([0, 1, 255, 12]));
+    const uploadFolder = join(temporary, '上传资料');
+    await mkdir(join(uploadFolder, '子目录'), { recursive: true });
+    await writeFile(join(uploadFolder, '子目录', '说明.txt'), '真实文件夹上传内容');
+    await page.getByLabel('选择上传文件夹', { exact: true }).setInputFiles(uploadFolder);
+    await expect(page.getByRole('button', { name: '打开目录 上传资料', exact: true })).toBeVisible();
+    assert.equal(await readFile(join(folder, '研发', '文件管理测试', '上传资料', '子目录', '说明.txt'), 'utf8'), '真实文件夹上传内容');
+    const externalFiles = await page.evaluateHandle(() => {
+      const data = new DataTransfer();
+      data.items.add(new File([new Uint8Array([0, 42, 255])], '拖曳.bin'));
+      return data;
+    });
+    await page.locator('.explorer-list').dispatchEvent('drop', { dataTransfer: externalFiles });
+    await externalFiles.dispose();
+    await expect(page.getByRole('checkbox', { name: '选择 拖曳.bin', exact: true })).toBeVisible();
+    const draggedRow = page.locator('[data-file-path]').filter({ has: page.getByRole('checkbox', { name: '选择 拖曳.bin', exact: true }) });
+    const destinationRow = page.locator('[data-file-path]').filter({ has: page.getByRole('checkbox', { name: '选择 上传资料', exact: true }) });
+    await draggedRow.dragTo(destinationRow);
+    await expect(page.getByRole('checkbox', { name: '选择 拖曳.bin', exact: true })).toHaveCount(0);
+    assert.deepEqual(await readFile(join(folder, '研发', '文件管理测试', '上传资料', '拖曳.bin')), Buffer.from([0, 42, 255]));
+    await expect(manager.getByRole('button', { name: '新建文件夹', exact: true })).toBeEnabled();
+    await destinationRow.click({ button: 'right' });
+    await page.screenshot({ animations: 'disabled', path: join(screenshots, 'file-manager-folder-menu.png') });
+    const folderDownload = page.waitForEvent('download');
+    await page.getByRole('menuitem', { name: '下载文件夹（ZIP）', exact: true }).click();
+    const downloadedFolder = await folderDownload;
+    assert.equal(downloadedFolder.suggestedFilename(), '上传资料.zip');
+    await runCommand('python', ['-c', 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.read("上传资料/拖曳.bin")==bytes([0,42,255]); assert z.read("上传资料/子目录/说明.txt").decode("utf-8")=="真实文件夹上传内容"', await downloadedFolder.path()]);
+    await expect(manager.getByRole('button', { name: '新建文件夹', exact: true })).toBeEnabled();
+    await page.getByRole('checkbox', { name: '选择 上传资料', exact: true }).uncheck();
     await page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true }).check();
     await fileAction(page, '剪切');
     await page.getByRole('button', { name: '上一级', exact: true }).click();

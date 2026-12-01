@@ -1153,7 +1153,7 @@ async function fileAction(page: Page, label: string) {
   const direct = manager.getByRole('button', { name: label, exact: true });
   if (await direct.isVisible()) return direct.click();
   const more = manager.getByRole('button', { name: '更多操作', exact: true });
-  if (await more.isVisible()) await more.click();
+  if (await more.isVisible() && await more.isEnabled()) await more.click();
   else await page.getByRole('button', { name: '当前目录操作', exact: true }).click();
   await page.getByRole('menuitem', { name: label === '删除' ? '永久删除' : label, exact: true }).click();
 }

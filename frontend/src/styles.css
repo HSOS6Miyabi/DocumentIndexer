@@ -5893,3 +5893,23 @@ select {
   .file-actions .button { min-height: 40px; font-size: 12px; }
   .file-selection-bar label { font-size: 12px; }
 }
+
+.explorer-page { padding-top: 24px; }
+.explorer-page .explorer-back { margin-bottom: 14px; }
+.explorer-page .page-heading { margin-bottom: 18px; }
+.explorer-page .page-heading .eyebrow { display: none; }
+.explorer-page .page-heading h1 { margin-top: 0; }
+@media (max-width: 760px) {
+  .explorer-page { padding-top: 16px; }
+  .explorer-page .page-heading { margin-bottom: 12px; }
+  .explorer-page .page-heading h1 { font-size: 22px; margin-bottom: 0; }
+  .explorer-page .page-heading p { display: none; }
+  .explorer-toolbar { padding: 10px 0; }
+  .explorer-scope-actions { padding: 12px 0; }
+  .explorer-scope-actions > span { display: none; }
+  .file-manager > .file-actions:first-child { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .file-manager > .file-actions:first-child .button { padding: 7px 5px; gap: 4px; white-space: nowrap; }
+  .file-actions.selection-actions { flex-wrap: nowrap; gap: 6px; }
+  .file-actions.selection-actions .button { flex: 1 1 0; min-width: 0; padding: 7px 5px; gap: 4px; white-space: nowrap; }
+  .file-actions .button > svg { flex-shrink: 0; }
+}

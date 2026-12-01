@@ -285,6 +285,7 @@ for (const width of [320, 768, 1440]) {
   test(`file menus remain within a ${width}px viewport in both themes`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 900 });
     await setup(page);
+    expect((await row(page, '项目').boundingBox())!.y).toBeLessThan(640);
     for (const theme of ['light', 'dark']) {
       await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
       await shot(page, info, `files-${width}-${theme}`);
