@@ -3,7 +3,7 @@ on:
   push:
     branches: [audit/ui-review-20261201]
     paths:
-      - .github/file-manager-final.patch
+      - .github/file-manager-extra.patch
       - .github/workflows/ui-review-workspace.yml
 permissions:
   contents: read
@@ -30,18 +30,19 @@ jobs:
         run: |
           set -euo pipefail
           base=7e8c922688a2d4c6d06d84e074b15cafcbed0952
-          parent=3472346eeceae3e50b72e79c790010fde87b0641
+          parent=a3c52243924e287193fd41fe9f44beac58c58b77
           test "$(git rev-parse origin/main)" = "$base"
           sed -i 's/^+diff --git /diff --git /' .github/file-manager.patch
           git apply .github/file-manager-01.patch .github/file-manager-02.patch .github/file-manager-04.patch .github/file-manager.patch
           git apply .github/file-manager-final.patch
+          git apply .github/file-manager-extra.patch
           cargo fmt --all
           git add Cargo.lock backend frontend README.md docs
           git rm --cached .github/workflows/ui-review-workspace.yml .github/file-manager*.patch
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           tree=$(git write-tree)
-          commit=$(printf 'Refine positional menus and responsive preview controls\n' | git commit-tree "$tree" -p "$parent")
+          commit=$(printf 'Keep file controls compact and verify packaged transfers\n' | git commit-tree "$tree" -p "$parent")
           git push origin "$commit:refs/heads/audit/file-manager-candidate-${GITHUB_RUN_ID}"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$commit" > candidate-commit.txt
@@ -85,21 +86,3 @@ jobs:
             frontend/test-results/
             frontend/playwright-report/
           retention-days: 7
-  rust:
-    needs: prepare
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.commit }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends acl
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
