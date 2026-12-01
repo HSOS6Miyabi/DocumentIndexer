@@ -841,7 +841,7 @@ impl Engine {
                     config.indexing.vision.max_images,
                 );
                 if extension == "pdf" {
-                    format!("{spec}:white-pages-v1")
+                    format!("{spec}:white-pages-v2")
                 } else {
                     spec
                 }

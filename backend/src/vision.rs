@@ -157,12 +157,19 @@ pub(crate) fn supports(extension: &str) -> bool {
     is_image(extension) || extension == "pdf" || package(extension) || legacy(extension)
 }
 
-/// Inspect the RGB or grayscale raster produced by pdftoppm, one row at a time.
-fn white_pdf_page(bytes: &[u8]) -> Result<bool> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PagePixels {
+    White,
+    FaintEdge,
+    Content,
+}
+
+fn pdf_page_pixels(bytes: &[u8]) -> Result<PagePixels> {
     let mut image = png::Decoder::new(Cursor::new(bytes)).read_info()?;
     let info = image.info();
+    let height = info.height;
     ensure!(
-        info.width <= 1600 && info.height <= 1600,
+        info.width <= 1600 && height <= 1600,
         "PDF 页面图像尺寸超出限制"
     );
     if !matches!(
@@ -173,14 +180,26 @@ fn white_pdf_page(bytes: &[u8]) -> Result<bool> {
         )
     ) || info.interlaced
     {
-        return Ok(false);
+        return Ok(PagePixels::Content);
     }
+    let mut result = PagePixels::White;
+    let mut y = 0;
     while let Some(row) = image.next_row()? {
-        if row.data().iter().any(|channel| *channel != 255) {
-            return Ok(false);
+        let samples = row.data();
+        if samples.iter().any(|v| *v != 255) {
+            // Poppler can round a full-width edge of a white bitmap to 254 when scaling it.
+            if result == PagePixels::White
+                && (y < 2 || y + 2 >= height)
+                && samples.iter().all(|v| *v == 254)
+            {
+                result = PagePixels::FaintEdge;
+            } else {
+                return Ok(PagePixels::Content);
+            }
         }
+        y += 1;
     }
-    Ok(true)
+    Ok(result)
 }
 
 struct Analyzer<'a> {
@@ -290,36 +309,45 @@ impl Analyzer<'_> {
         std::fs::write(directory.join("input.pdf"), bytes)?;
         let limit = count.min(self.remaining);
         for index in 1..=limit {
-            let image = directory.join("page.png");
-            if image.exists() {
-                std::fs::remove_file(&image)?;
-            }
             let page = index.to_string();
-            ocr::run(
-                &renderer,
-                directory,
-                &[
-                    "-f",
-                    &page,
-                    "-l",
-                    &page,
-                    "-singlefile",
-                    "-scale-to",
-                    "1600",
-                    "-png",
-                    "input.pdf",
-                    "page",
-                ],
-                "page.png",
-                IMAGE_LIMIT as u64,
-                self.deadline,
-                self.shutdown,
-            )?;
-            let mut bytes = Vec::new();
-            File::open(image)?
-                .take(IMAGE_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if !white_pdf_page(&bytes)? {
+            let render = |scale: &str| -> Result<Vec<u8>> {
+                let image = directory.join("page.png");
+                if image.exists() {
+                    std::fs::remove_file(&image)?;
+                }
+                ocr::run(
+                    &renderer,
+                    directory,
+                    &[
+                        "-f",
+                        &page,
+                        "-l",
+                        &page,
+                        "-singlefile",
+                        "-scale-to",
+                        scale,
+                        "-png",
+                        "input.pdf",
+                        "page",
+                    ],
+                    "page.png",
+                    IMAGE_LIMIT as u64,
+                    self.deadline,
+                    self.shutdown,
+                )?;
+                let mut bytes = Vec::new();
+                File::open(image)?
+                    .take(IMAGE_LIMIT as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+            let bytes = render("1600")?;
+            let blank = match pdf_page_pixels(&bytes)? {
+                PagePixels::White => true,
+                PagePixels::Content => false,
+                PagePixels::FaintEdge => pdf_page_pixels(&render("1599")?)? == PagePixels::White,
+            };
+            if !blank {
                 self.image(&format!("PDF 第 {index} 页"), &bytes).await?;
             }
         }
@@ -457,10 +485,41 @@ mod tests {
                     .unwrap()
                     .write_image_data(&pixels)
                     .unwrap();
-                assert_eq!(white_pdf_page(&data).unwrap(), last == 255);
+                assert_eq!(
+                    pdf_page_pixels(&data).unwrap(),
+                    if last == 255 {
+                        PagePixels::White
+                    } else {
+                        PagePixels::Content
+                    }
+                );
             }
         }
-        assert!(white_pdf_page(b"not a PNG").is_err());
+        assert!(pdf_page_pixels(b"not a PNG").is_err());
+    }
+
+    #[test]
+    fn only_a_single_faint_edge_row_needs_a_second_render() {
+        for (ys, expected) in [
+            (vec![1], PagePixels::FaintEdge),
+            (vec![4], PagePixels::Content),
+            (vec![1, 4], PagePixels::Content),
+        ] {
+            let mut pixels = vec![255; 8 * 8];
+            for y in ys {
+                pixels[y * 8..(y + 1) * 8].fill(254);
+            }
+            let mut data = Vec::new();
+            let mut encoder = png::Encoder::new(&mut data, 8, 8);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+            assert_eq!(pdf_page_pixels(&data).unwrap(), expected);
+        }
     }
 
     #[test]
