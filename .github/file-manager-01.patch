@@ -1,0 +1,385 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index bac2b55..671c407 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -811,3 +811,3 @@ dependencies = [
+ name = "document-indexer"
+-version = "0.1.12"
++version = "0.1.13"
+ dependencies = [
+diff --git a/README.md b/README.md
+index 19a4fcc..6e7765b 100644
+--- a/README.md
++++ b/README.md
+@@ -136,2 +136,6 @@ Embedding 的接口、模型或影响向量的参数发生变化时，程序会
+ 
++文件列表支持内部拖曳移动、从系统拖入文件或文件夹上传，以及右键操作菜单。将项目拖到文件夹行、上一级按钮或目录路径中的父目录即可移动；拖曳多选项目时会一起移动。文件夹菜单中的上传操作写入该文件夹，空白区域菜单操作当前目录。触摸设备可点击每行的省略号按钮使用相同菜单。文件夹和当前资料库可下载为包含原有目录结构的 ZIP。
++
++上传队列最多同时处理 3 个文件，显示目标位置、处理数量和正在传输的文件。停止剩余上传后，正在传输的文件会完成写入，其他项目和失败项目可以重试。同名文件冲突逐项显示，普通上传保留原有内容。详细操作和开发约定见 [文件管理](docs/file-management.md)。
++
+ 在资料库中选择“浏览目录”，可以新建文件及文件夹、批量上传文件、上传文件夹、重命名及批量重命名、创建副本、剪切和复制粘贴、跨资料库移动或复制、下载原始文件和 ZIP 归档、服务器端 ZIP 压缩与解压，以及永久删除。选中文件后可复制路径、编辑原始文本（不超过 2 MiB）或上传新的内容替换原始文件。文本编辑支持 UTF-8、带 BOM 的 UTF-16 和 GB18030，保存时检查原文件是否已经变化并保留编码和常用换行方式。文件操作会更新相关资料库索引，与自动监听设置无关。
+@@ -140,3 +144,3 @@ Embedding 的接口、模型或影响向量的参数发生变化时，程序会
+ 
+-Docker 默认只读文档挂载适合检索与下载。如需管理文件，请将要管理的目录以可写方式挂载，并确保容器运行用户具有相应文件系统权限。普通上传与复制不会覆盖同名文件；文件夹上传保留浏览器选取文件的相对路径，并可使用已经存在的普通目录继续上传，空目录可以使用新建文件夹功能创建。显式替换文件时检查上传期间目标文件的标识和内容是否发生变化。普通文件使用原子替换并保留操作系统支持的元数据：Linux 保留所有者、权限、ACL 和扩展属性，macOS 使用系统元数据复制接口，Windows 使用 ReplaceFileW 保留 DACL、创建时间和备用数据流。多硬链接文件采用带原始内容备份的原位写入，更新关联文件的索引；原位写入不具有原子替换的崩溃一致性保证，异常退出后，可在“模型与设置 → 文件恢复”中查看保留的 hardlink-recovery-* 备份，校验并下载原始内容。下载不会覆盖原文件或删除备份，无法读取的备份目录仍由管理员保留检查。ZIP 解压到新目录，拒绝路径越界、符号链接和特殊文件，最多 100000 个条目、8 GiB 解压数据。
++Docker 默认只读文档挂载适合检索与下载。如需管理文件，请将要管理的目录以可写方式挂载，并确保容器运行用户具有相应文件系统权限。普通上传与复制不会覆盖同名文件；文件夹上传保留相对路径，并可使用已经存在的普通目录继续上传。拖入文件夹时同时创建空目录；浏览器的文件夹选择框只返回包含文件的路径。显式替换文件时检查上传期间目标文件的标识和内容是否发生变化。普通文件使用原子替换并保留操作系统支持的元数据：Linux 保留所有者、权限、ACL 和扩展属性，macOS 使用系统元数据复制接口，Windows 使用 ReplaceFileW 保留 DACL、创建时间和备用数据流。多硬链接文件采用带原始内容备份的原位写入，更新关联文件的索引；原位写入不具有原子替换的崩溃一致性保证，异常退出后，可在“模型与设置 → 文件恢复”中查看保留的 hardlink-recovery-* 备份，校验并下载原始内容。下载不会覆盖原文件或删除备份，无法读取的备份目录仍由管理员保留检查。ZIP 解压到新目录，拒绝路径越界、符号链接和特殊文件，最多 100000 个条目、8 GiB 解压数据。
+ 
+diff --git a/backend/Cargo.toml b/backend/Cargo.toml
+index e4d5c33..3f43ef6 100644
+--- a/backend/Cargo.toml
++++ b/backend/Cargo.toml
+@@ -2,3 +2,3 @@
+ name = "document-indexer"
+-version = "0.1.12"
++version = "0.1.13"
+ edition = "2024"
+diff --git a/backend/src/file_manager.rs b/backend/src/file_manager.rs
+index 9b94915..74ec886 100644
+--- a/backend/src/file_manager.rs
++++ b/backend/src/file_manager.rs
+@@ -1570,3 +1570,12 @@ pub(crate) async fn download(
+         state.engine.with_file_operation(|| {
+-            let path = selected(&state.engine, &id, &request.path)?;
++            let path = if request.path.is_empty() {
++                let root = directory(&state.engine, &id, "")?;
++                ensure!(
++                    !contains_path(&root, state.engine.data_directory())?,
++                    "不能下载包含应用数据的目录"
++                );
++                root
++            } else {
++                selected(&state.engine, &id, &request.path)?
++            };
+             let name = path
+diff --git a/backend/tests/file_management.rs b/backend/tests/file_management.rs
+index 126fbc1..079b19f 100644
+--- a/backend/tests/file_management.rs
++++ b/backend/tests/file_management.rs
+@@ -1324 +1324,51 @@ async fn copies_preserve_modes_and_program_staging_entries_are_private() {
+ }
++
++
++#[tokio::test]
++async fn library_download_preserves_nested_and_empty_directories() {
++    let app = App::new();
++    let source = app.directory.path().join("source");
++    fs::create_dir_all(source.join("资料/空目录")).unwrap();
++    fs::write(source.join("资料/说明.txt"), "中文内容").unwrap();
++    let (status, bytes) = app
++        .request("GET", &app.source, "file?path=", Body::empty(), false)
++        .await;
++    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
++    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
++    assert!(archive.by_name("source/资料/空目录/").unwrap().is_dir());
++    let mut content = String::new();
++    archive
++        .by_name("source/资料/说明.txt")
++        .unwrap()
++        .read_to_string(&mut content)
++        .unwrap();
++    assert_eq!(content, "中文内容");
++    let (status, ticket) = app
++        .json("POST", &app.source, "download-ticket", json!({"paths":[""]}))
++        .await;
++    assert_eq!(status, 200);
++    assert!(ticket["id"].is_string());
++    let result = app
++        .operation(&app.source, json!({"action":"delete","paths":[""]}))
++        .await;
++    assert!(result["items"][0]["error"].is_string());
++    assert!(source.is_dir());
++}
++
++#[tokio::test]
++async fn library_download_rejects_application_data() {
++    let app = App::new();
++    let parent = app
++        .state
++        .engine
++        .add_root(app.directory.path().to_str().unwrap(), None, false)
++        .unwrap();
++    let (status, _) = app
++        .request("GET", &parent.id, "file?path=", Body::empty(), false)
++        .await;
++    assert_eq!(status, 400);
++    let (status, _) = app
++        .json("POST", &parent.id, "download-ticket", json!({"paths":[""]}))
++        .await;
++    assert_eq!(status, 400);
++}
+diff --git a/docs/api.md b/docs/api.md
+index 805ca00..5f3042b 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -139,4 +139,5 @@
+ | POST | /api/roots/{id}/operations | 创建、重命名、批量复制、移动、删除 |
+-| GET | /api/roots/{id}/file?path=... | 下载原始文件；目录下载为 ZIP |
++| GET | /api/roots/{id}/file?path=... | 下载原始文件；目录下载为 ZIP，空 path 下载资料库根目录 |
+ | PUT | /api/roots/{id}/file?path=... | 上传原始字节；replace=true 时显式替换普通文件 |
++| POST | /api/roots/{id}/download-ticket | 创建短期单次下载凭据，JSON 参数 paths；[""] 下载当前资料库 |
+ | POST | /api/roots/{id}/archive | 将多个文件或目录打包为 ZIP，JSON 参数 paths |
+@@ -145,2 +146,4 @@
+ 
++下载 ZIP 时保留目录名称、层次和空目录。下载根目录仍检查资料库授权，拒绝包含应用数据、程序临时文件、符号链接或特殊文件的目录。根目录只开放读取；移动、删除、重命名和替换根目录仍被拒绝。下载凭据失效或资料库移除后，客户端需要重新发起下载请求。
++
+ operations 请求示例：
+diff --git a/docs/file-management.md b/docs/file-management.md
+new file mode 100644
+index 0000000..53cae20
+--- /dev/null
++++ b/docs/file-management.md
+@@ -0,0 +1,35 @@
++# 文件管理
++
++## 操作方式
++
++在资料库中选择“浏览目录”。工具栏保留新建、上传和回收站入口；选中项目后可下载、移动或打开更多操作。右键点击文件、文件夹和列表空白区域，会显示对应的操作菜单。触摸设备使用每行的省略号按钮；“当前目录操作”打开空白区域菜单。
++
++文件夹菜单可打开文件夹、上传文件、上传文件夹、新建内容、下载 ZIP、移动、复制、重命名、压缩和管理属性。文件菜单还包含预览、文本编辑和替换内容。多选后右键点击已选项目，可一次处理全部选中项目。右键点击未选项目时，会将操作对象切换为该项目。
++
++从文件列表中拖动项目，可放到文件夹行、目录路径中的父目录或上一级按钮。界面显示目标位置；移动到自身、子目录或当前所在目录时显示原因。跨资料库操作使用“移动到…”或“复制到…”中的目标资料库和目录选择器。
++
++从系统文件管理器拖入文件或文件夹，可上传到当前目录或目标文件夹行。目录遍历会读取全部分页结果，并保留中文名称、子目录和空目录。文件夹选择框保留文件的相对路径；选择框未返回的空目录可通过拖曳上传或新建文件夹创建。
++
++## 上传与下载
++
++上传前显示读取状态，传输期间显示目标位置、处理数量和正在上传的文件。队列最多同时上传 3 个文件；相同父目录的创建请求共享结果。一次上传最多包含 100000 个项目，路径最多包含 128 个层级。
++
++“停止剩余上传”停止开始新的上传，已开始的文件继续完成。失败项目和未开始的项目保留在当前页面，可单独重试。普通上传不会覆盖同名文件；替换现有文件需要使用“替换文件”并确认。文件操作期间切换页面会显示提示，完成当前操作后即可继续导航。
++
++文件夹、多个项目和当前资料库均可下载为 ZIP。压缩包保留目录结构和空目录。服务器使用临时磁盘文件准备归档，再流式发送。浏览器支持文件系统写入接口时直接写入目标文件；其他浏览器使用短期单次下载凭据，不在前端缓存整个压缩包。
++
++## 键盘操作
++
++在文件列表中，Ctrl/Cmd+A 选择已显示项目，Ctrl/Cmd+C 复制，Ctrl/Cmd+X 剪切，Ctrl/Cmd+V 粘贴，F2 重命名，Delete 移入回收站，Shift+Delete 打开永久删除确认。聚焦文件行后按空格切换选择，按 Enter 打开文件夹或预览文档。Shift 配合选择框可连续选择一个范围。
++
++Shift+F10 或菜单键打开文件操作菜单。方向键、Home 和 End 移动菜单焦点，Escape 关闭并恢复焦点。文本输入框保留浏览器原有的编辑快捷键。
++
++## 实现约定
++
++`fileTransfers.ts` 负责拖入项目的同步获取、异步目录遍历、路径检查、并发上传、停止及重试。拖放数据需要在事件处理期间读取，随后才能异步遍历目录。目录读取持续进行，直到浏览器返回空批次。
++
++内部拖曳仅接收当前页面创建的随机标识。前端拒绝无效移动目标，服务器继续独立检查资料库、路径、访问权限、符号链接和目标冲突。新增文件与替换内容沿用服务器的写入保护和索引更新机制。
++
++根目录的 ZIP 下载仅开放读取，不改变修改类接口对根目录的保护。下载包含应用数据、程序临时文件、符号链接或特殊文件的目录时返回错误。
++
++`fileTransfers.test.ts` 检查目录分页、并发数量、停止、重试和路径处理。`file-manager.spec.ts` 检查右键菜单、键盘、拖放、上传、下载以及不同屏幕宽度和主题。`file_management.rs` 检查实际文件系统中的上传、移动、冲突、目录归档和访问控制。
+diff --git a/docs/releases/v0.1.13.md b/docs/releases/v0.1.13.md
+new file mode 100644
+index 0000000..273da2d
+--- /dev/null
++++ b/docs/releases/v0.1.13.md
+@@ -0,0 +1,10 @@
++# DocumentIndexer 0.1.13
++
++- 文件、文件夹和当前目录均提供操作菜单，触摸设备可使用每行的省略号按钮。
++- 支持多选拖曳移动，文件夹行、上一级按钮及目录路径均可接收拖放。
++- 支持从系统拖入文件和文件夹上传，保留目录层次及空目录。
++- 上传使用并发队列，显示目标位置和进度，可停止剩余项目并单独重试。
++- 文件夹及当前资料库可下载为 ZIP，使用已有的流式传输和单次下载凭据。
++- 工具栏显示常用操作，完整操作集中在菜单中，并提供键盘快捷键。
++- 搜索使用保存的默认检索方式，变更筛选条件时取消旧请求并清除旧结果。
++- 图片预览适应窗口尺寸，原始大小模式支持键盘滚动。
+diff --git a/frontend/package-lock.json b/frontend/package-lock.json
+index 8a7515a..b9af167 100644
+--- a/frontend/package-lock.json
++++ b/frontend/package-lock.json
+@@ -2,3 +2,3 @@
+   "name": "document-indexer-ui",
+-  "version": "0.1.12",
++  "version": "0.1.13",
+   "lockfileVersion": 3,
+@@ -8,3 +8,3 @@
+       "name": "document-indexer-ui",
+-      "version": "0.1.12",
++      "version": "0.1.13",
+       "dependencies": {
+diff --git a/frontend/package.json b/frontend/package.json
+index 1f3a59a..96989a4 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -3,3 +3,3 @@
+   "private": true,
+-  "version": "0.1.12",
++  "version": "0.1.13",
+   "type": "module",
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 1a4df07..0176575 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -67,2 +67,3 @@ export default function App() {
+   const [preview, setPreview] = useState<PreviewTarget | null>(null);
++  const fileOperationActive = useRef(false);
+   const [directoryLocation, setDirectoryLocation] = useState<{
+@@ -148,3 +149,10 @@ export default function App() {
+   );
++  function canLeaveDirectory() {
++    if (!fileOperationActive.current) return true;
++    notify('文件操作正在进行。上传时可先停止剩余上传，待正在传输的文件完成后再切换页面。', 'error');
++    setSidebarOpen(false);
++    return false;
++  }
+   function navigate(next: Page) {
++    if (next !== page && !canLeaveDirectory()) return;
+     historyRequest.current?.abort();
+@@ -158,2 +166,3 @@ export default function App() {
+   function newChat() {
++    if (!canLeaveDirectory()) return;
+     setChatDirectory(null);
+@@ -165,2 +174,3 @@ export default function App() {
+   async function selectConversation(conversation: Conversation) {
++    if (!canLeaveDirectory()) return;
+     if (conversation.id === selectedId) {
+@@ -209,2 +219,3 @@ export default function App() {
+   function browseDirectory(directory: DirectoryScope) {
++    if (!canLeaveDirectory()) return;
+     setDirectoryLocation({ rootId: directory.root_id, path: directory.path });
+@@ -437,2 +448,3 @@ export default function App() {
+                 <LibraryExplorer
++                  onOperationStateChange={(active) => { fileOperationActive.current = active; }}
+                   root={browsingRoot}
+diff --git a/frontend/src/ImagePreview.tsx b/frontend/src/ImagePreview.tsx
+index d038542..0524b7b 100644
+--- a/frontend/src/ImagePreview.tsx
++++ b/frontend/src/ImagePreview.tsx
+@@ -37,2 +37,3 @@ export default function ImagePreview({ file, onClose, onReadText }: {
+     setDimensions('');
++    setFit(true);
+     async function load() {
+@@ -70,3 +71,3 @@ export default function ImagePreview({ file, onClose, onReadText }: {
+       if (event.key === 'Tab') {
+-        const items = panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled)');
++        const items = panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex="0"]');
+         if (!items?.length) return;
+@@ -110,3 +111,3 @@ export default function ImagePreview({ file, onClose, onReadText }: {
+         {loading && <div className="office-empty" role="status"><LoaderCircle className="spin" size={24} />正在读取图片…</div>}
+-        {image && !error && <div className={'image-preview-stage' + (fit ? ' fit' : '')}>
++        {image && !error && <div className={'image-preview-stage' + (fit ? ' fit' : '')} tabIndex={0} role="region" aria-label="图片内容">
+           <img src={image} alt={title} onLoad={(event) => setDimensions(event.currentTarget.naturalWidth + ' × ' + event.currentTarget.naturalHeight)} onError={() => setError('无法解码此图片')} />
+diff --git a/frontend/src/SearchView.tsx b/frontend/src/SearchView.tsx
+index 2cc534f..4129385 100644
+--- a/frontend/src/SearchView.tsx
++++ b/frontend/src/SearchView.tsx
+@@ -75,3 +75,3 @@ export default function SearchView({
+   const [submittedQuery, setSubmittedQuery] = useState('');
+-  const [mode, setMode] = useState<Mode>('keyword');
++  const [mode, setMode] = useState<Mode>(config.rag.embedding_model_id ? config.rag.default_mode : 'keyword');
+   const [rootId, setRootId] = useState('');
+@@ -93,2 +93,11 @@ export default function SearchView({
+   }, [directory?.root_id, directory?.path, directory?.recursive]);
++  useEffect(() => {
++    controller.current?.abort();
++    setBusy(false);
++    setResult(null);
++    setError('');
++  }, [mode, rootId, extensions, topK, rerank, config.rag.embedding_model_id, config.rag.reranker_model_id]);
++  useEffect(() => {
++    if (!config.rag.embedding_model_id) setMode('keyword');
++  }, [config.rag.embedding_model_id]);
+   function changeDirectory(next: DirectoryScope | null) {
+diff --git a/frontend/src/styles.css b/frontend/src/styles.css
+index fc6d9b1..c988119 100644
+--- a/frontend/src/styles.css
++++ b/frontend/src/styles.css
+@@ -5774,2 +5774,101 @@ select {
+ .image-preview-stage img { display: block; flex: 0 0 auto; max-width: none; max-height: none; object-fit: contain; }
+-.image-preview-stage.fit img { max-width: 100%; max-height: 100%; }
++.image-preview-stage.fit { position: relative; }
++.image-preview-stage.fit img { position: absolute; inset: 16px; width: calc(100% - 32px); height: calc(100% - 32px); max-width: 100%; max-height: 100%; }
++.image-preview-stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
++
++.file-context-menu {
++  position: fixed;
++  z-index: 250;
++  width: 264px;
++  max-width: calc(100vw - 16px);
++  max-height: calc(100dvh - 16px);
++  overflow-y: auto;
++  overscroll-behavior: contain;
++  padding: 6px;
++  border: 1px solid var(--line);
++  border-radius: 12px;
++  background: var(--surface);
++  color: var(--text);
++  box-shadow: 0 12px 36px #0003;
++}
++.file-context-title {
++  padding: 7px 10px;
++  color: var(--muted);
++  font-size: 12px;
++  overflow: hidden;
++  white-space: nowrap;
++  text-overflow: ellipsis;
++}
++.file-context-group + .file-context-group { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
++.file-context-menu button {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  width: 100%;
++  min-height: 36px;
++  padding: 8px 10px;
++  border-radius: 6px;
++  background: transparent;
++  color: var(--text);
++  font-size: 13px;
++  text-align: left;
++}
++.file-context-menu button > svg { flex-shrink: 0; }
++.file-context-menu button > span { flex: 1; }
++.file-context-menu button:hover:not(:disabled), .file-context-menu button:focus-visible { background: var(--accent-light); }
++.file-context-menu button:disabled { opacity: .45; cursor: not-allowed; }
++.file-context-menu button.danger { color: var(--danger); }
++.file-context-menu button.danger:focus-visible, .file-context-menu button.danger:hover { background: var(--danger-soft); }
++.file-context-menu kbd { color: var(--muted); font: 11px ui-monospace, monospace; white-space: nowrap; }
++.explorer-summary { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 12px; }
++.explorer-summary > .button { margin-left: auto; }
++.file-drag-tip { color: var(--muted); }
++.explorer-page { position: relative; min-height: 100%; outline: none; }
++.explorer-entry { position: relative; }
++.explorer-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
++.explorer-entry[draggable="true"] { cursor: grab; }
++.explorer-entry.cut .explorer-entry-main { opacity: .55; }
++.file-entry-menu.button { padding: 8px; min-width: 36px; flex-shrink: 0; }
++.drop-target { background: var(--accent-light) !important; outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
++.explorer-entry.drop-target { border-radius: 0; }
++.drop-invalid { outline: 2px solid var(--danger); outline-offset: -2px; }
++.file-drop-hint {
++  position: sticky;
++  top: 8px;
++  z-index: 5;
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  padding: 12px 16px;
++  margin-bottom: 12px;
++  border: 2px dashed var(--accent);
++  border-radius: 10px;
++  color: var(--accent);
++  background: var(--surface);
++  font-size: 14px;
++  pointer-events: none;
++  overflow-wrap: anywhere;
++}
++.file-drop-hint.invalid { border-color: var(--danger); color: var(--danger); }
++.file-drop-hint svg { flex-shrink: 0; }
++.file-upload-progress { margin-top: 14px; padding: 12px; border-radius: 8px; background: var(--soft); }
++.file-upload-progress > div { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
++.file-upload-progress strong { font-size: 13px; overflow-wrap: anywhere; }
++.file-upload-progress progress { width: 100%; height: 10px; margin-top: 12px; accent-color: var(--accent); }
++.file-upload-progress p { font-size: 12px; margin: 8px 0 0; overflow-wrap: anywhere; }
++@media (max-width: 760px) {
++  .file-drag-tip { display: none; }
++  .file-context-menu button { min-height: 42px; font-size: 14px; }
++  .file-entry-menu.button { min-width: 40px; min-height: 40px; }
++  .explorer-entry { flex-wrap: wrap; padding: 12px; }
++  .explorer-entry-main { flex-basis: calc(100% - 78px); }
++  .explorer-entry-details { order: 3; flex-basis: 100%; flex-direction: row; padding-left: 24px; font-size: 12px; }
++  .explorer-entry-name strong { font-size: 14px; }
++  .explorer-entry-name small { font-size: 12px; }
++  .file-selection { width: 18px; height: 18px; }
++}
++
++@media (max-width: 760px) {
++  .file-actions .button { min-height: 40px; font-size: 12px; }
++  .file-selection-bar label { font-size: 12px; }
++}
