@@ -29,11 +29,11 @@ jobs:
           set -euo pipefail
           base=7e8c922688a2d4c6d06d84e074b15cafcbed0952
           test "$(git rev-parse origin/main)" = "$base"
-          git apply --check .github/file-manager.patch
-          git apply .github/file-manager.patch
+          git apply --check .github/file-manager*.patch
+          git apply .github/file-manager*.patch
           cargo fmt --all
           git add Cargo.lock backend frontend README.md docs
-          git rm --cached .github/workflows/ui-review-workspace.yml .github/file-manager.patch
+          git rm --cached .github/workflows/ui-review-workspace.yml .github/file-manager*.patch
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           tree=$(git write-tree)
