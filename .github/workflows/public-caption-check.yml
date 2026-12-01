@@ -8,43 +8,46 @@ permissions:
 jobs:
   captions:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 8
     steps:
       - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: pip install --quiet gradio_client==1.10.4 scikit-image==0.25.2 pillow
-      - name: Describe three public images using the Qwen demonstration service
+        with: {python-version: '3.12'}
+      - run: |
+          pip install --quiet playwright pillow scikit-image==0.25.2 huggingface_hub
+          python -m playwright install --with-deps chromium
+      - name: Describe public test photographs via the community demonstration
         run: |
           mkdir results
           python -u - <<'PY'
           from pathlib import Path
-          from PIL import Image
+          from PIL import Image, ImageOps
           from skimage import data
-          from gradio_client import Client, handle_file
-          import hashlib, json, time
-          sid='Qwen/Qwen3-VL-235B-A22B-Instruct-Demo'
-          prompt='请用一句中文描述图中最显著的主体和场景。只描述可见内容。'
-          result={'service':sid,'prompt':prompt,'samples':[]}
-          for i,(pixels,keywords) in enumerate([(data.chelsea(),['猫']),(data.coffee(),['咖啡','杯']),(data.rocket(),['火箭','航天'])],1):
-              p=Path(f'results/sample-{i:02}.jpg'); Image.fromarray(pixels).save(p,quality=92)
-              client=Client(sid,download_files=False,verbose=False)
-              schema=client.view_api(return_format='dict',print_info=False)
-              names=schema['named_endpoints']
-              assert all(name in names for name in ['/add_file','/add_text','/predict']), 'The service does not expose the necessary public API'
-              client.predict([],handle_file(str(p)),api_name='/add_file')
-              client.predict([],prompt,api_name='/add_text')
-              history=client.submit([[prompt,None]],api_name='/predict').result(timeout=120)
-              caption=history[-1][1]
-              assert isinstance(caption,str) and caption.strip(),history
-              sample={'sample':p.name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'description':caption,'subject_recognized':any(k in caption for k in keywords)}
-              result['samples'].append(sample);print(sample)
-              Path('results/hosted-captions.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
-              time.sleep(2)
-          assert all(s['subject_recognized'] for s in result['samples'])
+          from playwright.sync_api import sync_playwright
+          from huggingface_hub import HfApi
+          import re,json,time,hashlib
+          out=Path('results'); sid='nielsr/free-qwen-3.8-max'; host=HfApi().space_info(sid).host
+          canvas=Image.new('RGB',(1152,320),'white')
+          for i,im in enumerate([data.coffee(),data.rocket(),data.chelsea()]):
+              block=ImageOps.contain(Image.fromarray(im),(376,312));canvas.paste(block,(i*384+(384-block.width)//2,(320-block.height)//2))
+          p=out/'sample.jpg';canvas.save(p,quality=95)
+          prompt='请按从左到右的顺序，分别用一句中文描述三幅照片中最显著的物体。每幅一行，用序号标明。'
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch();page=browser.new_page(viewport={'width':1400,'height':1000});page.set_default_timeout(30000)
+              try:
+                  page.goto(host,wait_until='domcontentloaded');tab=page.locator('#chat-shell');box=tab.get_by_placeholder('Message Qwen 3.8 Max…');box.wait_for()
+                  tab.get_by_text('Generation settings',exact=True).click();tab.get_by_role('checkbox',name='Thinking mode').uncheck();tab.locator('input[type=file]').first.set_input_files(str(p));tab.get_by_text('sample.jpg',exact=False).first.wait_for(timeout=20000)
+                  box.fill(prompt);box.press('Enter');end=time.monotonic()+170
+                  while time.monotonic()<end:
+                      text=tab.inner_text(); terms=[re.search(r'咖啡|杯子',text),re.search(r'火箭|航天',text),re.search(r'猫',text)]
+                      if all(terms) and terms[0].start()<terms[1].start()<terms[2].start():break
+                      if re.search(r'(insufficient balance|quota exceeded|invalid api key|Qwen could not|needs to finish setup|tokens are exhausted|Incorrect API key)',text,re.I):raise RuntimeError('The hosted service did not return a caption')
+                      time.sleep(1)
+                  else: raise RuntimeError('No complete ordered description returned')
+                  time.sleep(2);text=tab.inner_text();pos=text.rfind(prompt);answer=text[pos+len(prompt):].split('Try a visual challenge')[0].strip() if pos!=-1 else text
+                  print(answer[:900]);(out/'hosted-captions.json').write_text(json.dumps({'service':sid,'model':'qwen3.8-max','public_ui':host,'prompt':prompt,'subjects':['coffee','rocket','cat'],'ordered_subjects':True,'response_text':answer,'sample_sha256':hashlib.sha256(p.read_bytes()).hexdigest()},ensure_ascii=False,indent=2))
+              finally:
+                  page.screenshot(path=out/'interface.png');(out/'visible-text.txt').write_text(page.locator('body').inner_text()[:8000]);browser.close()
           PY
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: hosted-caption-samples
-          path: results/
+        with: {name: hosted-caption-samples, path: results/}
