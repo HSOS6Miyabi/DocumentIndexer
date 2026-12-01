@@ -54,9 +54,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Install Linux ACL and document rendering tools
         if: runner.os == 'Linux'
+        timeout-minutes: 15
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends acl libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim poppler-utils
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=120)
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get "${apt_options[@]}" update
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get "${apt_options[@]}" install -y --no-install-recommends acl libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim poppler-utils
           echo "DOCUMENT_INDEXER_OFFICE_RENDERER=/usr/bin/soffice" >> "$GITHUB_ENV"
           echo "DOCUMENT_INDEXER_TEST_OCR=1" >> "$GITHUB_ENV"
       - name: Install Windows Office renderer
