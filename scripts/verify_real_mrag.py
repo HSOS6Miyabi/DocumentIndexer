@@ -376,6 +376,13 @@ def main():
                 report['checks'].extend(['60 Chinese semantic queries rank the expected subject first',
                                          '27 original and embedded image previews match their source bytes',
                                          'PDF semantic results locate page 2'])
+                if tuple(map(int, status['version'].split('.'))) >= (0, 1, 14):
+                    pdf_hits = application.request('/search', {'query': '图片', 'mode': 'vector', 'extensions': ['pdf'], 'top_k': 30})['results']
+                    locations = [(hit['title'], hit['visual_source']) for hit in pdf_hits if hit.get('visual_source')]
+                    expected_locations = [(f'sample-{subject}.pdf', 'PDF 第 2 页') for subject in QUERIES]
+                    check(sorted(locations) == sorted(expected_locations), f'Unexpected PDF visual chunks: {locations}')
+                    report['pdf_visual_chunks'] = locations
+                    report['checks'].append('blank PDF pages have no visual chunks; each illustrated page remains searchable')
                 if args.ui_script:
                     subprocess.run(['node', str(args.ui_script.resolve()), application.url, str(output)],
                                    env={**os.environ, 'DOCUMENT_INDEXER_TEST_TOKEN': application.token}, check=True, timeout=240)

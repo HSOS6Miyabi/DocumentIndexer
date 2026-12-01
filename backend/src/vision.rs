@@ -157,6 +157,32 @@ pub(crate) fn supports(extension: &str) -> bool {
     is_image(extension) || extension == "pdf" || package(extension) || legacy(extension)
 }
 
+/// Inspect the RGB or grayscale raster produced by pdftoppm, one row at a time.
+fn white_pdf_page(bytes: &[u8]) -> Result<bool> {
+    let mut image = png::Decoder::new(Cursor::new(bytes)).read_info()?;
+    let info = image.info();
+    ensure!(
+        info.width <= 1600 && info.height <= 1600,
+        "PDF 页面图像尺寸超出限制"
+    );
+    if !matches!(
+        image.output_color_type(),
+        (
+            png::ColorType::Rgb | png::ColorType::Grayscale,
+            png::BitDepth::Eight
+        )
+    ) || info.interlaced
+    {
+        return Ok(false);
+    }
+    while let Some(row) = image.next_row()? {
+        if row.data().iter().any(|channel| *channel != 255) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 struct Analyzer<'a> {
     client: ProviderClient,
     model: &'a ModelConfig,
@@ -293,7 +319,9 @@ impl Analyzer<'_> {
             File::open(image)?
                 .take(IMAGE_LIMIT as u64 + 1)
                 .read_to_end(&mut bytes)?;
-            self.image(&format!("PDF 第 {index} 页"), &bytes).await?;
+            if !white_pdf_page(&bytes)? {
+                self.image(&format!("PDF 第 {index} 页"), &bytes).await?;
+            }
         }
         if count > limit {
             self.warning(format!("{} 页超过视觉分析页数上限", count - limit), false);
@@ -413,6 +441,27 @@ pub(crate) fn augment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendered_pdf_pages_preserve_even_one_faint_pixel() {
+        for (color, channels) in [(png::ColorType::Rgb, 3), (png::ColorType::Grayscale, 1)] {
+            for last in [255, 254, 0] {
+                let mut pixels = vec![255; 7 * 4 * channels];
+                *pixels.last_mut().unwrap() = last;
+                let mut data = Vec::new();
+                let mut encoder = png::Encoder::new(&mut data, 7, 4);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+                assert_eq!(white_pdf_page(&data).unwrap(), last == 255);
+            }
+        }
+        assert!(white_pdf_page(b"not a PNG").is_err());
+    }
 
     #[test]
     fn image_signature_and_model_configuration() {

@@ -835,7 +835,16 @@ impl Engine {
                 base_chunk_spec.clone()
             };
             let chunk_spec = if let Some(model) = vision_model {
-                crate::vision::chunk_spec(&chunk_spec, model, config.indexing.vision.max_images)
+                let spec = crate::vision::chunk_spec(
+                    &chunk_spec,
+                    model,
+                    config.indexing.vision.max_images,
+                );
+                if extension == "pdf" {
+                    format!("{spec}:white-pages-v1")
+                } else {
+                    spec
+                }
             } else {
                 chunk_spec
             };
