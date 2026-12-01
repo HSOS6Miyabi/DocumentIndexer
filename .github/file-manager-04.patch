@@ -1,0 +1,87 @@
+diff --git a/frontend/scripts/check-live-app.mjs b/frontend/scripts/check-live-app.mjs
+index 4010729..aaf7c0e 100644
+--- a/frontend/scripts/check-live-app.mjs
++++ b/frontend/scripts/check-live-app.mjs
+@@ -12,2 +12,12 @@ import { chromium, expect } from '@playwright/test';
+ 
++async function fileAction(page, label) {
++  const manager = page.getByRole('region', { name: '文件管理', exact: true });
++  const direct = manager.getByRole('button', { name: label, exact: true });
++  if (await direct.isVisible()) return direct.click();
++  const more = manager.getByRole('button', { name: '更多操作', exact: true });
++  if (await more.isVisible()) await more.click();
++  else await page.getByRole('button', { name: '当前目录操作', exact: true }).click();
++  await page.getByRole('menuitem', { name: label === '删除' ? '永久删除' : label, exact: true }).click();
++}
++
+ const frontend = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+@@ -339,3 +349,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 编辑.md', exact: true }).check();
+-    await manager.getByRole('button', { name: '编辑文本', exact: true }).click();
++    await fileAction(page, '编辑文本');
+     await page.getByRole('textbox', { name: '原始文件内容' }).fill('FileManagementLive 原始文件编辑');
+@@ -346,3 +356,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 编辑.md', exact: true }).check();
+-    await manager.getByRole('button', { name: '重命名', exact: true }).click();
++    await fileAction(page, '重命名');
+     await page.getByRole('textbox', { name: '文件名称' }).fill('重命名.md');
+@@ -350,3 +360,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 重命名.md', exact: true }).check();
+-    await manager.getByRole('button', { name: '创建副本', exact: true }).click();
++    await fileAction(page, '创建副本');
+     await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+@@ -356,3 +366,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 重命名.md', exact: true }).check();
+-    await manager.getByRole('button', { name: '批量重命名', exact: true }).click();
++    await fileAction(page, '批量重命名');
+     await page.getByRole('textbox', { name: '新名称 重命名 副本.md', exact: true }).fill('批量改名.md');
+@@ -362,3 +372,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 重命名.md', exact: true }).check();
+-    await manager.getByRole('button', { name: '压缩为 ZIP', exact: true }).click();
++    await fileAction(page, '压缩为 ZIP');
+     await page.getByRole('textbox', { name: '文件名称' }).fill('归档.zip');
+@@ -366,3 +376,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 归档.zip', exact: true }).check();
+-    await manager.getByRole('button', { name: '解压 ZIP', exact: true }).click();
++    await fileAction(page, '解压 ZIP');
+     await page.getByRole('textbox', { name: '文件名称' }).fill('展开');
+@@ -372,3 +382,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 归档.zip', exact: true }).check();
+-    await manager.getByRole('button', { name: '移入回收站', exact: true }).click();
++    await fileAction(page, '移入回收站');
+     await page.getByRole('button', { name: '确认移入回收站', exact: true }).click();
+@@ -383,3 +393,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 归档.zip', exact: true }).check();
+-    await manager.getByRole('button', { name: '移入回收站', exact: true }).click();
++    await fileAction(page, '移入回收站');
+     await page.getByRole('button', { name: '确认移入回收站', exact: true }).click();
+@@ -392,3 +402,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 重命名.md', exact: true }).check();
+-    await manager.getByRole('button', { name: '属性与权限', exact: true }).click();
++    await fileAction(page, '属性与权限');
+     const properties = page.getByRole('dialog', { name: '文件属性与权限', exact: true });
+@@ -401,3 +411,3 @@ try {
+     await properties.getByRole('button', { name: '关闭', exact: true }).last().click();
+-    await manager.getByRole('button', { name: '创建链接', exact: true }).click();
++    await fileAction(page, '创建链接');
+     const link = page.getByRole('dialog', { name: '创建链接', exact: true });
+@@ -415,3 +425,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true }).check();
+-    await manager.getByRole('button', { name: '剪切', exact: true }).click();
++    await fileAction(page, '剪切');
+     await page.getByRole('button', { name: '上一级', exact: true }).click();
+@@ -421,3 +431,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 二进制.bin', exact: true }).check();
+-    await manager.getByRole('button', { name: '删除', exact: true }).click();
++    await fileAction(page, '删除');
+     await page.getByRole('button', { name: '确认永久删除', exact: true }).click();
+@@ -426,3 +436,3 @@ try {
+     await page.getByRole('checkbox', { name: '选择 文件管理测试', exact: true }).check();
+-    await manager.getByRole('button', { name: '删除', exact: true }).click();
++    await fileAction(page, '删除');
+     await page.getByRole('button', { name: '确认永久删除', exact: true }).click();
+@@ -539,3 +549,3 @@ try {
+   await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'file-manager-mobile.png') });
+-  await mobile.getByRole('button', { name: '编辑文本', exact: true }).click();
++  await fileAction(mobile, '编辑文本');
+   await expect(mobile.getByRole('textbox', { name: '原始文件内容' })).toBeVisible();
