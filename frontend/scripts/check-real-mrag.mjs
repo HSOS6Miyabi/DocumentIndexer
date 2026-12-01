@@ -34,8 +34,8 @@ try {
       await page.locator('.search-result').first().click();
       await page.getByRole('complementary', { name: '来源预览', exact: true }).getByRole('button', { name: '图片预览', exact: true }).click();
       const preview = page.getByRole('dialog', { name: '图片预览', exact: true });
-      await expect(preview.getByRole('img')).toBeVisible();
-      await expect.poll(() => preview.getByRole('img').evaluate((image) => image.naturalWidth)).toBeGreaterThan(0);
+      await expect(preview.getByRole('region', { name: '图片内容', exact: true }).locator('img')).toBeVisible();
+      await expect.poll(() => preview.getByRole('region', { name: '图片内容', exact: true }).locator('img').evaluate((image) => image.naturalWidth)).toBeGreaterThan(0);
       await page.screenshot({ path: join(screenshots, `${width}-${theme}-image.png`), animations: 'disabled' });
       await page.getByRole('button', { name: '关闭图片预览', exact: true }).click();
       await page.getByRole('button', { name: '关闭来源预览', exact: true }).click();
@@ -44,8 +44,8 @@ try {
       await expect(page.locator('.search-result').first()).toContainText('sample-01.docx');
       await page.locator('.search-result').first().click();
       await page.getByRole('button', { name: '查看内嵌图片', exact: true }).click();
-      await expect(preview.getByRole('img')).toBeVisible();
-      await expect.poll(() => preview.getByRole('img').evaluate((image) => image.naturalWidth)).toBeGreaterThan(0);
+      await expect(preview.getByRole('region', { name: '图片内容', exact: true }).locator('img')).toBeVisible();
+      await expect.poll(() => preview.getByRole('region', { name: '图片内容', exact: true }).locator('img').evaluate((image) => image.naturalWidth)).toBeGreaterThan(0);
       await page.screenshot({ path: join(screenshots, `${width}-${theme}-embedded.png`), animations: 'disabled' });
       assert.deepEqual(errors, []);
       checks.push({ width, theme, search: 'passed', image: 'passed', embedded: 'passed', pageErrors: errors });
