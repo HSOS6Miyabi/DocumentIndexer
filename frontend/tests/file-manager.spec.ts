@@ -1,0 +1,310 @@
+import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { emptyConfig, type DirectoryEntry } from '../src/types';
+import { FILE_DRAG_TYPE } from '../src/fileTransfers';
+
+const root = { id: 'files', name: '研究资料', path: '/documents/research', watch: false, status: 'ready', last_scan: null, file_count: 4, error: null };
+const other = { ...root, id: 'other', name: '归档资料', path: '/documents/archive' };
+const report = (path: string, error: string | null = null) => ({ items: [{ path, error }], index_errors: [] });
+function entry(path: string, kind: 'directory' | 'file' = 'file'): DirectoryEntry {
+  const name = path.split('/').at(-1)!;
+  return { path, name, kind, absolute_path: root.path + '/' + path, size: kind === 'file' ? 1024 : null,
+    extension: kind === 'file' ? name.split('.').at(-1)! : '', modified_at: '2026-11-30T10:00:00Z', document_id: null };
+}
+async function setup(page: Page) {
+  const entries = new Map([
+    ['项目', entry('项目', 'directory')], ['项目/空目录', entry('项目/空目录', 'directory')],
+    ['项目/已存在.txt', entry('项目/已存在.txt')], ['方案.txt', entry('方案.txt')], ['预算.csv', entry('预算.csv')],
+    ['这是包含中文和 English 的较长文件名称用于检查窄屏可读性.txt', entry('这是包含中文和 English 的较长文件名称用于检查窄屏可读性.txt')],
+  ]);
+  const operations: Record<string, unknown>[] = [];
+  const uploads: { path: string; content: Buffer | null }[] = [];
+  const downloads: string[][] = [];
+  let hold: Promise<void> | null = null;
+  let failUpload = '';
+  await page.route('**/api/**', async (route) => {
+    const request = route.request(), url = new URL(request.url()), path = url.pathname;
+    if (path.startsWith('/api/downloads/')) return route.continue();
+    if (path === '/api/config') return route.fulfill({ json: emptyConfig });
+    if (path === '/api/status') return route.fulfill({ json: { version: 'test', documents: 4, chunks: 4, embedded_chunks: 0, roots: 2, watcher_running: false, queue_depth: 0, indexing: false, last_error: null } });
+    if (path === '/api/roots') return route.fulfill({ json: [root, other] });
+    if (path === '/api/conversations' || path === '/api/jobs') return route.fulfill({ json: [] });
+    if (path === '/api/recovery') return route.fulfill({ json: { entries: [], unreadable: 0 } });
+    if (path === '/api/ocr/capabilities') return route.fulfill({ json: { image_ocr: false, pdf_ocr: false, languages: [], error: null } });
+    if (path.endsWith('/entries')) {
+      const current = url.searchParams.get('path') || '';
+      const values = path.includes('/other/') ? [] : [...entries.values()].filter((item) => item.path.split('/').slice(0, -1).join('/') === current);
+      return route.fulfill({ json: { root_id: path.includes('/other/') ? 'other' : root.id, path: current,
+        parent: current ? current.split('/').slice(0, -1).join('/') : null, entries: values, total: values.length, offset: 0, next_offset: null } });
+    }
+    if (path.endsWith('/operations')) {
+      const body = request.postDataJSON();
+      operations.push(body);
+      if (body.action === 'create') {
+        const target = [body.directory, body.name].filter(Boolean).join('/');
+        if (!entries.has(target)) entries.set(target, entry(target, body.folder ? 'directory' : 'file'));
+        return route.fulfill({ json: report(target) });
+      }
+      if (body.action === 'transfer') {
+        const results = body.paths.map((source: string) => {
+          const target = [body.directory, source.split('/').at(-1)].filter(Boolean).join('/');
+          if (entries.has(target) && body.destination_root === root.id) return { path: source, error: '目标已存在' };
+          if (body.move_files) entries.delete(source);
+          if (body.destination_root === root.id) entries.set(target, entry(target));
+          return { path: source, error: null };
+        });
+        return route.fulfill({ json: { items: results, index_errors: [] } });
+      }
+      return route.fulfill({ json: report(body.path || body.paths?.[0] || body.name) });
+    }
+    if (path.endsWith('/file') && request.method() === 'PUT') {
+      const target = url.searchParams.get('path') || '';
+      uploads.push({ path: target, content: request.postDataBuffer() });
+      if (hold) await hold;
+      if (target === failUpload) return route.fulfill({ json: report(target, '目标已存在，未覆盖原文件') });
+      entries.set(target, entry(target));
+      return route.fulfill({ json: report(target) });
+    }
+    if (path.endsWith('/download-ticket')) {
+      downloads.push(request.postDataJSON().paths);
+      return route.fulfill({ json: { id: '12345678-1234-4234-8234-123456789ab1' } });
+    }
+    return route.fulfill({ status: 404, json: { error: path } });
+  });
+  await page.goto('/');
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
+  await expect(page.getByRole('button', { name: '打开目录 项目', exact: true })).toBeVisible();
+  return { entries, operations, uploads, downloads, fail: (path: string) => { failUpload = path; },
+    hold: () => { let release!: () => void; hold = new Promise<void>((resolve) => { release = () => { hold = null; resolve(); }; }); return release; } };
+}
+async function navigate(page: Page, name: string) {
+  const toggle = page.getByRole('button', { name: '打开导航' });
+  if (await toggle.isVisible()) await toggle.click();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name, exact: true }).click();
+}
+function row(page: Page, path: string) { return page.locator('[data-file-path]').filter({ has: page.getByRole('checkbox', { name: '选择 ' + path.split('/').at(-1), exact: true }) }); }
+async function menu(page: Page, path?: string) {
+  await page.getByRole('button', { name: path ? '文件操作 ' + path.split('/').at(-1) : '当前目录操作', exact: true }).click();
+  return page.getByRole('menu', { name: '文件操作', exact: true });
+}
+async function shot(page: Page, info: TestInfo, name: string) {
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
+  await page.screenshot({ path: info.outputPath(name + '.png'), fullPage: true, animations: 'disabled' });
+}
+async function internalDrag(page: Page, source: string, destination: string, info?: TestInfo) {
+  const data = await page.evaluateHandle(() => new DataTransfer());
+  await row(page, source).dispatchEvent('dragstart', { dataTransfer: data });
+  const target = page.locator('[data-drop-directory]').filter({ has: page.getByRole('button', { name: '打开目录 ' + destination.split('/').at(-1), exact: true }) });
+  await target.dispatchEvent('dragover', { dataTransfer: data });
+  if (info) await shot(page, info, 'drag-target');
+  await target.dispatchEvent('drop', { dataTransfer: data });
+  await data.dispose();
+}
+
+test('file and directory menus preserve selection and support keyboard navigation', async ({ page }, info) => {
+  await setup(page);
+  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
+  await page.getByRole('checkbox', { name: '选择 预算.csv', exact: true }).check();
+  await row(page, '预算.csv').click({ button: 'right' });
+  const context = page.getByRole('menu');
+  await expect(context).toContainText('已选择 2 项');
+  await expect(context.getByRole('menuitem', { name: '移动到…', exact: true })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: '选择 方案.txt', exact: true })).toBeChecked();
+  await shot(page, info, 'multiple-selection-menu');
+  await page.keyboard.press('End');
+  await expect(context.getByRole('menuitem', { name: '永久删除', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(context).toHaveCount(0);
+  await expect(row(page, '预算.csv')).toBeFocused();
+  await row(page, '方案.txt').focus();
+  await page.keyboard.press('Shift+F10');
+  await expect(context).toBeVisible();
+  await page.keyboard.press('Escape');
+  await menu(page, '项目');
+  for (const name of ['打开文件夹', '下载文件夹（ZIP）', '上传文件', '上传文件夹', '移动到…', '复制到…']) {
+    await expect(context.getByRole('menuitem', { name, exact: true })).toBeVisible();
+  }
+  await shot(page, info, 'folder-menu');
+});
+
+test('internal dragging moves multiple selected files into the highlighted folder', async ({ page }, info) => {
+  const state = await setup(page);
+  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
+  await page.getByRole('checkbox', { name: '选择 预算.csv', exact: true }).check();
+  await internalDrag(page, '方案.txt', '项目', info);
+  await expect.poll(() => state.operations.at(-1)).toMatchObject({ action: 'transfer', paths: ['方案.txt', '预算.csv'], directory: '项目', move_files: true });
+  await expect(page.getByRole('button', { name: '文件操作 方案.txt', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '打开目录 项目', exact: true }).click();
+  await expect(page.getByRole('button', { name: '文件操作 方案.txt', exact: true })).toBeVisible();
+  await shot(page, info, 'moved-files');
+});
+
+test('native pointer dragging moves a single file without opening it', async ({ page }, info) => {
+  test.skip(info.project.name === 'mobile', 'Touch devices use the file action menu.');
+  const state = await setup(page);
+  await row(page, '方案.txt').dragTo(row(page, '项目'));
+  await expect.poll(() => state.operations.at(-1)).toMatchObject({ action: 'transfer', paths: ['方案.txt'], directory: '项目' });
+});
+
+test('dragging rejects a folder itself and accepts the parent breadcrumb', async ({ page }, info) => {
+  const state = await setup(page);
+  await internalDrag(page, '项目', '项目');
+  await expect(page.getByRole('alert')).toContainText('不能将文件夹移动到自身');
+  expect(state.operations).toHaveLength(0);
+  await page.getByRole('button', { name: '打开目录 项目', exact: true }).click();
+  const data = await page.evaluateHandle(() => new DataTransfer());
+  await row(page, '项目/已存在.txt').dispatchEvent('dragstart', { dataTransfer: data });
+  const parent = page.getByRole('navigation', { name: '目录路径' }).getByRole('button', { name: '研究资料', exact: true });
+  await parent.dispatchEvent('dragover', { dataTransfer: data });
+  await shot(page, info, 'parent-drop-target');
+  await parent.dispatchEvent('drop', { dataTransfer: data });
+  await expect.poll(() => state.operations.at(-1)).toMatchObject({ paths: ['项目/已存在.txt'], directory: '', move_files: true });
+  await data.dispose();
+});
+
+test('external file drops preserve bytes and target the folder row', async ({ page }) => {
+  const state = await setup(page);
+  const data = await page.evaluateHandle(() => {
+    const data = new DataTransfer(); data.items.add(new File([new Uint8Array([0, 255, 32, 9])], '二进制.bin')); return data;
+  });
+  await row(page, '项目').dispatchEvent('drop', { dataTransfer: data });
+  await expect.poll(() => state.uploads.length).toBe(1);
+  expect(state.uploads[0]).toEqual({ path: '项目/二进制.bin', content: Buffer.from([0, 255, 32, 9]) });
+  await expect(page.getByRole('status').filter({ hasText: '上传完成' })).toBeVisible();
+  await data.dispose();
+});
+
+test('external directory drops read every batch and retain empty folders', async ({ page }) => {
+  const state = await setup(page);
+  await row(page, '项目').evaluate((node) => {
+    const file = (name: string) => ({ name, isFile: true, isDirectory: false, file: (callback: (value: File) => void) => callback(new File(['中文'], name)) });
+    const directory = (name: string, batches: unknown[][]) => ({ name, isFile: false, isDirectory: true, createReader: () => {
+      let current = 0; return { readEntries: (callback: (values: unknown[]) => void) => callback(batches[current++] || []) };
+    } });
+    const source = directory('资料包', [Array.from({ length: 100 }, (_, i) => file(i + '.txt')), [file('最后一项.txt'), directory('空目录', [])]]);
+    const transfer = { types: ['Files'], files: [], items: [{ kind: 'file', webkitGetAsEntry: () => source }] };
+    const event = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'dataTransfer', { value: transfer }); node.dispatchEvent(event);
+  });
+  await expect.poll(() => state.uploads.length, { timeout: 20000 }).toBe(101);
+  expect(state.uploads.some((file) => file.path === '项目/资料包/最后一项.txt')).toBe(true);
+  expect(state.operations).toContainEqual({ action: 'create', directory: '项目/资料包', name: '空目录', folder: true, exist_ok: true });
+  expect(state.operations.filter((item) => item.action === 'create' && item.name === '资料包')).toHaveLength(1);
+});
+
+test('context menu folder upload and new folder use the selected directory', async ({ page }, info) => {
+  const state = await setup(page);
+  const context = await menu(page, '项目');
+  const choosing = page.waitForEvent('filechooser');
+  await context.getByRole('menuitem', { name: '上传文件夹', exact: true }).click();
+  const folder = info.outputPath('上传资料');
+  await mkdir(join(folder, '子目录'), { recursive: true });
+  await writeFile(join(folder, '子目录', '说明.txt'), 'folder contents');
+  await (await choosing).setFiles(folder);
+  await expect.poll(() => state.uploads.at(-1)?.path).toBe('项目/上传资料/子目录/说明.txt');
+  await expect(page.getByRole('button', { name: '当前目录操作', exact: true })).toBeEnabled();
+  await menu(page, '项目');
+  await context.getByRole('menuitem', { name: '新建文件夹', exact: true }).click();
+  await expect(page.getByRole('dialog')).toContainText('创建位置：研究资料 / 项目');
+  await page.getByRole('textbox', { name: '文件名称' }).fill('设计文档');
+  await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+  await expect.poll(() => state.operations.at(-1)).toMatchObject({ action: 'create', directory: '项目', name: '设计文档', folder: true });
+});
+
+test('upload can stop remaining work and retry without sending successful files again', async ({ page }, info) => {
+  const state = await setup(page);
+  const release = state.hold();
+  await page.getByLabel('选择上传文件', { exact: true }).setInputFiles(Array.from({ length: 7 }, (_, i) => ({ name: `数据${i}.txt`, mimeType: 'text/plain', buffer: Buffer.from('contents') })));
+  await expect.poll(() => state.uploads.length).toBe(3);
+  await shot(page, info, 'upload-progress');
+  await navigate(page, '搜索文件');
+  await expect(page.getByRole('heading', { name: '文件目录', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '停止剩余上传', exact: true }).click();
+  release();
+  const retry = page.getByRole('button', { name: '重试未完成的 4 项', exact: true });
+  await expect(retry).toBeVisible();
+  expect(state.uploads).toHaveLength(3);
+  await retry.click();
+  await expect.poll(() => state.uploads.length).toBe(7);
+  await expect(page.getByRole('button', { name: /重试未完成的/ })).toHaveCount(0);
+  expect(new Set(state.uploads.map((item) => item.path)).size).toBe(7);
+});
+
+test('upload conflicts remain visible and only failed files are retried', async ({ page }, info) => {
+  const state = await setup(page);
+  state.fail('冲突.txt');
+  await page.getByLabel('选择上传文件', { exact: true }).setInputFiles([
+    { name: '冲突.txt', mimeType: 'text/plain', buffer: Buffer.from('content') },
+    { name: '成功.txt', mimeType: 'text/plain', buffer: Buffer.from('content') },
+  ]);
+  await expect(page.getByRole('alert')).toContainText('目标已存在');
+  await shot(page, info, 'upload-conflict');
+  state.fail('');
+  await page.getByRole('button', { name: '重试未完成的 1 项', exact: true }).click();
+  await expect.poll(() => state.uploads.length).toBe(3);
+  expect(state.uploads.filter((item) => item.path === '成功.txt')).toHaveLength(1);
+});
+
+test('folder and current-directory ZIP downloads use authenticated download tickets', async ({ page }) => {
+  const state = await setup(page);
+  await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
+  const context = await menu(page, '项目');
+  let downloading = page.waitForEvent('download');
+  await context.getByRole('menuitem', { name: '下载文件夹（ZIP）', exact: true }).click();
+  await (await downloading).path();
+  expect(state.downloads.at(-1)).toEqual(['项目']);
+  await expect(page.getByRole('button', { name: '当前目录操作', exact: true })).toBeEnabled();
+  await menu(page);
+  downloading = page.waitForEvent('download');
+  await context.getByRole('menuitem', { name: '下载当前文件夹（ZIP）', exact: true }).click();
+  await (await downloading).path();
+  expect(state.downloads.at(-1)).toEqual(['']);
+});
+
+test('context menu and keyboard clipboard operations support other libraries', async ({ page }) => {
+  const state = await setup(page);
+  const context = await menu(page, '方案.txt');
+  await context.getByRole('menuitem', { name: '移动到…', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '移动到目录', exact: true });
+  await dialog.getByLabel('目标资料库', { exact: true }).selectOption('other');
+  await dialog.getByRole('button', { name: '确认', exact: true }).click();
+  await expect.poll(() => state.operations.at(-1)).toMatchObject({ paths: ['方案.txt'], destination_root: 'other', move_files: true });
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole('checkbox', { name: '选择 预算.csv', exact: true }).check();
+  await row(page, '预算.csv').focus();
+  await page.keyboard.press('Control+x');
+  await expect(row(page, '预算.csv')).toHaveClass(/cut/);
+  await menu(page, '项目');
+  await context.getByRole('menuitem', { name: '粘贴到此文件夹', exact: true }).click();
+  await expect.poll(() => state.operations.at(-1)).toMatchObject({ paths: ['预算.csv'], directory: '项目', move_files: true });
+});
+
+for (const width of [320, 768, 1440]) {
+  test(`file menus remain within a ${width}px viewport in both themes`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    await setup(page);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+      await shot(page, info, `files-${width}-${theme}`);
+      await page.locator('.explorer-summary').dispatchEvent('contextmenu', { clientX: width - 2, clientY: 895 });
+      const context = page.getByRole('menu');
+      await expect(context).toBeVisible();
+      const box = await context.boundingBox();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.y + box!.height).toBeLessThanOrEqual(900);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+      await shot(page, info, `background-menu-${width}-${theme}`);
+      await page.keyboard.press('Escape');
+    }
+  });
+}
+
+test('external custom drag data cannot move a file without an active local drag', async ({ page }) => {
+  const state = await setup(page);
+  const data = await page.evaluateHandle((type) => { const data = new DataTransfer(); data.setData(type, 'forged'); return data; }, FILE_DRAG_TYPE);
+  await row(page, '项目').dispatchEvent('drop', { dataTransfer: data });
+  expect(state.operations).toHaveLength(0);
+  await data.dispose();
+});

@@ -1322,3 +1322,57 @@ async fn copies_preserve_modes_and_program_staging_entries_are_private() {
         .unwrap();
     assert!(!app.has_text("UnpublishedStagingMarker"));
 }
+
+#[tokio::test]
+async fn library_download_preserves_nested_and_empty_directories() {
+    let app = App::new();
+    let source = app.directory.path().join("source");
+    fs::create_dir_all(source.join("资料/空目录")).unwrap();
+    fs::write(source.join("资料/说明.txt"), "中文内容").unwrap();
+    let (status, bytes) = app
+        .request("GET", &app.source, "file?path=", Body::empty(), false)
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert!(archive.by_name("source/资料/空目录/").unwrap().is_dir());
+    let mut content = String::new();
+    archive
+        .by_name("source/资料/说明.txt")
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
+    assert_eq!(content, "中文内容");
+    let (status, ticket) = app
+        .json(
+            "POST",
+            &app.source,
+            "download-ticket",
+            json!({"paths":[""]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(ticket["id"].is_string());
+    let result = app
+        .operation(&app.source, json!({"action":"delete","paths":[""]}))
+        .await;
+    assert!(result["items"][0]["error"].is_string());
+    assert!(source.is_dir());
+}
+
+#[tokio::test]
+async fn library_download_rejects_application_data() {
+    let app = App::new();
+    let parent = app
+        .state
+        .engine
+        .add_root(app.directory.path().to_str().unwrap(), None, false)
+        .unwrap();
+    let (status, _) = app
+        .request("GET", &parent.id, "file?path=", Body::empty(), false)
+        .await;
+    assert_eq!(status, 400);
+    let (status, _) = app
+        .json("POST", &parent.id, "download-ticket", json!({"paths":[""]}))
+        .await;
+    assert_eq!(status, 400);
+}

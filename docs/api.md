@@ -137,11 +137,14 @@
 | 方法 | 地址 | 用途 |
 |---|---|---|
 | POST | /api/roots/{id}/operations | 创建、重命名、批量复制、移动、删除 |
-| GET | /api/roots/{id}/file?path=... | 下载原始文件；目录下载为 ZIP |
+| GET | /api/roots/{id}/file?path=... | 下载原始文件；目录下载为 ZIP，空 path 下载资料库根目录 |
 | PUT | /api/roots/{id}/file?path=... | 上传原始字节；replace=true 时显式替换普通文件 |
+| POST | /api/roots/{id}/download-ticket | 创建短期单次下载凭据，JSON 参数 paths；[""] 下载当前资料库 |
 | POST | /api/roots/{id}/archive | 将多个文件或目录打包为 ZIP，JSON 参数 paths |
 | GET | /api/roots/{id}/text?path=... | 读取 UTF-8 原始文本及内容版本 |
 | PUT | /api/roots/{id}/text | 保存 UTF-8 文本，JSON 参数 path、revision、content |
+
+下载 ZIP 时保留目录名称、层次和空目录。下载根目录仍检查资料库授权，拒绝包含应用数据、程序临时文件、符号链接或特殊文件的目录。根目录只开放读取；移动、删除、重命名和替换根目录仍被拒绝。下载凭据失效或资料库移除后，客户端需要重新发起下载请求。
 
 operations 请求示例：
 
