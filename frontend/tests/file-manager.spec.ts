@@ -288,7 +288,9 @@ for (const width of [320, 768, 1440]) {
     for (const theme of ['light', 'dark']) {
       await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
       await shot(page, info, `files-${width}-${theme}`);
-      await page.locator('.explorer-summary').dispatchEvent('contextmenu', { clientX: width - 2, clientY: 895 });
+      await page.locator('.explorer-summary').evaluate((node, x) => {
+        node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x, clientY: 895 }));
+      }, width - 2);
       const context = page.getByRole('menu');
       await expect(context).toBeVisible();
       const box = await context.boundingBox();

@@ -5571,7 +5571,23 @@ select {
 
 .layout-toolbar .office-zoom { flex-wrap: wrap; }
 .layout-toolbar .office-zoom select { width: auto; flex: 0 1 auto; max-width: 150px; }
-.vision-test-result { white-space: pre-wrap; overflow-wrap: anywhere; }
+.vision-test-controls { flex-wrap: wrap; align-items: flex-start; gap: 12px; padding-bottom: 12px; }
+.vision-test-controls > div { flex: 1 1 240px; min-width: 0; }
+.settings-section .setting-row.vision-test-controls > .button { flex: 0 0 auto; white-space: nowrap; }
+.vision-test-result {
+  max-height: 224px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  font-size: 13px;
+  line-height: 1.7;
+}
 .layout-page-input { display: flex; align-items: center; }
 .layout-page-input .input { width: 62px; text-align: center; min-height: 30px; }
 .layout-stage { display: flex; flex-direction: column; }
@@ -5833,8 +5849,12 @@ select {
 .explorer-entry.drop-target { border-radius: 0; }
 .drop-invalid { outline: 2px solid var(--danger); outline-offset: -2px; }
 .file-drop-hint {
-  position: sticky;
-  top: 8px;
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 32px);
   z-index: 5;
   display: flex;
   align-items: center;
@@ -5860,9 +5880,10 @@ select {
   .file-drag-tip { display: none; }
   .file-context-menu button { min-height: 42px; font-size: 14px; }
   .file-entry-menu.button { min-width: 40px; min-height: 40px; }
-  .explorer-entry { flex-wrap: wrap; padding: 12px; }
-  .explorer-entry-main { flex-basis: calc(100% - 78px); }
-  .explorer-entry-details { order: 3; flex-basis: 100%; flex-direction: row; padding-left: 24px; font-size: 12px; }
+  .explorer-entry { display: grid; grid-template-columns: 18px minmax(0, 1fr) 40px; gap: 6px 10px; padding: 12px; }
+  .explorer-entry-main { grid-column: 2; min-width: 0; }
+  .explorer-entry-details { grid-column: 2 / 4; grid-row: 2; flex-direction: row; justify-content: flex-start; gap: 12px; padding: 0; font-size: 12px; min-width: 0; max-width: none; }
+  .file-entry-menu.button { grid-column: 3; grid-row: 1; }
   .explorer-entry-name strong { font-size: 14px; }
   .explorer-entry-name small { font-size: 12px; }
   .file-selection { width: 18px; height: 18px; }

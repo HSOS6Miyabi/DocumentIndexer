@@ -36,7 +36,7 @@ async function setup(page: Page, configured = true) {
     if (path === '/api/jobs' || path === '/api/conversations') return route.fulfill({ json: [] });
     if (path === '/api/recovery') return route.fulfill({ json: { entries: [], unreadable: 0 } });
     if (path === '/api/ocr/capabilities') return route.fulfill({ json: { image_ocr: true, pdf_ocr: true, languages: ['chi_sim', 'eng'], error: null } });
-    if (path === '/api/providers/test') return route.fulfill({ json: { ok: true, description: '图片中央有一片湖泊，远处是雪山和森林。'.repeat(30) } });
+    if (path === '/api/providers/test') return route.fulfill({ json: { ok: true, description: '图片中央有一片湖泊，远处是雪山和森林。'.repeat(60) } });
     if (path === '/api/search') return route.fulfill({ json: { results: [hit], mode: route.request().postDataJSON().mode, took_ms: 3, warnings: [] } });
     if (path === '/api/documents/doc') return route.fulfill({ json: { ...hit, id: 'doc', content: hit.text, offset: 0, total_characters: hit.text.length, next_offset: null, modified_at: null } });
     return route.fulfill({ status: 404, json: { error: path } });
@@ -118,7 +118,7 @@ for (const shape of ['portrait', 'panorama'] as const) {
     await page.getByRole('heading', { name: hit.title, exact: true }).click();
     await page.getByRole('button', { name: '查看内嵌图片' }).click();
     const viewer = page.getByRole('dialog', { name: '图片预览' });
-    const image = viewer.getByRole('img');
+    const image = viewer.getByRole('img', { name: 'image.png', exact: true });
     await expect.poll(() => image.evaluate((node) => (node as HTMLImageElement).naturalHeight)).toBe(dimensions[1]);
     await page.screenshot({ path: info.outputPath(`${shape}-fit.png`), animations: 'disabled', fullPage: true });
     const fits = await image.evaluate((node) => {
@@ -156,6 +156,13 @@ for (const width of [320, 768, 1440]) {
     await page.screenshot({ path: info.outputPath(`vision-settings-${width}.png`), animations: 'disabled', fullPage: true });
     await noOverflow(page);
     const bounds = await result.boundingBox();
+    expect(bounds!.height).toBeLessThanOrEqual(224);
+    const button = await page.getByRole('button', { name: '测试视觉模型', exact: true }).boundingBox();
+    expect(button!.height).toBeLessThanOrEqual(48);
+    expect(button!.width).toBeGreaterThanOrEqual(100);
+    await result.focus();
+    await page.keyboard.press('ArrowDown');
+    await expect.poll(() => result.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
     expect(bounds!.x).toBeGreaterThanOrEqual(0);
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
     await page.getByRole('tab', { name: '检索与 RAG' }).click();

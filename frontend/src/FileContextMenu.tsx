@@ -20,15 +20,15 @@ export default function FileContextMenu({ x, y, title, groups, onClose }: {
   const menu = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
-  const [position, setPosition] = useState({ left: x, top: y });
+  const [position, setPosition] = useState({ left: 8, top: 8 });
   useLayoutEffect(() => {
     const node = menu.current;
     if (!node) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const box = node.getBoundingClientRect();
     setPosition({
-      left: Math.max(8, Math.min(x, window.innerWidth - box.width - 8)),
-      top: Math.max(8, Math.min(y, window.innerHeight - box.height - 8)),
+      left: Math.max(8, Math.min(Number.isFinite(x) ? x : 8, window.innerWidth - box.width - 8)),
+      top: Math.max(8, Math.min(Number.isFinite(y) ? y : 8, window.innerHeight - box.height - 8)),
     });
     node.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
     const dismiss = (event: Event) => {
@@ -36,11 +36,13 @@ export default function FileContextMenu({ x, y, title, groups, onClose }: {
     };
     const resize = () => close.current();
     document.addEventListener('pointerdown', dismiss, true);
-    document.addEventListener('scroll', dismiss, true);
+    document.addEventListener('wheel', dismiss, { capture: true, passive: true });
+    document.addEventListener('touchmove', dismiss, { capture: true, passive: true });
     window.addEventListener('resize', resize);
     return () => {
       document.removeEventListener('pointerdown', dismiss, true);
-      document.removeEventListener('scroll', dismiss, true);
+      document.removeEventListener('wheel', dismiss, true);
+      document.removeEventListener('touchmove', dismiss, true);
       window.removeEventListener('resize', resize);
       if (document.activeElement === document.body || node.contains(document.activeElement)) previous?.focus({ preventScroll: true });
     };
@@ -69,9 +71,9 @@ export default function FileContextMenu({ x, y, title, groups, onClose }: {
       {groups.filter((group) => group.length).map((group, index) => (
         <div role="group" className="file-context-group" key={index}>
           {group.map((item) => <button role="menuitem" type="button" key={item.label}
-            disabled={item.disabled} className={item.danger ? 'danger' : undefined}
+            aria-label={item.label} disabled={item.disabled} className={item.danger ? 'danger' : undefined}
             onClick={() => { onClose(); item.action(); }}>
-            {item.icon}<span>{item.label}</span>{item.shortcut && <kbd>{item.shortcut}</kbd>}
+            {item.icon}<span>{item.label}</span>{item.shortcut && <kbd aria-hidden="true">{item.shortcut}</kbd>}
           </button>)}
         </div>
       ))}
