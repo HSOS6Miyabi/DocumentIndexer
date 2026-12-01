@@ -1,0 +1,48 @@
+name: Prepare PDF index candidate
+on:
+  push:
+    branches: [work/pdf-page-index-check]
+    paths: [prepare-pdf-index.py, .github/workflows/pdf-candidate.yml]
+permissions:
+  contents: write
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: preparation
+      - uses: actions/checkout@v4
+        with:
+          ref: 7f3bd647729dad9dc94b3129873c0f8cfaaa6e92
+          path: candidate
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Prepare candidate and resolve the dependency lock
+        working-directory: candidate
+        run: |
+          python ../preparation/prepare-pdf-index.py
+          cp .github/workflows/real-mrag.yml ../real-model-candidate.yml
+          git restore .github/workflows/real-mrag.yml
+          cargo metadata --format-version 1 >/dev/null
+          cargo fmt --all
+          git diff --check
+          git diff --stat
+          git diff Cargo.lock
+          python -m unittest discover -s scripts -p test_real_mrag.py
+      - name: Save workflow for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-model-candidate-workflow
+          path: real-model-candidate.yml
+      - name: Record the review branch
+        working-directory: candidate
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Cargo.lock backend/Cargo.toml backend/src/{core,vision}.rs frontend/{package,package-lock}.json scripts/verify_real_mrag.py docs/real-model-verification.md docs/releases/v0.1.14.md README.md
+          git commit -m 'Exclude completely white PDF pages from the visual index'
+          git push --force-with-lease=refs/heads/fix/pdf-white-page-index: origin HEAD:refs/heads/fix/pdf-white-page-index
