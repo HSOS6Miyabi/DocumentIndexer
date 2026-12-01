@@ -1,0 +1,176 @@
+diff --git a/frontend/src/FileContextMenu.tsx b/frontend/src/FileContextMenu.tsx
+--- a/frontend/src/FileContextMenu.tsx
++++ b/frontend/src/FileContextMenu.tsx
+@@ -21,5 +21,5 @@
+   const close = useRef(onClose);
+   close.current = onClose;
+-  const [position, setPosition] = useState({ left: x, top: y });
++  const [position, setPosition] = useState({ left: 8, top: 8 });
+   useLayoutEffect(() => {
+     const node = menu.current;
+@@ -28,6 +28,6 @@
+     const box = node.getBoundingClientRect();
+     setPosition({
+-      left: Math.max(8, Math.min(x, window.innerWidth - box.width - 8)),
+-      top: Math.max(8, Math.min(y, window.innerHeight - box.height - 8)),
++      left: Math.max(8, Math.min(Number.isFinite(x) ? x : 8, window.innerWidth - box.width - 8)),
++      top: Math.max(8, Math.min(Number.isFinite(y) ? y : 8, window.innerHeight - box.height - 8)),
+     });
+     node.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+@@ -37,9 +37,11 @@
+     const resize = () => close.current();
+     document.addEventListener('pointerdown', dismiss, true);
+-    document.addEventListener('scroll', dismiss, true);
++    document.addEventListener('wheel', dismiss, { capture: true, passive: true });
++    document.addEventListener('touchmove', dismiss, { capture: true, passive: true });
+     window.addEventListener('resize', resize);
+     return () => {
+       document.removeEventListener('pointerdown', dismiss, true);
+-      document.removeEventListener('scroll', dismiss, true);
++      document.removeEventListener('wheel', dismiss, true);
++      document.removeEventListener('touchmove', dismiss, true);
+       window.removeEventListener('resize', resize);
+       if (document.activeElement === document.body || node.contains(document.activeElement)) previous?.focus({ preventScroll: true });
+@@ -70,7 +72,7 @@
+         <div role="group" className="file-context-group" key={index}>
+           {group.map((item) => <button role="menuitem" type="button" key={item.label}
+-            disabled={item.disabled} className={item.danger ? 'danger' : undefined}
++            aria-label={item.label} disabled={item.disabled} className={item.danger ? 'danger' : undefined}
+             onClick={() => { onClose(); item.action(); }}>
+-            {item.icon}<span>{item.label}</span>{item.shortcut && <kbd>{item.shortcut}</kbd>}
++            {item.icon}<span>{item.label}</span>{item.shortcut && <kbd aria-hidden="true">{item.shortcut}</kbd>}
+           </button>)}
+         </div>
+diff --git a/frontend/src/FileManager.tsx b/frontend/src/FileManager.tsx
+--- a/frontend/src/FileManager.tsx
++++ b/frontend/src/FileManager.tsx
+@@ -597,14 +597,12 @@
+         )}
+       </div>
+-      {selected.length > 0 && (
+         <div className="file-actions selection-actions">
+-          <Button variant="secondary" disabled={blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={() => download()}><ArrowDownToLine size={15} />下载</Button>
+-          <Button variant="secondary" disabled={blocked} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
+-          <Button variant="secondary" disabled={blocked} aria-haspopup="menu" onClick={(event) => {
++          <Button variant="secondary" disabled={!selected.length || blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={() => download()}><ArrowDownToLine size={15} />下载</Button>
++          <Button variant="secondary" disabled={!selected.length || blocked} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
++          <Button variant="secondary" disabled={!selected.length || blocked} aria-haspopup="menu" onClick={(event) => {
+             const rect = event.currentTarget.getBoundingClientRect();
+             setMenu({ x: rect.left, y: rect.bottom + 4, entry: selected[0] });
+           }}><MoreHorizontal size={16} />更多操作</Button>
+         </div>
+-      )}
+       {(readingUpload || uploadProgress) ? <div className="file-upload-progress" role="status" aria-live="polite">
+         <div><strong>{stopRequested ? '正在完成已开始的上传…' : readingUpload ? message : '正在上传到 ' + root.name + (uploadDirectory ? ' / ' + uploadDirectory : '')}</strong>
+diff --git a/frontend/src/SettingsView.tsx b/frontend/src/SettingsView.tsx
+--- a/frontend/src/SettingsView.tsx
++++ b/frontend/src/SettingsView.tsx
+@@ -580,9 +580,8 @@
+                 </Field>
+               </div>
+-              <div className="setting-row">
++              <div className="setting-row vision-test-controls">
+                 <div>
+                   <strong>视觉模型测试</strong>
+                   <p>使用内置测试图片确认模型能接收图片并生成描述，不会发送资料库中的文件。</p>
+-                  {visionResult && <p className="vision-test-result" role="status">{visionResult}</p>}
+                 </div>
+                 <Button variant="secondary" disabled={!draft.indexing.vision?.model_id || visionTesting || saving} onClick={testVision}>
+@@ -590,4 +589,5 @@
+                 </Button>
+               </div>
++              {visionResult && <div className="vision-test-result" role="region" aria-label="视觉模型测试结果" aria-live="polite" tabIndex={0}>{visionResult}</div>}
+               <p>启用后，图片将发送到所选模型的接口。使用本地视觉模型可在服务器本地分析。PDF 需要安装 Poppler；保存后重新检查资料库。</p>
+             </section>
+diff --git a/frontend/src/styles.css b/frontend/src/styles.css
+--- a/frontend/src/styles.css
++++ b/frontend/src/styles.css
+@@ -5572,5 +5572,21 @@
+ .layout-toolbar .office-zoom { flex-wrap: wrap; }
+ .layout-toolbar .office-zoom select { width: auto; flex: 0 1 auto; max-width: 150px; }
+-.vision-test-result { white-space: pre-wrap; overflow-wrap: anywhere; }
++.vision-test-controls { flex-wrap: wrap; align-items: flex-start; gap: 12px; padding-bottom: 12px; }
++.vision-test-controls > div { flex: 1 1 240px; min-width: 0; }
++.settings-section .setting-row.vision-test-controls > .button { flex: 0 0 auto; white-space: nowrap; }
++.vision-test-result {
++  max-height: 224px;
++  overflow: auto;
++  overscroll-behavior: contain;
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++  padding: 12px;
++  margin-bottom: 12px;
++  border: 1px solid var(--line);
++  border-radius: 8px;
++  background: var(--soft);
++  font-size: 13px;
++  line-height: 1.7;
++}
+ .layout-page-input { display: flex; align-items: center; }
+ .layout-page-input .input { width: 62px; text-align: center; min-height: 30px; }
+@@ -5834,6 +5850,10 @@
+ .drop-invalid { outline: 2px solid var(--danger); outline-offset: -2px; }
+ .file-drop-hint {
+-  position: sticky;
+-  top: 8px;
++  position: fixed;
++  bottom: 24px;
++  left: 50%;
++  transform: translateX(-50%);
++  width: max-content;
++  max-width: calc(100vw - 32px);
+   z-index: 5;
+   display: flex;
+@@ -5861,7 +5881,8 @@
+   .file-context-menu button { min-height: 42px; font-size: 14px; }
+   .file-entry-menu.button { min-width: 40px; min-height: 40px; }
+-  .explorer-entry { flex-wrap: wrap; padding: 12px; }
+-  .explorer-entry-main { flex-basis: calc(100% - 78px); }
+-  .explorer-entry-details { order: 3; flex-basis: 100%; flex-direction: row; padding-left: 24px; font-size: 12px; }
++  .explorer-entry { display: grid; grid-template-columns: 18px minmax(0, 1fr) 40px; gap: 6px 10px; padding: 12px; }
++  .explorer-entry-main { grid-column: 2; min-width: 0; }
++  .explorer-entry-details { grid-column: 2 / 4; grid-row: 2; flex-direction: row; justify-content: flex-start; gap: 12px; padding: 0; font-size: 12px; min-width: 0; max-width: none; }
++  .file-entry-menu.button { grid-column: 3; grid-row: 1; }
+   .explorer-entry-name strong { font-size: 14px; }
+   .explorer-entry-name small { font-size: 12px; }
+diff --git a/frontend/tests/review.spec.ts b/frontend/tests/review.spec.ts
+--- a/frontend/tests/review.spec.ts
++++ b/frontend/tests/review.spec.ts
+@@ -37,5 +37,5 @@
+     if (path === '/api/recovery') return route.fulfill({ json: { entries: [], unreadable: 0 } });
+     if (path === '/api/ocr/capabilities') return route.fulfill({ json: { image_ocr: true, pdf_ocr: true, languages: ['chi_sim', 'eng'], error: null } });
+-    if (path === '/api/providers/test') return route.fulfill({ json: { ok: true, description: '图片中央有一片湖泊，远处是雪山和森林。'.repeat(30) } });
++    if (path === '/api/providers/test') return route.fulfill({ json: { ok: true, description: '图片中央有一片湖泊，远处是雪山和森林。'.repeat(60) } });
+     if (path === '/api/search') return route.fulfill({ json: { results: [hit], mode: route.request().postDataJSON().mode, took_ms: 3, warnings: [] } });
+     if (path === '/api/documents/doc') return route.fulfill({ json: { ...hit, id: 'doc', content: hit.text, offset: 0, total_characters: hit.text.length, next_offset: null, modified_at: null } });
+@@ -119,5 +119,5 @@
+     await page.getByRole('button', { name: '查看内嵌图片' }).click();
+     const viewer = page.getByRole('dialog', { name: '图片预览' });
+-    const image = viewer.getByRole('img');
++    const image = viewer.getByRole('img', { name: 'image.png', exact: true });
+     await expect.poll(() => image.evaluate((node) => (node as HTMLImageElement).naturalHeight)).toBe(dimensions[1]);
+     await page.screenshot({ path: info.outputPath(`${shape}-fit.png`), animations: 'disabled', fullPage: true });
+@@ -157,4 +157,11 @@
+     await noOverflow(page);
+     const bounds = await result.boundingBox();
++    expect(bounds!.height).toBeLessThanOrEqual(224);
++    const button = await page.getByRole('button', { name: '测试视觉模型', exact: true }).boundingBox();
++    expect(button!.height).toBeLessThanOrEqual(48);
++    expect(button!.width).toBeGreaterThanOrEqual(100);
++    await result.focus();
++    await page.keyboard.press('ArrowDown');
++    await expect.poll(() => result.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+     expect(bounds!.x).toBeGreaterThanOrEqual(0);
+     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+diff --git a/frontend/tests/file-manager.spec.ts b/frontend/tests/file-manager.spec.ts
+--- a/frontend/tests/file-manager.spec.ts
++++ b/frontend/tests/file-manager.spec.ts
+@@ -289,5 +289,7 @@
+       await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+       await shot(page, info, `files-${width}-${theme}`);
+-      await page.locator('.explorer-summary').dispatchEvent('contextmenu', { clientX: width - 2, clientY: 895 });
++      await page.locator('.explorer-summary').evaluate((node, x) => {
++        node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x, clientY: 895 }));
++      }, width - 2);
+       const context = page.getByRole('menu');
+       await expect(context).toBeVisible();
