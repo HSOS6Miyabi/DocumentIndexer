@@ -3,7 +3,7 @@ on:
   push:
     branches: [work/pdf-page-index-check]
     paths: [.github/workflows/ollama-chart-retrieval.yml]
-permissions: {contents: read, actions: read}
+permissions: {actions: read, contents: read}
 jobs:
   check:
     runs-on: ubuntu-24.04
@@ -21,15 +21,22 @@ jobs:
           pip -q install pillow pyyaml
           docker run -d --name ollama -p 127.0.0.1:11434:11434 -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_MAX_LOADED_MODELS=1 ollama/ollama:latest
           for i in {1..30}; do curl -fsS http://127.0.0.1:11434/api/version -o results/engine.json && break; sleep 2; done
-          for model in 'qwen2.5vl:3b' 'qwen3-embedding:0.6b'; do curl -fsS --max-time 180 -H 'Content-Type: application/json' -d "{\"name\":\"$model\",\"stream\":false}" http://127.0.0.1:11434/api/pull | tee /tmp/pull.json; jq -e '.status=="success"' /tmp/pull.json; done
+          for model in 'qwen2.5vl:3b' 'qwen3-embedding:0.6b'; do curl -fsS --max-time 180 -H 'Content-Type: application/json' -d "{\"name\":\"$model\",\"stream\":false}" http://127.0.0.1:11434/api/pull | jq -e '.status=="success"'; done
+          cat > results/Modelfile <<'EOF'
+          FROM qwen2.5vl:3b
+          PARAMETER temperature 0
+          SYSTEM """为图片检索撰写简洁、准确的中文描述。普通照片描述清晰可见的主体和场景。遇到图表，先用一个完整的中文句子说明指标、横轴和变化趋势；按照横轴顺序比较相邻数据点，区分持续上升、持续下降、持平和先升后降等情形。再按原顺序列出清晰可读的数据及单位。只写图中实际出现的趋势，不列出其他趋势作为备选，不推测图上未标出的刻度、数值或原因。"""
+          EOF
+          docker cp results/Modelfile ollama:/tmp/Modelfile
+          docker exec ollama ollama create docindexer-vision -f /tmp/Modelfile
           curl -fsS http://127.0.0.1:11434/api/tags > results/models.json
-      - name: Score each query and preserve actual captions
+      - name: Score the two directions in both search modes
         run: |
           python - <<'PY'
           import yaml,subprocess,pathlib
           steps=yaml.safe_load(pathlib.Path('.github/workflows/ollama-chart-retrieval.yml').read_text())['jobs']['check']['steps']
-          script=next(s['run'] for s in steps if s.get('name')=='Read the chart descriptions and score Chinese queries');subprocess.run(['bash','-e','-c',script],check=True)
+          script=next(s['run'] for s in steps if s.get('name')=='Read the chart descriptions and score Chinese queries').replace("'qwen2.5vl:3b'","'docindexer-vision'");subprocess.run(['bash','-e','-c',script],check=True)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: chart-results, path: results/}
+        with: {name: chart-preset-results, path: results/}
