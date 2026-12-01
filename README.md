@@ -36,9 +36,9 @@ DocumentIndexer 用于管理和搜索自己的文档，并围绕检索到的内�
 
 | 系统 | 压缩包 |
 | --- | --- |
-| Windows x64 | `document-indexer-0.1.11-windows-x64.zip` |
-| Linux x64 | `document-indexer-0.1.11-linux-x64.tar.gz` |
-| macOS Apple Silicon | `document-indexer-0.1.11-macos-arm64.tar.gz` |
+| Windows x64 | `document-indexer-0.1.13-windows-x64.zip` |
+| Linux x64 | `document-indexer-0.1.13-linux-x64.tar.gz` |
+| macOS Apple Silicon | `document-indexer-0.1.13-macos-arm64.tar.gz` |
 
 解压后即可运行其中的可执行文件。Linux 发布包在 Ubuntu 24.04 构建；容器镜像在 Debian Bookworm 构建。发布页面同时提供 `SHA256SUMS.txt`，可用于核对下载文件。
 
@@ -314,6 +314,8 @@ npm run test:live
 ```
 
 测试覆盖中文分词、持久化、文件变更、目录过滤、向量索引、模型接口、流式对话、MCP 与浏览器交互。模型接口测试使用本地 HTTP 服务，不需要购买模型额度。
+
+真实预训练模型的验证使用 BLIP 生成图片描述，并使用多语言 MiniLM 执行中文语义检索，覆盖 10 种文件格式、图片预览和索引持久化。运行方法、模型版本与测试资料见 [真实模型 MRAG 验证](docs/real-model-verification.md)。
 
 GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，并使用各系统的实际可执行文件运行浏览器测试。Docker 测试构建镜像，通过访问令牌连接界面，检查只读文档挂载、三种检索模式、对话、文件变更与数据卷重启读取。全部任务通过后，主线中尚未发布的版本会自动创建 Release，附带三个系统的压缩包和 SHA-256 校验文件。
 
