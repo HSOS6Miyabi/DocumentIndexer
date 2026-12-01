@@ -1,0 +1,31 @@
+name: UI review workspace
+on:
+  push:
+    branches: [audit/ui-review-20261201]
+permissions:
+  contents: read
+jobs:
+  workspace:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7e8c922688a2d4c6d06d84e074b15cafcbed0952
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+        working-directory: frontend
+      - name: Package reproducible workspace
+        run: |
+          mkdir review-artifact
+          git archive --format=tar.gz --output=review-artifact/source.tar.gz HEAD
+          tar -czf review-artifact/frontend-dependencies.tar.gz frontend/node_modules
+          git rev-parse HEAD > review-artifact/commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-review-workspace
+          path: review-artifact/
+          retention-days: 1
+          compression-level: 0
