@@ -1,0 +1,42 @@
+name: Release verification records
+on:
+  push:
+    branches: [work/pdf-page-index-check]
+    paths: [.github/workflows/review-results.yml]
+permissions: {actions: read, contents: read}
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Collect application and visual test records
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          mkdir -p results
+          python -u - <<'PY'
+          import subprocess,json,time,zipfile,pathlib,os
+          from pathlib import Path
+          root='repos/'+os.environ['GITHUB_REPOSITORY'];out=Path('results');head='8bc72fc23fc28df3ea059cc721360fba4516722b'
+          def api(path):return json.loads(subprocess.check_output(['gh','api',root+path]))
+          def wait_run(workflow,sha):
+              for _ in range(130):
+                  runs=api('/actions/workflows/'+workflow+'/runs?head_sha='+sha+'&per_page=10')['workflow_runs']; valid=[r for r in runs if r['conclusion'] not in ('skipped','cancelled')]
+                  if valid and valid[0]['status']=='completed':return valid[0]
+                  time.sleep(12)
+              raise TimeoutError(workflow)
+          record={}
+          def collect(key,workflow,sha,archives):
+              r=wait_run(workflow,sha);i=r['id'];jobs=api(f'/actions/runs/{i}/jobs?per_page=40')['jobs'];arts=api(f'/actions/runs/{i}/artifacts?per_page=60')['artifacts'];print(key,i,r['conclusion']);record[key]={'id':i,'url':r['html_url'],'sha':r['head_sha'],'conclusion':r['conclusion'],'jobs':[{k:j[k] for k in ('id','name','conclusion')} for j in jobs],'artifacts':[{k:a[k] for k in ('id','name','digest')} for a in arts]};(out/'runs.json').write_text(json.dumps(record,indent=2));
+              for a in arts:
+                  name=a['name'];
+                  if name not in archives:continue
+                  data=subprocess.check_output(['gh','api',root+'/actions/artifacts/'+str(a['id'])+'/zip']);(out/archives[name]).write_bytes(data)
+              return r['conclusion']=='success'
+          collect('folder','folder-roundtrip.yml','2d5974a2ad97c1062514b83a250403854388a93f',{'folder-roundtrip':'folder.zip'})
+          collect('hosted','public-caption-check.yml','9bf7680156701785c60686304f12b25ba8a23896',{'hosted-caption-samples':'hosted.zip'})
+          assert collect('release','ci.yml',head,{'browser-test-report':'browser-final.zip','live-test-report-linux-x64':'linux.zip','live-test-report-windows-x64':'windows.zip','live-test-report-macos-arm64':'mac.zip','live-test-report-container-0':'docker0.zip','live-test-report-container-1':'docker1.zip','document-indexer-linux-x64-package':'linux-package.zip'})
+          assert collect('real-model','real-mrag.yml',head,{'real-mrag-results':'mrag.zip'})
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: release-verification-records, path: results/, compression-level: 0}
