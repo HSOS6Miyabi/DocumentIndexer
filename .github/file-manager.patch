@@ -1,0 +1,766 @@
+diff --git a/frontend/src/FileContextMenu.tsx b/frontend/src/FileContextMenu.tsx
+new file mode 100644
+index 0000000..14ad1b0
+--- /dev/null
++++ b/frontend/src/FileContextMenu.tsx
+@@ -0,0 +1,80 @@
++import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
++import { createPortal } from 'react-dom';
++
++export type FileMenuItem = {
++  label: string;
++  icon?: ReactNode;
++  action: () => void;
++  disabled?: boolean;
++  danger?: boolean;
++  shortcut?: string;
++};
++
++export default function FileContextMenu({ x, y, title, groups, onClose }: {
++  x: number;
++  y: number;
++  title: string;
++  groups: FileMenuItem[][];
++  onClose: () => void;
++}) {
++  const menu = useRef<HTMLDivElement>(null);
++  const close = useRef(onClose);
++  close.current = onClose;
++  const [position, setPosition] = useState({ left: x, top: y });
++  useLayoutEffect(() => {
++    const node = menu.current;
++    if (!node) return;
++    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
++    const box = node.getBoundingClientRect();
++    setPosition({
++      left: Math.max(8, Math.min(x, window.innerWidth - box.width - 8)),
++      top: Math.max(8, Math.min(y, window.innerHeight - box.height - 8)),
++    });
++    node.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
++    const dismiss = (event: Event) => {
++      if (!(event.target instanceof Node) || !node.contains(event.target)) close.current();
++    };
++    const resize = () => close.current();
++    document.addEventListener('pointerdown', dismiss, true);
++    document.addEventListener('scroll', dismiss, true);
++    window.addEventListener('resize', resize);
++    return () => {
++      document.removeEventListener('pointerdown', dismiss, true);
++      document.removeEventListener('scroll', dismiss, true);
++      window.removeEventListener('resize', resize);
++      if (document.activeElement === document.body || node.contains(document.activeElement)) previous?.focus({ preventScroll: true });
++    };
++  }, [x, y]);
++
++  return createPortal(
++    <div ref={menu} className="file-context-menu" role="menu" aria-label="文件操作" style={position}
++      onContextMenu={(event) => event.preventDefault()}
++      onKeyDown={(event) => {
++        event.stopPropagation();
++        if (event.key === 'Escape' || event.key === 'Tab') {
++          event.preventDefault();
++          event.stopPropagation();
++          onClose();
++          return;
++        }
++        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
++        event.preventDefault();
++        const items = Array.from(menu.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') || []);
++        const index = items.indexOf(document.activeElement as HTMLButtonElement);
++        const target = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
++          : (index + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
++        items[target]?.focus();
++      }}>
++      <div className="file-context-title" title={title}>{title}</div>
++      {groups.filter((group) => group.length).map((group, index) => (
++        <div role="group" className="file-context-group" key={index}>
++          {group.map((item) => <button role="menuitem" type="button" key={item.label}
++            disabled={item.disabled} className={item.danger ? 'danger' : undefined}
++            onClick={() => { onClose(); item.action(); }}>
++            {item.icon}<span>{item.label}</span>{item.shortcut && <kbd>{item.shortcut}</kbd>}
++          </button>)}
++        </div>
++      ))}
++    </div>, document.body,
++  );
++}
++diff --git a/frontend/src/fileTransfers.test.ts b/frontend/src/fileTransfers.test.ts
+new file mode 100644
+index 0000000..e5eda88
+--- /dev/null
++++ b/frontend/src/fileTransfers.test.ts
+@@ -0,0 +1,101 @@
++import { describe, expect, it, vi } from 'vitest';
++import { captureDrop, collectDropItems, moveTargetError, selectedUploadItems, uploadBatch, validateRelativePath, type UploadItem } from './fileTransfers';
++
++const report = (path: string, error: string | null = null) => ({ items: [{ path, error }], index_errors: [] });
++function fileEntry(name: string): FileSystemEntry {
++  return { name, isFile: true, isDirectory: false, file: (resolve: (file: File) => void) => resolve(new File(['content'], name)) } as unknown as FileSystemEntry;
++}
++function directoryEntry(name: string, batches: FileSystemEntry[][]): FileSystemEntry {
++  return { name, isFile: false, isDirectory: true, createReader: () => {
++    let index = 0;
++    return { readEntries: (resolve: (entries: FileSystemEntry[]) => void) => resolve(batches[index++] || []) };
++  } } as unknown as FileSystemEntry;
++}
++
++describe('directory uploads', () => {
++  it('reads all batches and retains nested empty directories', async () => {
++    const source = directoryEntry('资料', [
++      Array.from({ length: 100 }, (_, index) => fileEntry(`${index}.txt`)),
++      [fileEntry('last.txt'), directoryEntry('空目录', [])],
++    ]);
++    const items = await collectDropItems([source], { stopped: () => false, progress: vi.fn() });
++    expect(items.filter((item) => item.kind === 'file')).toHaveLength(101);
++    expect(items).toContainEqual({ kind: 'directory', path: '资料/空目录' });
++    expect(items.some((item) => item.path === '资料/last.txt')).toBe(true);
++  });
++  it('captures references before the drop data becomes unavailable', () => {
++    const file = new File(['a'], 'a.txt');
++    const item = { kind: 'file', webkitGetAsEntry: () => null, getAsFile: () => file };
++    const result = captureDrop({ items: [item] } as unknown as DataTransfer);
++    item.getAsFile = () => { throw new Error('protected'); };
++    expect(result).toEqual([file]);
++  });
++  it('keeps names and relative paths from folder selection', () => {
++    const file = new File(['a'], 'a.txt');
++    Object.defineProperty(file, 'webkitRelativePath', { value: '资料/子目录/a.txt' });
++    expect(selectedUploadItems([file], true)[0].path).toBe('资料/子目录/a.txt');
++    expect(selectedUploadItems([file], false)[0].path).toBe('a.txt');
++  });
++  it('rejects unsafe and excessively deep paths', () => {
++    for (const path of ['../a', '/a', 'a//b', 'a/./b', 'a\\b', 'a/\0b', Array(130).fill('a').join('/')]) {
++      expect(() => validateRelativePath(path)).toThrow();
++    }
++  });
++  it('stops enumeration before processing additional entries', async () => {
++    const result = await collectDropItems([directoryEntry('资料', [[fileEntry('a')]])], { stopped: () => true, progress: vi.fn() });
++    expect(result).toEqual([]);
++  });
++  it('shares parent creation and keeps a bounded number of uploads in flight', async () => {
++    let active = 0;
++    let peak = 0;
++    const createDirectory = vi.fn(async (parent: string, name: string) => report(parent + '/' + name));
++    const upload = vi.fn(async (_file: File, path: string) => {
++      peak = Math.max(peak, ++active);
++      await new Promise((resolve) => setTimeout(resolve, 3));
++      active--;
++      return report(path);
++    });
++    const items: UploadItem[] = Array.from({ length: 12 }, (_, i) => ({ kind: 'file', path: `资料/子目录/${i}.txt`, file: new File(['x'], `${i}.txt`) }));
++    const result = await uploadBatch(items, '目标', { createDirectory, upload }, { stopped: () => false, progress: vi.fn() });
++    expect(peak).toBe(3);
++    expect(createDirectory.mock.calls).toEqual([['目标', '资料'], ['目标/资料', '子目录']]);
++    expect(result.report.items).toHaveLength(12);
++    expect(result.remaining).toEqual([]);
++  });
++  it('preserves successful uploads when another file conflicts', async () => {
++    const items: UploadItem[] = ['ok.txt', 'conflict.txt'].map((path) => ({ kind: 'file', path, file: new File(['x'], path) }));
++    const result = await uploadBatch(items, '', {
++      createDirectory: vi.fn(), upload: async (_file, path) => report(path, path === 'conflict.txt' ? '目标已存在' : null),
++    }, { stopped: () => false, progress: vi.fn() });
++    expect(result.remaining.map((item) => item.path)).toEqual(['conflict.txt']);
++    expect(result.report.items.find((item) => item.path === 'ok.txt')?.error).toBeNull();
++  });
++  it('stops starting uploads and retains unstarted items for retry', async () => {
++    let stopped = false;
++    const items: UploadItem[] = Array.from({ length: 8 }, (_, i) => ({ kind: 'file', path: `${i}.txt`, file: new File(['x'], `${i}.txt`) }));
++    const result = await uploadBatch(items, '', {
++      createDirectory: vi.fn(), upload: async (_file, path) => { stopped = true; return report(path); },
++    }, { stopped: () => stopped, progress: vi.fn(), concurrency: 1 });
++    expect(result.report.items).toHaveLength(1);
++    expect(result.remaining).toHaveLength(7);
++    expect(result.stopped).toBe(true);
++  });
++  it('does not upload into a failed directory and reports every affected file', async () => {
++    const createDirectory = vi.fn(async () => report('资料', '无权创建'));
++    const upload = vi.fn();
++    const items: UploadItem[] = ['a.txt', 'b.txt'].map((name) => ({ kind: 'file', path: '资料/' + name, file: new File(['a'], name) }));
++    const result = await uploadBatch(items, '', { createDirectory, upload }, { stopped: () => false, progress: vi.fn() });
++    expect(createDirectory).toHaveBeenCalledTimes(1);
++    expect(upload).not.toHaveBeenCalled();
++    expect(result.remaining).toHaveLength(2);
++    expect(result.report.items.every((item) => item.error?.includes('无权创建'))).toBe(true);
++  });
++});
++
++it('checks self, descendant and unchanged move targets on path boundaries', () => {
++  expect(moveTargetError(['资料'], '资料/子目录')).not.toBe('');
++  expect(moveTargetError(['资料'], '资料')).not.toBe('');
++  expect(moveTargetError(['资料/a.txt'], '资料')).not.toBe('');
++  expect(moveTargetError(['资料'], '资料备份')).toBe('');
++  expect(moveTargetError(['资料/a.txt'], '')).toBe('');
++});
+diff --git a/frontend/src/fileTransfers.ts b/frontend/src/fileTransfers.ts
+new file mode 100644
+index 0000000..35ff4df
+--- /dev/null
++++ b/frontend/src/fileTransfers.ts
+@@ -0,0 +1,174 @@
++import type { FileOperationReport } from './types';
++
++export const FILE_DRAG_TYPE = 'application/x-document-indexer-files';
++const MAX_ENTRIES = 100_000;
++const MAX_DEPTH = 128;
++
++export type UploadItem =
++  | { kind: 'file'; path: string; file: File }
++  | { kind: 'directory'; path: string };
++export type DropSource = File | FileSystemEntry;
++export type UploadProgress = {
++  completed: number;
++  total: number;
++  active: string[];
++};
++export type UploadResult = {
++  report: FileOperationReport;
++  remaining: UploadItem[];
++  stopped: boolean;
++};
++
++export function joinPath(parent: string, name: string) {
++  return parent && name ? parent + '/' + name : parent || name;
++}
++
++export function validateRelativePath(path: string) {
++  const parts = path.split('/');
++  if (parts.length > MAX_DEPTH || parts.some((part) => !part || part === '.' || part === '..' || /[\\\0]/.test(part))) {
++    throw new Error('上传路径无效：' + path);
++  }
++}
++
++/** Capture file references while the browser's drop data store is readable. */
++export function captureDrop(data: DataTransfer): DropSource[] {
++  const items = Array.from(data.items || []).filter((item) => item.kind === 'file');
++  if (!items.length) return Array.from(data.files);
++  return items.map((item) => {
++    const current = item as DataTransferItem & { getAsEntry?: () => FileSystemEntry | null };
++    const entry = current.getAsEntry?.() || current.webkitGetAsEntry?.();
++    const source = entry || item.getAsFile();
++    if (!source) throw new Error('无法读取拖入的文件，请使用上传按钮重新选择。');
++    return source;
++  });
++}
++
++export function selectedUploadItems(files: File[], folders: boolean): UploadItem[] {
++  return files.map((file) => {
++    const path = folders ? file.webkitRelativePath || file.name : file.name;
++    validateRelativePath(path);
++    return { kind: 'file', path, file };
++  });
++}
++
++/** Read every directory batch, including empty directories, without blocking rendering. */
++export async function collectDropItems(
++  sources: DropSource[],
++  options: { stopped: () => boolean; progress: (count: number) => void },
++): Promise<UploadItem[]> {
++  const output: UploadItem[] = [];
++  const pending = sources.map((source) => ({ source, parent: '' }));
++  let visited = 0;
++  while (pending.length) {
++    if (options.stopped()) return [];
++    const { source, parent } = pending.pop()!;
++    const path = joinPath(parent, source.name);
++    validateRelativePath(path);
++    if (++visited > MAX_ENTRIES) throw new Error('一次上传最多包含 100000 个文件和文件夹。');
++    if ('isDirectory' in source && source.isDirectory) {
++      output.push({ kind: 'directory', path });
++      const reader = (source as FileSystemDirectoryEntry).createReader();
++      while (!options.stopped()) {
++        const children = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
++        if (!children.length) break;
++        if (visited + pending.length + children.length > MAX_ENTRIES) throw new Error('一次上传最多包含 100000 个文件和文件夹。');
++        for (const child of children) pending.push({ source: child, parent: path });
++        options.progress(visited + pending.length);
++        await new Promise<void>((resolve) => setTimeout(resolve, 0));
++      }
++    } else {
++      const file = 'isFile' in source
++        ? await new Promise<File>((resolve, reject) => (source as FileSystemFileEntry).file(resolve, reject))
++        : source;
++      output.push({ kind: 'file', path, file });
++    }
++    if (visited % 100 === 0) {
++      options.progress(visited + pending.length);
++      await new Promise<void>((resolve) => setTimeout(resolve, 0));
++    }
++  }
++  options.progress(output.length);
++  return output;
++}
++
++export function moveTargetError(paths: string[], directory: string) {
++  if (paths.some((path) => directory === path || directory.startsWith(path + '/'))) {
++    return '不能将文件夹移动到自身或其子目录。';
++  }
++  if (paths.every((path) => path.split('/').slice(0, -1).join('/') === directory)) {
++    return '所选项目已经位于此目录。';
++  }
++  return '';
++}
++
++/** Share directory creation promises and limit simultaneous file uploads. */
++export async function uploadBatch(
++  items: UploadItem[],
++  destination: string,
++  adapter: {
++    createDirectory: (parent: string, name: string) => Promise<FileOperationReport>;
++    upload: (file: File, path: string) => Promise<FileOperationReport>;
++  },
++  options: { stopped: () => boolean; progress: (value: UploadProgress) => void; concurrency?: number },
++): Promise<UploadResult> {
++  if (items.length > MAX_ENTRIES) throw new Error('一次上传最多包含 100000 个文件和文件夹。');
++  for (const item of items) validateRelativePath(item.path);
++  const report: FileOperationReport = { items: [], index_errors: [] };
++  const directories = new Map<string, Promise<void>>();
++  const remaining: UploadItem[] = [];
++  const active = new Set<string>();
++  let next = 0;
++  let completed = 0;
++  const progress = () => options.progress({ completed, total: items.length, active: [...active] });
++  function ensureDirectory(relative: string): Promise<void> {
++    if (!relative) return Promise.resolve();
++    const existing = directories.get(relative);
++    if (existing) return existing;
++    const task = (async () => {
++      const parts = relative.split('/');
++      const name = parts.pop()!;
++      const parent = parts.join('/');
++      await ensureDirectory(parent);
++      const result = await adapter.createDirectory(joinPath(destination, parent), name);
++      report.index_errors.push(...result.index_errors);
++      const failure = result.items.find((item) => item.error);
++      if (failure || !result.items.length) throw new Error(failure?.error || '创建目录失败：' + relative);
++    })();
++    directories.set(relative, task);
++    return task;
++  }
++  async function worker() {
++    while (next < items.length && !options.stopped()) {
++      const item = items[next++];
++      active.add(item.path);
++      progress();
++      try {
++        if (item.kind === 'directory') {
++          await ensureDirectory(item.path);
++          report.items.push({ path: joinPath(destination, item.path), error: null });
++        } else {
++          await ensureDirectory(item.path.split('/').slice(0, -1).join('/'));
++          const result = await adapter.upload(item.file, joinPath(destination, item.path));
++          if (!result.items.length) throw new Error('服务器没有返回上传结果');
++          report.items.push(...result.items);
++          report.index_errors.push(...result.index_errors);
++          if (result.items.some((entry) => entry.error)) remaining.push(item);
++        }
++      } catch (error) {
++        report.items.push({ path: joinPath(destination, item.path), error: error instanceof Error ? error.message : String(error) });
++        remaining.push(item);
++      } finally {
++        completed++;
++        active.delete(item.path);
++        progress();
++      }
++    }
++  }
++  progress();
++  const count = Math.max(1, Math.min(4, options.concurrency ?? 3, items.length));
++  await Promise.all(Array.from({ length: count }, worker));
++  const stopped = next < items.length;
++  remaining.push(...items.slice(next));
++  report.index_errors = [...new Set(report.index_errors)];
++  return { report, remaining, stopped };
++}
+diff --git a/frontend/tests/file-manager.spec.ts b/frontend/tests/file-manager.spec.ts
+new file mode 100644
+index 0000000..11202a3
+--- /dev/null
++++ b/frontend/tests/file-manager.spec.ts
+@@ -0,0 +1,310 @@
++import { expect, test, type Page, type TestInfo } from '@playwright/test';
++import { mkdir, writeFile } from 'node:fs/promises';
++import { join } from 'node:path';
++import { emptyConfig, type DirectoryEntry } from '../src/types';
++import { FILE_DRAG_TYPE } from '../src/fileTransfers';
++
++const root = { id: 'files', name: '研究资料', path: '/documents/research', watch: false, status: 'ready', last_scan: null, file_count: 4, error: null };
++const other = { ...root, id: 'other', name: '归档资料', path: '/documents/archive' };
++const report = (path: string, error: string | null = null) => ({ items: [{ path, error }], index_errors: [] });
++function entry(path: string, kind: 'directory' | 'file' = 'file'): DirectoryEntry {
++  const name = path.split('/').at(-1)!;
++  return { path, name, kind, absolute_path: root.path + '/' + path, size: kind === 'file' ? 1024 : null,
++    extension: kind === 'file' ? name.split('.').at(-1)! : '', modified_at: '2026-11-30T10:00:00Z', document_id: null };
++}
++async function setup(page: Page) {
++  const entries = new Map([
++    ['项目', entry('项目', 'directory')], ['项目/空目录', entry('项目/空目录', 'directory')],
++    ['项目/已存在.txt', entry('项目/已存在.txt')], ['方案.txt', entry('方案.txt')], ['预算.csv', entry('预算.csv')],
++    ['这是包含中文和 English 的较长文件名称用于检查窄屏可读性.txt', entry('这是包含中文和 English 的较长文件名称用于检查窄屏可读性.txt')],
++  ]);
++  const operations: Record<string, unknown>[] = [];
++  const uploads: { path: string; content: Buffer | null }[] = [];
++  const downloads: string[][] = [];
++  let hold: Promise<void> | null = null;
++  let failUpload = '';
++  await page.route('**/api/**', async (route) => {
++    const request = route.request(), url = new URL(request.url()), path = url.pathname;
++    if (path.startsWith('/api/downloads/')) return route.continue();
++    if (path === '/api/config') return route.fulfill({ json: emptyConfig });
++    if (path === '/api/status') return route.fulfill({ json: { version: 'test', documents: 4, chunks: 4, embedded_chunks: 0, roots: 2, watcher_running: false, queue_depth: 0, indexing: false, last_error: null } });
++    if (path === '/api/roots') return route.fulfill({ json: [root, other] });
++    if (path === '/api/conversations' || path === '/api/jobs') return route.fulfill({ json: [] });
++    if (path === '/api/recovery') return route.fulfill({ json: { entries: [], unreadable: 0 } });
++    if (path === '/api/ocr/capabilities') return route.fulfill({ json: { image_ocr: false, pdf_ocr: false, languages: [], error: null } });
++    if (path.endsWith('/entries')) {
++      const current = url.searchParams.get('path') || '';
++      const values = path.includes('/other/') ? [] : [...entries.values()].filter((item) => item.path.split('/').slice(0, -1).join('/') === current);
++      return route.fulfill({ json: { root_id: path.includes('/other/') ? 'other' : root.id, path: current,
++        parent: current ? current.split('/').slice(0, -1).join('/') : null, entries: values, total: values.length, offset: 0, next_offset: null } });
++    }
++    if (path.endsWith('/operations')) {
++      const body = request.postDataJSON();
++      operations.push(body);
++      if (body.action === 'create') {
++        const target = [body.directory, body.name].filter(Boolean).join('/');
++        if (!entries.has(target)) entries.set(target, entry(target, body.folder ? 'directory' : 'file'));
++        return route.fulfill({ json: report(target) });
++      }
++      if (body.action === 'transfer') {
++        const results = body.paths.map((source: string) => {
++          const target = [body.directory, source.split('/').at(-1)].filter(Boolean).join('/');
++          if (entries.has(target) && body.destination_root === root.id) return { path: source, error: '目标已存在' };
++          if (body.move_files) entries.delete(source);
++          if (body.destination_root === root.id) entries.set(target, entry(target));
++          return { path: source, error: null };
++        });
++        return route.fulfill({ json: { items: results, index_errors: [] } });
++      }
++      return route.fulfill({ json: report(body.path || body.paths?.[0] || body.name) });
++    }
++    if (path.endsWith('/file') && request.method() === 'PUT') {
++      const target = url.searchParams.get('path') || '';
++      uploads.push({ path: target, content: request.postDataBuffer() });
++      if (hold) await hold;
++      if (target === failUpload) return route.fulfill({ json: report(target, '目标已存在，未覆盖原文件') });
++      entries.set(target, entry(target));
++      return route.fulfill({ json: report(target) });
++    }
++    if (path.endsWith('/download-ticket')) {
++      downloads.push(request.postDataJSON().paths);
++      return route.fulfill({ json: { id: '12345678-1234-4234-8234-123456789ab1' } });
++    }
++    return route.fulfill({ status: 404, json: { error: path } });
++  });
++  await page.goto('/');
++  await navigate(page, '资料库');
++  await page.getByRole('button', { name: '浏览目录 研究资料', exact: true }).click();
++  await expect(page.getByRole('button', { name: '打开目录 项目', exact: true })).toBeVisible();
++  return { entries, operations, uploads, downloads, fail: (path: string) => { failUpload = path; },
++    hold: () => { let release!: () => void; hold = new Promise<void>((resolve) => { release = () => { hold = null; resolve(); }; }); return release; } };
++}
++async function navigate(page: Page, name: string) {
++  const toggle = page.getByRole('button', { name: '打开导航' });
++  if (await toggle.isVisible()) await toggle.click();
++  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name, exact: true }).click();
++}
++function row(page: Page, path: string) { return page.locator('[data-file-path]').filter({ has: page.getByRole('checkbox', { name: '选择 ' + path.split('/').at(-1), exact: true }) }); }
++async function menu(page: Page, path?: string) {
++  await page.getByRole('button', { name: path ? '文件操作 ' + path.split('/').at(-1) : '当前目录操作', exact: true }).click();
++  return page.getByRole('menu', { name: '文件操作', exact: true });
++}
++async function shot(page: Page, info: TestInfo, name: string) {
++  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
++  await page.screenshot({ path: info.outputPath(name + '.png'), fullPage: true, animations: 'disabled' });
++}
++async function internalDrag(page: Page, source: string, destination: string, info?: TestInfo) {
++  const data = await page.evaluateHandle(() => new DataTransfer());
++  await row(page, source).dispatchEvent('dragstart', { dataTransfer: data });
++  const target = page.locator('[data-drop-directory]').filter({ has: page.getByRole('button', { name: '打开目录 ' + destination.split('/').at(-1), exact: true }) });
++  await target.dispatchEvent('dragover', { dataTransfer: data });
++  if (info) await shot(page, info, 'drag-target');
++  await target.dispatchEvent('drop', { dataTransfer: data });
++  await data.dispose();
++}
++
++test('file and directory menus preserve selection and support keyboard navigation', async ({ page }, info) => {
++  await setup(page);
++  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
++  await page.getByRole('checkbox', { name: '选择 预算.csv', exact: true }).check();
++  await row(page, '预算.csv').click({ button: 'right' });
++  const context = page.getByRole('menu');
++  await expect(context).toContainText('已选择 2 项');
++  await expect(context.getByRole('menuitem', { name: '移动到…', exact: true })).toBeVisible();
++  await expect(page.getByRole('checkbox', { name: '选择 方案.txt', exact: true })).toBeChecked();
++  await shot(page, info, 'multiple-selection-menu');
++  await page.keyboard.press('End');
++  await expect(context.getByRole('menuitem', { name: '永久删除', exact: true })).toBeFocused();
++  await page.keyboard.press('Escape');
++  await expect(context).toHaveCount(0);
++  await expect(row(page, '预算.csv')).toBeFocused();
++  await row(page, '方案.txt').focus();
++  await page.keyboard.press('Shift+F10');
++  await expect(context).toBeVisible();
++  await page.keyboard.press('Escape');
++  await menu(page, '项目');
++  for (const name of ['打开文件夹', '下载文件夹（ZIP）', '上传文件', '上传文件夹', '移动到…', '复制到…']) {
++    await expect(context.getByRole('menuitem', { name, exact: true })).toBeVisible();
++  }
++  await shot(page, info, 'folder-menu');
++});
++
++test('internal dragging moves multiple selected files into the highlighted folder', async ({ page }, info) => {
++  const state = await setup(page);
++  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
++  await page.getByRole('checkbox', { name: '选择 预算.csv', exact: true }).check();
++  await internalDrag(page, '方案.txt', '项目', info);
++  await expect.poll(() => state.operations.at(-1)).toMatchObject({ action: 'transfer', paths: ['方案.txt', '预算.csv'], directory: '项目', move_files: true });
++  await expect(page.getByRole('button', { name: '文件操作 方案.txt', exact: true })).toHaveCount(0);
++  await page.getByRole('button', { name: '打开目录 项目', exact: true }).click();
++  await expect(page.getByRole('button', { name: '文件操作 方案.txt', exact: true })).toBeVisible();
++  await shot(page, info, 'moved-files');
++});
++
++test('native pointer dragging moves a single file without opening it', async ({ page }, info) => {
++  test.skip(info.project.name === 'mobile', 'Touch devices use the file action menu.');
++  const state = await setup(page);
++  await row(page, '方案.txt').dragTo(row(page, '项目'));
++  await expect.poll(() => state.operations.at(-1)).toMatchObject({ action: 'transfer', paths: ['方案.txt'], directory: '项目' });
++});
++
++test('dragging rejects a folder itself and accepts the parent breadcrumb', async ({ page }, info) => {
++  const state = await setup(page);
++  await internalDrag(page, '项目', '项目');
++  await expect(page.getByRole('alert')).toContainText('不能将文件夹移动到自身');
++  expect(state.operations).toHaveLength(0);
++  await page.getByRole('button', { name: '打开目录 项目', exact: true }).click();
++  const data = await page.evaluateHandle(() => new DataTransfer());
++  await row(page, '项目/已存在.txt').dispatchEvent('dragstart', { dataTransfer: data });
++  const parent = page.getByRole('navigation', { name: '目录路径' }).getByRole('button', { name: '研究资料', exact: true });
++  await parent.dispatchEvent('dragover', { dataTransfer: data });
++  await shot(page, info, 'parent-drop-target');
++  await parent.dispatchEvent('drop', { dataTransfer: data });
++  await expect.poll(() => state.operations.at(-1)).toMatchObject({ paths: ['项目/已存在.txt'], directory: '', move_files: true });
++  await data.dispose();
++});
++
++test('external file drops preserve bytes and target the folder row', async ({ page }) => {
++  const state = await setup(page);
++  const data = await page.evaluateHandle(() => {
++    const data = new DataTransfer(); data.items.add(new File([new Uint8Array([0, 255, 32, 9])], '二进制.bin')); return data;
++  });
++  await row(page, '项目').dispatchEvent('drop', { dataTransfer: data });
++  await expect.poll(() => state.uploads.length).toBe(1);
++  expect(state.uploads[0]).toEqual({ path: '项目/二进制.bin', content: Buffer.from([0, 255, 32, 9]) });
++  await expect(page.getByRole('status').filter({ hasText: '上传完成' })).toBeVisible();
++  await data.dispose();
++});
++
++test('external directory drops read every batch and retain empty folders', async ({ page }) => {
++  const state = await setup(page);
++  await row(page, '项目').evaluate((node) => {
++    const file = (name: string) => ({ name, isFile: true, isDirectory: false, file: (callback: (value: File) => void) => callback(new File(['中文'], name)) });
++    const directory = (name: string, batches: unknown[][]) => ({ name, isFile: false, isDirectory: true, createReader: () => {
++      let current = 0; return { readEntries: (callback: (values: unknown[]) => void) => callback(batches[current++] || []) };
++    } });
++    const source = directory('资料包', [Array.from({ length: 100 }, (_, i) => file(i + '.txt')), [file('最后一项.txt'), directory('空目录', [])]]);
++    const transfer = { types: ['Files'], files: [], items: [{ kind: 'file', webkitGetAsEntry: () => source }] };
++    const event = new Event('drop', { bubbles: true, cancelable: true });
++    Object.defineProperty(event, 'dataTransfer', { value: transfer }); node.dispatchEvent(event);
++  });
++  await expect.poll(() => state.uploads.length, { timeout: 20000 }).toBe(101);
++  expect(state.uploads.some((file) => file.path === '项目/资料包/最后一项.txt')).toBe(true);
++  expect(state.operations).toContainEqual({ action: 'create', directory: '项目/资料包', name: '空目录', folder: true, exist_ok: true });
++  expect(state.operations.filter((item) => item.action === 'create' && item.name === '资料包')).toHaveLength(1);
++});
++
++test('context menu folder upload and new folder use the selected directory', async ({ page }, info) => {
++  const state = await setup(page);
++  const context = await menu(page, '项目');
++  const choosing = page.waitForEvent('filechooser');
++  await context.getByRole('menuitem', { name: '上传文件夹', exact: true }).click();
++  const folder = info.outputPath('上传资料');
++  await mkdir(join(folder, '子目录'), { recursive: true });
++  await writeFile(join(folder, '子目录', '说明.txt'), 'folder contents');
++  await (await choosing).setFiles(folder);
++  await expect.poll(() => state.uploads.at(-1)?.path).toBe('项目/上传资料/子目录/说明.txt');
++  await expect(page.getByRole('button', { name: '当前目录操作', exact: true })).toBeEnabled();
++  await menu(page, '项目');
++  await context.getByRole('menuitem', { name: '新建文件夹', exact: true }).click();
++  await expect(page.getByRole('dialog')).toContainText('创建位置：研究资料 / 项目');
++  await page.getByRole('textbox', { name: '文件名称' }).fill('设计文档');
++  await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
++  await expect.poll(() => state.operations.at(-1)).toMatchObject({ action: 'create', directory: '项目', name: '设计文档', folder: true });
++});
++
++test('upload can stop remaining work and retry without sending successful files again', async ({ page }, info) => {
++  const state = await setup(page);
++  const release = state.hold();
++  await page.getByLabel('选择上传文件', { exact: true }).setInputFiles(Array.from({ length: 7 }, (_, i) => ({ name: `数据${i}.txt`, mimeType: 'text/plain', buffer: Buffer.from('contents') })));
++  await expect.poll(() => state.uploads.length).toBe(3);
++  await shot(page, info, 'upload-progress');
++  await navigate(page, '搜索文件');
++  await expect(page.getByRole('heading', { name: '文件目录', exact: true })).toBeVisible();
++  await page.getByRole('button', { name: '停止剩余上传', exact: true }).click();
++  release();
++  const retry = page.getByRole('button', { name: '重试未完成的 4 项', exact: true });
++  await expect(retry).toBeVisible();
++  expect(state.uploads).toHaveLength(3);
++  await retry.click();
++  await expect.poll(() => state.uploads.length).toBe(7);
++  await expect(page.getByRole('button', { name: /重试未完成的/ })).toHaveCount(0);
++  expect(new Set(state.uploads.map((item) => item.path)).size).toBe(7);
++});
++
++test('upload conflicts remain visible and only failed files are retried', async ({ page }, info) => {
++  const state = await setup(page);
++  state.fail('冲突.txt');
++  await page.getByLabel('选择上传文件', { exact: true }).setInputFiles([
++    { name: '冲突.txt', mimeType: 'text/plain', buffer: Buffer.from('content') },
++    { name: '成功.txt', mimeType: 'text/plain', buffer: Buffer.from('content') },
++  ]);
++  await expect(page.getByRole('alert')).toContainText('目标已存在');
++  await shot(page, info, 'upload-conflict');
++  state.fail('');
++  await page.getByRole('button', { name: '重试未完成的 1 项', exact: true }).click();
++  await expect.poll(() => state.uploads.length).toBe(3);
++  expect(state.uploads.filter((item) => item.path === '成功.txt')).toHaveLength(1);
++});
++
++test('folder and current-directory ZIP downloads use authenticated download tickets', async ({ page }) => {
++  const state = await setup(page);
++  await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined }));
++  const context = await menu(page, '项目');
++  let downloading = page.waitForEvent('download');
++  await context.getByRole('menuitem', { name: '下载文件夹（ZIP）', exact: true }).click();
++  await (await downloading).path();
++  expect(state.downloads.at(-1)).toEqual(['项目']);
++  await expect(page.getByRole('button', { name: '当前目录操作', exact: true })).toBeEnabled();
++  await menu(page);
++  downloading = page.waitForEvent('download');
++  await context.getByRole('menuitem', { name: '下载当前文件夹（ZIP）', exact: true }).click();
++  await (await downloading).path();
++  expect(state.downloads.at(-1)).toEqual(['']);
++});
++
++test('context menu and keyboard clipboard operations support other libraries', async ({ page }) => {
++  const state = await setup(page);
++  const context = await menu(page, '方案.txt');
++  await context.getByRole('menuitem', { name: '移动到…', exact: true }).click();
++  const dialog = page.getByRole('dialog', { name: '移动到目录', exact: true });
++  await dialog.getByLabel('目标资料库', { exact: true }).selectOption('other');
++  await dialog.getByRole('button', { name: '确认', exact: true }).click();
++  await expect.poll(() => state.operations.at(-1)).toMatchObject({ paths: ['方案.txt'], destination_root: 'other', move_files: true });
++  await expect(dialog).toHaveCount(0);
++  await page.getByRole('checkbox', { name: '选择 预算.csv', exact: true }).check();
++  await row(page, '预算.csv').focus();
++  await page.keyboard.press('Control+x');
++  await expect(row(page, '预算.csv')).toHaveClass(/cut/);
++  await menu(page, '项目');
++  await context.getByRole('menuitem', { name: '粘贴到此文件夹', exact: true }).click();
++  await expect.poll(() => state.operations.at(-1)).toMatchObject({ paths: ['预算.csv'], directory: '项目', move_files: true });
++});
++
++for (const width of [320, 768, 1440]) {
++  test(`file menus remain within a ${width}px viewport in both themes`, async ({ page }, info) => {
++    await page.setViewportSize({ width, height: 900 });
++    await setup(page);
++    for (const theme of ['light', 'dark']) {
++      await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
++      await shot(page, info, `files-${width}-${theme}`);
++      await page.locator('.explorer-summary').dispatchEvent('contextmenu', { clientX: width - 2, clientY: 895 });
++      const context = page.getByRole('menu');
++      await expect(context).toBeVisible();
++      const box = await context.boundingBox();
++      expect(box!.x).toBeGreaterThanOrEqual(0);
++      expect(box!.y + box!.height).toBeLessThanOrEqual(900);
++      expect(box!.x + box!.width).toBeLessThanOrEqual(width);
++      await shot(page, info, `background-menu-${width}-${theme}`);
++      await page.keyboard.press('Escape');
++    }
++  });
++}
++
++test('external custom drag data cannot move a file without an active local drag', async ({ page }) => {
++  const state = await setup(page);
++  const data = await page.evaluateHandle((type) => { const data = new DataTransfer(); data.setData(type, 'forged'); return data; }, FILE_DRAG_TYPE);
++  await row(page, '项目').dispatchEvent('drop', { dataTransfer: data });
++  expect(state.operations).toHaveLength(0);
++  await data.dispose();
++});
+diff --git a/frontend/tests/ui.spec.ts b/frontend/tests/ui.spec.ts
+index 2baa256..d01bf25 100644
+--- a/frontend/tests/ui.spec.ts
++++ b/frontend/tests/ui.spec.ts
+@@ -1150,2 +1150,12 @@ test('directory conversations retain their scope in history and clear it only on
+ 
++async function fileAction(page: Page, label: string) {
++  const manager = page.getByRole('region', { name: '文件管理' });
++  const direct = manager.getByRole('button', { name: label, exact: true });
++  if (await direct.isVisible()) return direct.click();
++  const more = manager.getByRole('button', { name: '更多操作', exact: true });
++  if (await more.isVisible()) await more.click();
++  else await page.getByRole('button', { name: '当前目录操作', exact: true }).click();
++  await page.getByRole('menuitem', { name: label === '删除' ? '永久删除' : label, exact: true }).click();
++}
++
+ test('file management creates, renames, edits, transfers and confirms deletion', async ({ page }) => {
+@@ -1174,3 +1184,3 @@ test('file management creates, renames, edits, transfers and confirms deletion',
+   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+-  await page.getByRole('button', { name: '重命名', exact: true }).click();
++  await fileAction(page, '重命名');
+   await page.getByRole('textbox', { name: '文件名称' }).fill('更新方案.md');
+@@ -1180,3 +1190,3 @@ test('file management creates, renames, edits, transfers and confirms deletion',
+   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+-  await page.getByRole('button', { name: '编辑文本', exact: true }).click();
++  await fileAction(page, '编辑文本');
+   await expect(page.getByRole('textbox', { name: '原始文件内容' })).toHaveValue('原始文本');
+@@ -1187,3 +1197,3 @@ test('file management creates, renames, edits, transfers and confirms deletion',
+   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+-  await page.getByRole('button', { name: '剪切', exact: true }).click();
++  await fileAction(page, '剪切');
+   await page.getByRole('button', { name: '打开目录 子目录', exact: true }).click();
+@@ -1193,3 +1203,3 @@ test('file management creates, renames, edits, transfers and confirms deletion',
+   await page.getByRole('checkbox', { name: '选择 详细说明.txt', exact: true }).check();
+-  await page.getByRole('button', { name: '删除', exact: true }).click();
++  await fileAction(page, '删除');
+   await expect(page.getByRole('dialog', { name: '永久删除' })).toBeVisible();
+@@ -1198,3 +1208,3 @@ test('file management creates, renames, edits, transfers and confirms deletion',
+   expect(requests.at(-1)?.action).toBe('transfer');
+-  await page.getByRole('button', { name: '删除', exact: true }).click();
++  await fileAction(page, '删除');
+   await page.getByRole('button', { name: '确认永久删除', exact: true }).click();
+@@ -1240,3 +1250,3 @@ test('file manager handles cross-library selection, directory upload, replacemen
+     await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+-    await manager.getByRole('button', { name: label, exact: true }).click();
++    await fileAction(page, label);
+     const dialog = page.getByRole('dialog');
+@@ -1251,3 +1261,3 @@ test('file manager handles cross-library selection, directory upload, replacemen
+   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+-  await manager.getByRole('button', { name: '替换文件', exact: true }).click();
++  await fileAction(page, '替换文件');
+   await page.getByRole('dialog').locator('input[type=file]').setInputFiles({
+@@ -1310,3 +1320,3 @@ test('recycle bin, links and file properties can be managed from the directory p
+   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+-  await manager.getByRole('button', { name: '属性与权限', exact: true }).click();
++  await fileAction(page, '属性与权限');
+   const properties = page.getByRole('dialog', { name: '文件属性与权限' });
+@@ -1324,3 +1334,3 @@ test('recycle bin, links and file properties can be managed from the directory p
+   await properties.getByRole('button', { name: '关闭', exact: true }).last().click();
+-  await manager.getByRole('button', { name: '创建链接', exact: true }).click();
++  await fileAction(page, '创建链接');
+   const link = page.getByRole('dialog', { name: '创建链接' });
+@@ -1333,3 +1343,3 @@ test('recycle bin, links and file properties can be managed from the directory p
+   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
+-  await manager.getByRole('button', { name: '移入回收站', exact: true }).click();
++  await fileAction(page, '移入回收站');
+   await page.getByRole('button', { name: '确认移入回收站', exact: true }).click();
+@@ -1358,3 +1368,3 @@ test('file manager supports batch renaming and server-side ZIP operations', asyn
+   await manager.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
+-  await manager.getByRole('button', { name: '批量重命名', exact: true }).click();
++  await fileAction(page, '批量重命名');
+   const rename = page.getByRole('dialog', { name: '批量重命名' });
+@@ -1370,3 +1380,3 @@ test('file manager supports batch renaming and server-side ZIP operations', asyn
+   await manager.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
+-  await manager.getByRole('button', { name: '压缩为 ZIP', exact: true }).click();
++  await fileAction(page, '压缩为 ZIP');
+   const compress = page.getByRole('dialog', { name: '压缩为 ZIP' });
