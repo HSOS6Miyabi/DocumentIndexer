@@ -3,8 +3,7 @@ on:
   push:
     branches: [work/pdf-page-index-check]
     paths: [.github/workflows/public-caption-check.yml]
-permissions:
-  contents: read
+permissions: {contents: read}
 jobs:
   captions:
     runs-on: ubuntu-24.04
@@ -15,38 +14,40 @@ jobs:
       - run: |
           pip install --quiet playwright pillow scikit-image==0.25.2 huggingface_hub
           python -m playwright install --with-deps chromium
-      - name: Describe public test photographs via the community demonstration
+      - name: Submit public photographs
         run: |
           mkdir results
           python -u - <<'PY'
           from pathlib import Path
-          from PIL import Image, ImageOps
+          from PIL import Image,ImageOps
           from skimage import data
           from playwright.sync_api import sync_playwright
           from huggingface_hub import HfApi
-          import re,json,time,hashlib
-          out=Path('results'); sid='nielsr/free-qwen-3.8-max'; host=HfApi().space_info(sid).host
+          import re,json,time,hashlib,traceback
+          out=Path('results');sid='nielsr/free-qwen-3.8-max';host=HfApi().space_info(sid).host
           canvas=Image.new('RGB',(1152,320),'white')
-          for i,im in enumerate([data.coffee(),data.rocket(),data.chelsea()]):
-              block=ImageOps.contain(Image.fromarray(im),(376,312));canvas.paste(block,(i*384+(384-block.width)//2,(320-block.height)//2))
-          p=out/'sample.jpg';canvas.save(p,quality=95)
-          prompt='请按从左到右的顺序，分别用一句中文描述三幅照片中最显著的物体。每幅一行，用序号标明。'
+          for i,pixels in enumerate([data.coffee(),data.rocket(),data.chelsea()]):
+              tile=ImageOps.contain(Image.fromarray(pixels),(376,312));canvas.paste(tile,(i*384+(384-tile.width)//2,(320-tile.height)//2))
+          path=out/'sample.jpg';canvas.save(path,quality=95)
+          prompt='请按从左到右的顺序，分别用一句中文描述三幅照片中最显著的物体。请仅输出三行，以 A:、B:、C: 开头。'
           with sync_playwright() as pw:
-              browser=pw.chromium.launch();page=browser.new_page(viewport={'width':1400,'height':1000});page.set_default_timeout(30000)
+              browser=pw.chromium.launch();page=browser.new_page(viewport={'width':1400,'height':1000});page.set_default_timeout(40000)
               try:
-                  page.goto(host,wait_until='domcontentloaded');tab=page.locator('#chat-shell');box=tab.get_by_placeholder('Message Qwen 3.8 Max…');box.wait_for()
-                  tab.get_by_text('Generation settings',exact=True).click();tab.get_by_role('checkbox',name='Thinking mode').uncheck();tab.locator('input[type=file]').first.set_input_files(str(p));tab.get_by_text('sample.jpg',exact=False).first.wait_for(timeout=20000)
-                  box.fill(prompt);box.press('Enter');end=time.monotonic()+170
+                  page.goto(host,wait_until='domcontentloaded');shell=page.locator('#chat-shell');box=shell.locator('textarea[placeholder]').first; box.wait_for();page.wait_for_timeout(1500)
+                  print('Uploading');file_input=shell.locator('input[type=file]').first
+                  with page.expect_response(lambda r: r.request.method=='POST' and '/upload' in r.url and r.status==200): file_input.set_input_files(str(path))
+                  page.wait_for_timeout(1200);print('Photo selected');box.fill(prompt);shell.get_by_role('button',name='Send',exact=True).click();print('Submitted');end=time.monotonic()+160
                   while time.monotonic()<end:
-                      text=tab.inner_text(); terms=[re.search(r'咖啡|杯子',text),re.search(r'火箭|航天',text),re.search(r'猫',text)]
-                      if all(terms) and terms[0].start()<terms[1].start()<terms[2].start():break
-                      if re.search(r'(insufficient balance|quota exceeded|invalid api key|Qwen could not|needs to finish setup|tokens are exhausted|Incorrect API key)',text,re.I):raise RuntimeError('The hosted service did not return a caption')
+                      text=shell.inner_text();lines=re.findall(r'(?m)^\s*([ABC])\s*[:：]\s*([^\n]+)',text);matches=dict(lines)
+                      if all(key in matches and re.search(term,matches[key]) for key,term in [('A','咖啡|杯'),('B','火箭|航天'),('C','猫')]):break
+                      if re.search(r'(insufficient balance|quota exceeded|invalid api key|could not complete|needs to finish setup|tokens are exhausted|insufficient_quota|does not have access|reached the demo limit)',text,re.I):raise RuntimeError('Hosted service unavailable')
                       time.sleep(1)
-                  else: raise RuntimeError('No complete ordered description returned')
-                  time.sleep(2);text=tab.inner_text();pos=text.rfind(prompt);answer=text[pos+len(prompt):].split('Try a visual challenge')[0].strip() if pos!=-1 else text
-                  print(answer[:900]);(out/'hosted-captions.json').write_text(json.dumps({'service':sid,'model':'qwen3.8-max','public_ui':host,'prompt':prompt,'subjects':['coffee','rocket','cat'],'ordered_subjects':True,'response_text':answer,'sample_sha256':hashlib.sha256(p.read_bytes()).hexdigest()},ensure_ascii=False,indent=2))
+                  else:raise RuntimeError('No complete caption returned')
+                  page.wait_for_timeout(2000);captions=dict(re.findall(r'(?m)^\s*([ABC])\s*[:：]\s*([^\n]+)',shell.inner_text()));(out/'hosted-captions.json').write_text(json.dumps({'service':sid,'model':'qwen3.8-max','public_ui':host,'prompt':prompt,'ordered_subjects':['coffee','rocket','cat'],'answers':captions,'sample_sha256':hashlib.sha256(path.read_bytes()).hexdigest()},ensure_ascii=False,indent=2))
+              except Exception:
+                  (out/'diagnostic.txt').write_text(traceback.format_exc());raise
               finally:
-                  page.screenshot(path=out/'interface.png');(out/'visible-text.txt').write_text(page.locator('body').inner_text()[:8000]);browser.close()
+                  page.screenshot(path=out/'interface.png');(out/'visible-text.txt').write_text(page.locator('body').inner_text()[:10000]);browser.close()
           PY
       - uses: actions/upload-artifact@v4
         if: always()
