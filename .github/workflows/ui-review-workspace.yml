@@ -1,18 +1,61 @@
-name: UI review workspace
+name: File management review
 on:
   push:
     branches: [audit/ui-review-20261201]
+    paths: [.github/file-manager.patch]
 permissions:
   contents: read
 concurrency:
-  group: ui-review
+  group: file-management-review
   cancel-in-progress: true
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.candidate.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Prepare candidate source
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=7e8c922688a2d4c6d06d84e074b15cafcbed0952
+          test "$(git rev-parse origin/main)" = "$base"
+          git apply --check .github/file-manager.patch
+          git apply .github/file-manager.patch
+          cargo fmt --all
+          git add Cargo.lock backend frontend README.md docs
+          git rm --cached .github/workflows/ui-review-workspace.yml .github/file-manager.patch
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          tree=$(git write-tree)
+          commit=$(printf 'Add file manager drag and drop, context menus and transfer queues\n' | git commit-tree "$tree" -p "$base")
+          git push origin "$commit:refs/heads/audit/file-manager-candidate-${GITHUB_RUN_ID}"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$commit" > candidate-commit.txt
+          git archive --format=tar.gz -o candidate-source.tar.gz "$commit"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: file-manager-source
+          path: |
+            candidate-source.tar.gz
+            candidate-commit.txt
+          retention-days: 7
   browser:
+    needs: prepare
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -23,15 +66,33 @@ jobs:
         working-directory: frontend
       - run: npx playwright install --with-deps chromium
         working-directory: frontend
-      - run: npm run build
+      - run: npm run build && npm test
         working-directory: frontend
-      - run: npm run test:e2e -- tests/review.spec.ts --retries=0 --workers=4
+      - run: npm run test:e2e -- --retries=0 --workers=4
         working-directory: frontend
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ui-review-results
+          name: file-manager-browser-results
           path: |
             frontend/test-results/
             frontend/playwright-report/
           retention-days: 7
+  rust:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends acl
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
