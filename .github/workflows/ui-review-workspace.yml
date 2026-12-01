@@ -3,7 +3,7 @@ on:
   push:
     branches: [audit/ui-review-20261201]
     paths:
-      - .github/file-manager.patch
+      - .github/file-manager-final.patch
       - .github/workflows/ui-review-workspace.yml
 permissions:
   contents: read
@@ -30,17 +30,18 @@ jobs:
         run: |
           set -euo pipefail
           base=7e8c922688a2d4c6d06d84e074b15cafcbed0952
+          parent=3472346eeceae3e50b72e79c790010fde87b0641
           test "$(git rev-parse origin/main)" = "$base"
           sed -i 's/^+diff --git /diff --git /' .github/file-manager.patch
-          git apply --check .github/file-manager*.patch
-          git apply .github/file-manager*.patch
+          git apply .github/file-manager-01.patch .github/file-manager-02.patch .github/file-manager-04.patch .github/file-manager.patch
+          git apply .github/file-manager-final.patch
           cargo fmt --all
           git add Cargo.lock backend frontend README.md docs
           git rm --cached .github/workflows/ui-review-workspace.yml .github/file-manager*.patch
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           tree=$(git write-tree)
-          commit=$(printf 'Add file manager drag and drop, context menus and transfer queues\n' | git commit-tree "$tree" -p "$base")
+          commit=$(printf 'Refine positional menus and responsive preview controls\n' | git commit-tree "$tree" -p "$parent")
           git push origin "$commit:refs/heads/audit/file-manager-candidate-${GITHUB_RUN_ID}"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$commit" > candidate-commit.txt
@@ -67,8 +68,11 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
         working-directory: frontend
-      - run: npx playwright install --with-deps chromium
+      - name: Install browser and fonts
         working-directory: frontend
+        run: |
+          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+          npx playwright install --with-deps chromium
       - run: npm run build && npm test
         working-directory: frontend
       - run: npm run test:e2e -- --retries=0 --workers=4
