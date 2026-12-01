@@ -19,9 +19,11 @@ try {
         sessionStorage.setItem('document-indexer-token', token);
       }, { token: process.env.DOCUMENT_INDEXER_TEST_TOKEN });
       await page.goto(url);
-      await page.getByRole('navigation').getByRole('button', { name: '搜索文件', exact: true }).click();
+      const navigationButton = page.getByRole('button', { name: '打开导航', exact: true });
+      if (await navigationButton.isVisible()) await navigationButton.click();
       const themeButton = page.getByRole('button', { name: theme === 'dark' ? '切换深色模式' : '切换浅色模式', exact: true });
       if (await themeButton.isVisible()) await themeButton.click();
+      await page.getByRole('navigation').getByRole('button', { name: '搜索文件', exact: true }).click();
       await page.getByRole('button', { name: '向量检索', exact: true }).click();
       await page.getByRole('textbox', { name: '搜索内容', exact: true }).fill('一只猫');
       await page.getByRole('textbox', { name: '文件类型筛选', exact: true }).fill('png');
