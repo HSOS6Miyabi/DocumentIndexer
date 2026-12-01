@@ -1,0 +1,65 @@
+name: Native Ollama chart retrieval
+on:
+  push:
+    branches: [work/pdf-page-index-check]
+    paths: [.github/workflows/ollama-chart-retrieval.yml]
+permissions: {contents: read, actions: read}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Prepare the application and models
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          mkdir -p app results samples
+          (cd app; gh run download 46733270741 --repo "$GITHUB_REPOSITORY" -n document-indexer-linux-x64-package; tar -xzf *.tar.gz)
+          pip -q install pillow
+          docker run -d --name ollama -p 127.0.0.1:11434:11434 -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_MAX_LOADED_MODELS=1 ollama/ollama:0.11.10
+          for i in {1..30}; do curl -fsS http://127.0.0.1:11434/api/version && break; sleep 2; done
+          docker exec ollama ollama pull qwen2.5vl:3b
+          docker exec ollama ollama pull qwen3-embedding:0.6b
+          curl -fsS http://127.0.0.1:11434/api/tags > results/models.json
+      - name: Read the chart descriptions and score Chinese queries
+        run: |
+          python -u - <<'PY'
+          from PIL import Image,ImageDraw,ImageFont
+          from pathlib import Path
+          import json,os,re,secrets,subprocess,time,hashlib
+          from urllib.request import Request,urlopen
+          out=Path('results');lib=Path('samples').resolve();q=[('按年份持续上升的销售额曲线','sample-02.png'),('按年份持续下降的销售额曲线','sample-01.png')]
+          for idx,values in enumerate([(90,55,25),(25,55,90)],1):
+              im=Image.new('RGB',(624,420),'white');draw=ImageDraw.Draw(im);f=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',23);draw.text((120,12),'Annual sales (million USD)',font=f,fill='#111111');draw.line([(85,70),(85,330),(565,330)],fill='#111111',width=3);px=[116,315,515];pts=[(x,325-int(v*2.55)) for x,v in zip(px,values)];draw.line(pts,fill='#19418b',width=6)
+              for i,(xy,val) in enumerate(zip(pts,values)):
+                  x,y=xy;draw.ellipse((x-6,y-6,x+6,y+6),fill='#19418b');draw.text((x-14,y-32),str(val),font=f,fill='#111111');draw.text((x-29,344),str(2023+i),font=f,fill='#111111')
+              im.save(lib/f'sample-{idx:02}.png')
+          key=secrets.token_hex(24);log=Path('app.log').open('w');exe=Path('app/document-indexer').resolve();proc=subprocess.Popen([exe,'serve','--listen','127.0.0.1:0','--data-dir','state'],env={**os.environ,'DOCUMENT_INDEXER_TOKEN':key,'RUST_LOG':'document_indexer=info'},stdout=log,stderr=log)
+          try:
+              for _ in range(120):
+                  url=re.search(r'http://127\.0\.0\.1:\d+',Path('app.log').read_text());
+                  if url:break
+                  time.sleep(.1)
+              assert url
+              def api(p,v=None,method=None):
+                  with urlopen(Request(url[0]+'/api'+p,data=json.dumps(v).encode() if v is not None else None,method=method,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'}),timeout=240) as r:
+                      b=r.read();return json.loads(b) if b else None
+              cfg=api('/config');cfg['models']=[dict(id=id,name=id,kind=kind,model=model,endpoint='http://127.0.0.1:11434'+path,protocol=proto,api_key='',headers={},timeout_secs=240,parameters=params) for id,kind,model,path,proto,params in [('chart','llm','qwen2.5vl:3b','/api/chat','ollama',{'options':{'temperature':0,'num_predict':240,'num_ctx':4096,'seed':931}}),('embedding','embedding','qwen3-embedding:0.6b','/v1/embeddings','openai_embeddings',{})]];cfg['indexing']['vision']['model_id']='chart';cfg['rag']['embedding_model_id']='embedding';cfg['indexing']['watch_enabled']=False;api('/config',cfg,'PUT');api('/roots',{'name':'Charts','path':str(lib),'watch':False});st={}
+              for _ in range(420):
+                  st=api('/status');
+                  if st['documents']==2 and st['embedded_chunks']>=2 and not st['indexing'] and not st['embedding_pending']:break
+                  time.sleep(1)
+              assert st['embedded_chunks']>=2,st
+              report={'models':json.loads((out/'models.json').read_text()),'version':st['version'],'binary_sha256':hashlib.sha256(exe.read_bytes()).hexdigest(),'samples':{},'queries':[]};
+              for term,expected in q:
+                  for mode in ('vector','hybrid'):
+                      hits=api('/search',{'query':term,'mode':mode,'top_k':2})['results'];assert hits and all(h.get('visual_source') for h in hits);report['queries'].append({'query':term,'mode':mode,'expected':expected,'ranked':[h['title'] for h in hits],'top1_correct':hits[0]['title']==expected});
+                      for h in hits:report['samples'][h['title']]=h['text']
+              report['top1_correct']=sum(t['top1_correct'] for t in report['queries']);report['observed_queries']=len(report['queries']);(out/'ollama-charts.json').write_text(json.dumps(report,ensure_ascii=False,indent=2));print(report['top1_correct'],report['observed_queries']);
+              for p in lib.glob('*.png'):(out/p.name).write_bytes(p.read_bytes())
+          finally:proc.terminate();proc.wait(timeout=10);log.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: chart-results, path: results/}
