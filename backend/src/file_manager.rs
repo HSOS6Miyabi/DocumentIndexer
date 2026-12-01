@@ -1568,7 +1568,16 @@ pub(crate) async fn download(
 ) -> ApiResult<Response> {
     let (file, temporary, name, length) = blocking(move || {
         state.engine.with_file_operation(|| {
-            let path = selected(&state.engine, &id, &request.path)?;
+            let path = if request.path.is_empty() {
+                let root = directory(&state.engine, &id, "")?;
+                ensure!(
+                    !contains_path(&root, state.engine.data_directory())?,
+                    "不能下载包含应用数据的目录"
+                );
+                root
+            } else {
+                selected(&state.engine, &id, &request.path)?
+            };
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
