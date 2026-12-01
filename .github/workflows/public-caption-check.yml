@@ -1,0 +1,50 @@
+name: Public reference image descriptions
+on:
+  push:
+    branches: [work/pdf-page-index-check]
+    paths: [.github/workflows/public-caption-check.yml]
+permissions:
+  contents: read
+jobs:
+  captions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet gradio_client==1.10.4 scikit-image==0.25.2 pillow
+      - name: Describe three public images using the Qwen demonstration service
+        run: |
+          mkdir results
+          python -u - <<'PY'
+          from pathlib import Path
+          from PIL import Image
+          from skimage import data
+          from gradio_client import Client, handle_file
+          import hashlib, json, time
+          sid='Qwen/Qwen3-VL-235B-A22B-Instruct-Demo'
+          prompt='请用一句中文描述图中最显著的主体和场景。只描述可见内容。'
+          result={'service':sid,'prompt':prompt,'samples':[]}
+          for i,(pixels,keywords) in enumerate([(data.chelsea(),['猫']),(data.coffee(),['咖啡','杯']),(data.rocket(),['火箭','航天'])],1):
+              p=Path(f'results/sample-{i:02}.jpg'); Image.fromarray(pixels).save(p,quality=92)
+              client=Client(sid,download_files=False,verbose=False)
+              schema=client.view_api(return_format='dict',print_info=False)
+              names=schema['named_endpoints']
+              assert all(name in names for name in ['/add_file','/add_text','/predict']), 'The service does not expose the necessary public API'
+              client.predict([],handle_file(str(p)),api_name='/add_file')
+              client.predict([],prompt,api_name='/add_text')
+              history=client.submit([[prompt,None]],api_name='/predict').result(timeout=120)
+              caption=history[-1][1]
+              assert isinstance(caption,str) and caption.strip(),history
+              sample={'sample':p.name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'description':caption,'subject_recognized':any(k in caption for k in keywords)}
+              result['samples'].append(sample);print(sample)
+              Path('results/hosted-captions.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+              time.sleep(2)
+          assert all(s['subject_recognized'] for s in result['samples'])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hosted-caption-samples
+          path: results/
