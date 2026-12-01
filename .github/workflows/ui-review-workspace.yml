@@ -2,7 +2,9 @@ name: File management review
 on:
   push:
     branches: [audit/ui-review-20261201]
-    paths: [.github/file-manager.patch]
+    paths:
+      - .github/file-manager.patch
+      - .github/workflows/ui-review-workspace.yml
 permissions:
   contents: read
 concurrency:
@@ -29,6 +31,7 @@ jobs:
           set -euo pipefail
           base=7e8c922688a2d4c6d06d84e074b15cafcbed0952
           test "$(git rev-parse origin/main)" = "$base"
+          sed -i 's/^+diff --git /diff --git /' .github/file-manager.patch
           git apply --check .github/file-manager*.patch
           git apply .github/file-manager*.patch
           cargo fmt --all
