@@ -281,7 +281,7 @@ class Application:
             content = response.read()
             return content if raw else (json.loads(content) if content else None)
 
-    def ready(self, documents=None):
+    def ready(self, documents=None, allowed_errors=()):
         deadline = time.monotonic() + 900
         stable = 0
         while time.monotonic() < deadline:
@@ -290,7 +290,8 @@ class Application:
             done = idle and status['embedding_pending'] == 0 and (documents is None or status['documents'] == documents)
             stable = stable + 1 if done else 0
             if stable >= 3:
-                check(not status['last_error'], str(status['last_error']))
+                error = status['last_error']
+                check(not error or error in allowed_errors, str(error))
                 return status
             time.sleep(1)
         raise TimeoutError(f'Indexing did not complete: {status}; jobs={self.request("/jobs")}')
@@ -393,10 +394,19 @@ def main():
                 report['checks'].append('semantic index persists across restart without repeated vision requests')
                 config['indexing']['vision']['model_id'] = None
                 application.request('/config', config, 'PUT')
-                application.ready()
-                result = application.request('/search', {'query': QUERIES['01'], 'mode': 'vector', 'extensions': ['png'], 'top_k': 10})
-                check(not result['results'], 'Disabled visual indexing left stale image results')
-                report['checks'].append('disabling visual indexing removes image semantic results')
+                # Image-only PDFs have no extractable text when both OCR and vision are disabled.
+                expected_errors = {str(folder / f'sample-{subject}.pdf') + ': 未提取到文本' for subject in QUERIES}
+                application.ready(allowed_errors=expected_errors)
+                for extension in FORMATS:
+                    result = application.request('/search', {'query': QUERIES['01'], 'mode': 'vector', 'extensions': [extension], 'top_k': 100})
+                    check(not any(hit.get('visual_source') for hit in result['results']),
+                          f'Disabled visual indexing left stale visual results: {extension}')
+                    if extension in ('png', 'jpg', 'webp', 'gif', 'pdf'):
+                        check(not result['results'], f'Image-only content remains indexed: {extension}')
+                result = application.request('/search', {'query': 'Visual sample', 'mode': 'keyword', 'extensions': ['docx'], 'top_k': 10})
+                check({hit['title'] for hit in result['results']} == {f'sample-{subject}.docx' for subject in QUERIES},
+                      'Disabling vision removed native document text')
+                report['checks'].append('disabling vision removes visual results in all ten formats and preserves native text')
                 report['ok'] = True
             finally:
                 application.stop()
