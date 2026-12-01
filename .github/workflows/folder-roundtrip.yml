@@ -1,0 +1,69 @@
+name: Native folder transfer verification
+on:
+  push:
+    branches: [work/pdf-page-index-check]
+    paths: [.github/workflows/folder-roundtrip.yml]
+permissions: {contents: read, actions: read}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          pip -q install playwright==1.56.0
+          python -m playwright install --with-deps chromium
+      - name: Download the tested application
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          mkdir -p app results
+          cd app
+          for i in {1..35}; do
+            if gh run download 46730889559 --repo "$GITHUB_REPOSITORY" --name document-indexer-linux-x64-package; then break; fi
+            sleep 15
+          done
+          tar -xzf *.tar.gz
+          ./document-indexer --version | grep -F '0.1.14'
+      - name: Run file transfers through Chromium
+        run: |
+          python -u - <<'PY'
+          import json,time,os,re,secrets,subprocess,hashlib,tempfile,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from playwright.sync_api import sync_playwright,expect
+          out=Path('results'); binary=Path('app/document-indexer').resolve();sha=lambda b:hashlib.sha256(b).hexdigest(); token=secrets.token_hex(24)
+          with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
+              tmp=Path(d);root=tmp/'资料库';dest=root/'收件';dest.mkdir(parents=True);picked=tmp/'选择上传';(picked/'二级').mkdir(parents=True);(picked/'二级/说明.txt').write_text('原始文本');drop=tmp/'外部目录';(drop/'空文件夹').mkdir(parents=True);(drop/'内层').mkdir();hashes={}
+              for i in range(107):
+                  p=drop/('内层' if i==106 else '')/f'材料{i:03}.bin';p.write_bytes(hashlib.sha256(str(i).encode()).digest()+bytes([0,255,i]));hashes[p.relative_to(drop).as_posix()]=sha(p.read_bytes())
+              for n in '甲乙':(root/f'移动{n}.txt').write_text(n)
+              log=(tmp/'server.log').open('w');svc=subprocess.Popen([binary,'serve','--listen','127.0.0.1:0','--data-dir',str(tmp/'index')],env={**os.environ,'DOCUMENT_INDEXER_TOKEN':token,'RUST_LOG':'document_indexer=info'},stdout=log,stderr=log);browser=pw.chromium.launch();page=browser.new_page(viewport={'width':1440,'height':960},locale='zh-CN');errors=[];page.on('pageerror',lambda e: errors.append(str(e)));page.set_default_timeout(18000)
+              try:
+                  for _ in range(100):
+                      url=re.search(r'http://127\.0\.0\.1:\d+', (tmp/'server.log').read_text());
+                      if url:break
+                      time.sleep(.1)
+                  assert url;url=url[0];request=Request(url+'/api/roots',data=json.dumps({'name':'验证资料','path':str(root),'watch':False}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'});json.load(urlopen(request));page.add_init_script('sessionStorage.setItem("document-indexer-token",'+json.dumps(token)+');Object.defineProperty(window,"showSaveFilePicker",{value:undefined})');page.goto(url)
+                  btn=lambda n:page.get_by_role('button',name=n,exact=True);box=lambda n:page.get_by_role('checkbox',name='选择 '+n,exact=True);row=lambda n:page.locator('[data-file-path]').filter(has=box(n));menu=lambda n:page.get_by_role('menuitem',name=n,exact=True)
+                  page.get_by_role('navigation').get_by_role('button',name='资料库',exact=True).click();btn('浏览目录 验证资料').click();row('收件').click(button='right');page.screenshot(path=out/'folder-menu.png')
+                  with page.expect_file_chooser() as fc:menu('上传文件夹').click()
+                  fc.value.set_files(str(picked));expect(page.get_by_text(re.compile('上传完成：'))).to_be_visible();assert (dest/'选择上传/二级/说明.txt').read_text()=='原始文本'
+                  cd=page.context.new_cdp_session(page);target=row('收件');target.scroll_into_view_if_needed()
+                  for kind in ('dragEnter','dragOver','drop'):
+                      b=target.bounding_box();cd.send('Input.dispatchDragEvent',{'type':kind,'x':b['x']+b['width']/2,'y':b['y']+b['height']/2,'data':{'items':[],'files':[str(drop)],'dragOperationsMask':1}});page.wait_for_timeout(80)
+                  expect(page.get_by_text(re.compile('上传完成：110 项成功'))).to_be_visible(timeout=60000);assert all(sha((dest/drop.name/k).read_bytes())==v for k,v in hashes.items());assert (dest/drop.name/'空文件夹').is_dir() and not (root/drop.name).exists();page.screenshot(path=out/'directory-upload.png')
+                  for n in '甲乙':box('移动'+n+'.txt').check()
+                  row('移动甲.txt').drag_to(target);expect(row('移动甲.txt')).to_have_count(0);assert all((dest/f'移动{n}.txt').read_text()==n and not(root/f'移动{n}.txt').exists() for n in '甲乙');target.click(button='right')
+                  with page.expect_download() as dl:menu('下载文件夹（ZIP）').click()
+                  archive=dl.value;assert archive.suggested_filename=='收件.zip';raw=archive.path();
+                  with zipfile.ZipFile(raw) as z:
+                      assert not z.testzip();assert all(sha(z.read('收件/外部目录/'+k))==v for k,v in hashes.items());assert '收件/外部目录/空文件夹/' in z.namelist() and z.read('收件/选择上传/二级/说明.txt').decode()=='原始文本';assert all(z.read(f'收件/移动{n}.txt').decode()==n for n in '甲乙');count=sum(not i.is_dir() for i in z.infolist());assert count==110
+                  page.set_viewport_size({'width':390,'height':844});btn('打开目录 收件').click();expect(box('移动乙.txt')).to_be_visible();page.screenshot(path=out/'mobile-folder.png');assert not errors and page.evaluate('document.documentElement.scrollWidth<=innerWidth');(out/'file-roundtrip.json').write_text(json.dumps({'version':'0.1.14','passed':True,'browser':browser.version,'executable_sha256':sha(binary.read_bytes()),'directory_drop_files':107,'empty_directory_preserved':True,'picked_folder':True,'multiselect_move':2,'zip_files':count,'sha256_files_verified':107,'browser_errors':errors,'mobile_horizontal_overflow':False},indent=2))
+              finally:
+                  if not (out/'file-roundtrip.json').exists():page.screenshot(path=out/'state.png');(out/'state.txt').write_text(page.locator('body').inner_text())
+                  browser.close();svc.terminate();svc.wait(timeout=10);log.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: folder-roundtrip, path: results/}
