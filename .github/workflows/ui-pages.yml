@@ -1,0 +1,47 @@
+name: Additional interface pages
+on:
+  push:
+    branches: [audit/ui-review-20261201]
+    paths: [.github/workflows/ui-pages.yml]
+permissions:
+  contents: read
+jobs:
+  screenshots:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 670bf40ceed3816ed0fe7546010a419bea9f6dad
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: |
+          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+          npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Capture additional pages
+        working-directory: frontend
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('tests/ui.spec.ts')
+          s=p.read_text()
+          s=s.replace("  await expect(page.locator('.code-block pre')).toContainText('--server-url');", "  await expect(page.locator('.code-block pre')).toContainText('--server-url');\n  await page.screenshot({animations:'disabled', path:info.outputPath('mcp-dark.png'), fullPage:true});")
+          s=s.replace("  const state = await directorySetup(page);\n  await navigate(page, '资料库');", "  const state = await directorySetup(page);\n  await navigate(page, '资料库');\n  await page.screenshot({animations:'disabled', path:info.outputPath('libraries.png'), fullPage:true});")
+          p.write_text(s)
+          PY
+          npx playwright test ui.spec.ts --grep 'dark theme|library directories' --retries=0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: additional-interface-pages
+          path: |
+            frontend/test-results/
+            frontend/playwright-report/
+          retention-days: 7
