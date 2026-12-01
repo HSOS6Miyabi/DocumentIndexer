@@ -579,16 +579,16 @@ export default function SettingsView({
                   />
                 </Field>
               </div>
-              <div className="setting-row">
+              <div className="setting-row vision-test-controls">
                 <div>
                   <strong>视觉模型测试</strong>
                   <p>使用内置测试图片确认模型能接收图片并生成描述，不会发送资料库中的文件。</p>
-                  {visionResult && <p className="vision-test-result" role="status">{visionResult}</p>}
                 </div>
                 <Button variant="secondary" disabled={!draft.indexing.vision?.model_id || visionTesting || saving} onClick={testVision}>
                   {visionTesting ? '正在测试…' : '测试视觉模型'}
                 </Button>
               </div>
+              {visionResult && <div className="vision-test-result" role="region" aria-label="视觉模型测试结果" aria-live="polite" tabIndex={0}>{visionResult}</div>}
               <p>启用后，图片将发送到所选模型的接口。使用本地视觉模型可在服务器本地分析。PDF 需要安装 Poppler；保存后重新检查资料库。</p>
             </section>
             <section className="settings-section">

@@ -1148,6 +1148,16 @@ test('directory conversations retain their scope in history and clear it only on
 });
 
 
+async function fileAction(page: Page, label: string) {
+  const manager = page.getByRole('region', { name: '文件管理' });
+  const direct = manager.getByRole('button', { name: label, exact: true });
+  if (await direct.isVisible()) return direct.click();
+  const more = manager.getByRole('button', { name: '更多操作', exact: true });
+  if (await more.isVisible() && await more.isEnabled()) await more.click();
+  else await page.getByRole('button', { name: '当前目录操作', exact: true }).click();
+  await page.getByRole('menuitem', { name: label === '删除' ? '永久删除' : label, exact: true }).click();
+}
+
 test('file management creates, renames, edits, transfers and confirms deletion', async ({ page }) => {
   await directorySetup(page);
   const requests: Record<string, unknown>[] = [];
@@ -1172,31 +1182,31 @@ test('file management creates, renames, edits, transfers and confirms deletion',
   await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'create', directory: '项目', name: '新增目录', folder: true });
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
-  await page.getByRole('button', { name: '重命名', exact: true }).click();
+  await fileAction(page, '重命名');
   await page.getByRole('textbox', { name: '文件名称' }).fill('更新方案.md');
   await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
   await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'rename', path: '项目/方案.md', name: '更新方案.md' });
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
-  await page.getByRole('button', { name: '编辑文本', exact: true }).click();
+  await fileAction(page, '编辑文本');
   await expect(page.getByRole('textbox', { name: '原始文件内容' })).toHaveValue('原始文本');
   await page.getByRole('textbox', { name: '原始文件内容' }).fill('新文本');
   await page.getByRole('button', { name: '保存文件', exact: true }).click();
   await expect.poll(() => requests.at(-1)).toMatchObject({ path: '项目/方案.md', revision: 'revision1', content: '新文本' });
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
-  await page.getByRole('button', { name: '剪切', exact: true }).click();
+  await fileAction(page, '剪切');
   await page.getByRole('button', { name: '打开目录 子目录', exact: true }).click();
   await page.getByRole('button', { name: '粘贴 1 项', exact: true }).click();
   await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'transfer', paths: ['项目/方案.md'], destination_root: 'root1', directory: '项目/子目录', move_files: true });
   await expect(page.getByRole('button', { name: '粘贴 1 项', exact: true })).toHaveCount(0);
   await page.getByRole('checkbox', { name: '选择 详细说明.txt', exact: true }).check();
-  await page.getByRole('button', { name: '删除', exact: true }).click();
+  await fileAction(page, '删除');
   await expect(page.getByRole('dialog', { name: '永久删除' })).toBeVisible();
   await expect(page.getByRole('dialog')).toContainText('详细说明.txt');
   await page.getByRole('button', { name: '取消', exact: true }).click();
   expect(requests.at(-1)?.action).toBe('transfer');
-  await page.getByRole('button', { name: '删除', exact: true }).click();
+  await fileAction(page, '删除');
   await page.getByRole('button', { name: '确认永久删除', exact: true }).click();
   await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'delete', paths: ['项目/子目录/详细说明.txt'] });
   await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -1238,7 +1248,7 @@ test('file manager handles cross-library selection, directory upload, replacemen
   const manager = page.getByRole('region', { name: '文件管理' });
   for (const [label, move] of [['复制到…', false], ['移动到…', true]] as const) {
     await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
-    await manager.getByRole('button', { name: label, exact: true }).click();
+    await fileAction(page, label);
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('目标资料库', { exact: true }).selectOption('root2');
     await dialog.getByRole('button', { name: '接收目录', exact: true }).click();
@@ -1249,7 +1259,7 @@ test('file manager handles cross-library selection, directory upload, replacemen
     await expect(dialog).toHaveCount(0);
   }
   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
-  await manager.getByRole('button', { name: '替换文件', exact: true }).click();
+  await fileAction(page, '替换文件');
   await page.getByRole('dialog').locator('input[type=file]').setInputFiles({
     name: 'replacement.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([0, 255, 32]),
   });
@@ -1308,7 +1318,7 @@ test('recycle bin, links and file properties can be managed from the directory p
   await openProjectDirectory(page);
   const manager = page.getByRole('region', { name: '文件管理' });
   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
-  await manager.getByRole('button', { name: '属性与权限', exact: true }).click();
+  await fileAction(page, '属性与权限');
   const properties = page.getByRole('dialog', { name: '文件属性与权限' });
   await expect(properties).toContainText('128 B');
   await properties.getByRole('button', { name: '设为只读' }).click();
@@ -1322,7 +1332,7 @@ test('recycle bin, links and file properties can be managed from the directory p
   await properties.getByRole('button', { name: '保存访问控制列表', exact: true }).click();
   await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'permissions', acl: 'user::rw-\ngroup::---\nother::---' });
   await properties.getByRole('button', { name: '关闭', exact: true }).last().click();
-  await manager.getByRole('button', { name: '创建链接', exact: true }).click();
+  await fileAction(page, '创建链接');
   const link = page.getByRole('dialog', { name: '创建链接' });
   await link.getByRole('textbox', { name: '文件名称' }).fill('方案链接.md');
   await link.getByRole('textbox', { name: /链接目标/ }).fill('项目/方案.md');
@@ -1331,7 +1341,7 @@ test('recycle bin, links and file properties can be managed from the directory p
   await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'link', directory: '项目', name: '方案链接.md', target: '项目/方案.md', hard: true });
   await expect(link).toHaveCount(0);
   await page.getByRole('checkbox', { name: '选择 方案.md', exact: true }).check();
-  await manager.getByRole('button', { name: '移入回收站', exact: true }).click();
+  await fileAction(page, '移入回收站');
   await page.getByRole('button', { name: '确认移入回收站', exact: true }).click();
   await expect.poll(() => requests.at(-1)).toMatchObject({ action: 'recycle', paths: ['项目/方案.md'] });
   await manager.getByRole('button', { name: '回收站', exact: true }).click();
@@ -1356,7 +1366,7 @@ test('file manager supports batch renaming and server-side ZIP operations', asyn
   await openProjectDirectory(page);
   const manager = page.getByRole('region', { name: '文件管理' });
   await manager.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
-  await manager.getByRole('button', { name: '批量重命名', exact: true }).click();
+  await fileAction(page, '批量重命名');
   const rename = page.getByRole('dialog', { name: '批量重命名' });
   await rename.getByRole('textbox', { name: '查找名称中的文本' }).fill('方案');
   await rename.getByRole('textbox', { name: '替换为' }).fill('新方案');
@@ -1368,7 +1378,7 @@ test('file manager supports batch renaming and server-side ZIP operations', asyn
   });
   await expect(rename).toHaveCount(0);
   await manager.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
-  await manager.getByRole('button', { name: '压缩为 ZIP', exact: true }).click();
+  await fileAction(page, '压缩为 ZIP');
   const compress = page.getByRole('dialog', { name: '压缩为 ZIP' });
   await compress.getByRole('textbox', { name: '文件名称' }).fill('资料.zip');
   await compress.getByRole('button', { name: '确认', exact: true }).click();

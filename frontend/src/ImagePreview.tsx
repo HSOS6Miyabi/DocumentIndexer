@@ -35,6 +35,7 @@ export default function ImagePreview({ file, onClose, onReadText }: {
     setError('');
     setLoading(true);
     setDimensions('');
+    setFit(true);
     async function load() {
       try {
         const response = await fetch(endpoint, { headers: authHeaders(), signal: request.signal });
@@ -68,7 +69,7 @@ export default function ImagePreview({ file, onClose, onReadText }: {
         close.current();
       }
       if (event.key === 'Tab') {
-        const items = panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled)');
+        const items = panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex="0"]');
         if (!items?.length) return;
         const first = items[0], last = items[items.length - 1];
         if (event.shiftKey && (document.activeElement === first || !panel.current?.contains(document.activeElement))) {
@@ -108,7 +109,7 @@ export default function ImagePreview({ file, onClose, onReadText }: {
         </header>
         {error && <div className="office-error" role="alert"><AlertCircle size={18} /><span>{error}</span></div>}
         {loading && <div className="office-empty" role="status"><LoaderCircle className="spin" size={24} />正在读取图片…</div>}
-        {image && !error && <div className={'image-preview-stage' + (fit ? ' fit' : '')}>
+        {image && !error && <div className={'image-preview-stage' + (fit ? ' fit' : '')} tabIndex={0} role="region" aria-label="图片内容">
           <img src={image} alt={title} onLoad={(event) => setDimensions(event.currentTarget.naturalWidth + ' × ' + event.currentTarget.naturalHeight)} onError={() => setError('无法解码此图片')} />
         </div>}
         <footer className="office-statusbar"><span title={file.path}>{file.path}</span><span>{file.image_asset ? '文档内嵌图片' : '原始图片'} · 只读预览</span></footer>

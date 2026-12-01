@@ -1,11 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type Ref, type KeyboardEvent } from 'react';
 import {
   ArrowDownToLine, ClipboardPaste, Copy, FilePlus2, FolderPlus, FolderOpen,
-  Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw, FileArchive, FolderArchive,
+  Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw, FileArchive, FolderArchive, MoreHorizontal,
 } from 'lucide-react';
 import type { DirectoryEntry, DirectoryEntries, FileClipboard, FileOperationReport, SourceRoot } from './types';
 import { api, authHeaders, errorText, post, requireOk, saveDownload } from './api';
-import { Button, Field, Modal, Select, TextInput, CopyButton } from './ui';
+import { Button, Field, Modal, Select, TextInput } from './ui';
+import FileContextMenu, { type FileMenuItem } from './FileContextMenu';
+import { newId } from './id';
+import { canPreviewFile } from './officeTypes';
+import { FILE_DRAG_TYPE, captureDrop, collectDropItems, moveTargetError, selectedUploadItems, uploadBatch, type UploadItem, type UploadProgress } from './fileTransfers';
+
+export type FileDropTarget = { path: string; mode: 'move' | 'upload'; error: string };
+export type FileManagerHandle = {
+  showMenu: (x: number, y: number, entry?: DirectoryEntry) => void;
+  startDrag: (data: DataTransfer, entry: DirectoryEntry) => boolean;
+  dragOver: (data: DataTransfer, directory: string) => void;
+  drop: (data: DataTransfer, directory: string) => void;
+  endDrag: () => void;
+  shortcut: (event: KeyboardEvent) => void;
+};
 
 type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties' | 'compress' | 'extract' | 'batchRename';
 type TextDocument = { content: string; revision: string; encoding?: string };
@@ -17,6 +31,9 @@ type Properties = {
   acl_error: string | null;
 };
 type Props = {
+  ref?: Ref<FileManagerHandle>;
+  onOpenEntry: (entry: DirectoryEntry) => void;
+  onDropTarget: (target: FileDropTarget | null) => void;
   root: SourceRoot;
   roots: SourceRoot[];
   path: string;
@@ -32,9 +49,6 @@ type Props = {
 
 function endpoint(id: string, suffix: string) {
   return '/roots/' + encodeURIComponent(id) + '/' + suffix;
-}
-function join(parent: string, name: string) {
-  return parent ? parent + '/' + name : name;
 }
 function duplicateName(entry: DirectoryEntry) {
   const dot = entry.name.lastIndexOf('.');
@@ -56,10 +70,21 @@ function errors(report: FileOperationReport) {
 }
 
 export default function FileManager(props: Props) {
-  const { root, roots, path, entries, selection, onSelection, clipboard, onClipboard, disabled, onBusy, onChanged } = props;
-  const selected = entries.filter((entry) => selection.includes(entry.path));
+  const { root, roots, path, entries, selection, onSelection, clipboard, onClipboard, disabled, onBusy, onChanged, onOpenEntry, onDropTarget } = props;
+  const selectedPaths = new Set(selection);
+  const selected = entries.filter((entry) => selectedPaths.has(entry.path));
   const single = selected.length === 1 ? selected[0] : null;
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; entry?: DirectoryEntry } | null>(null);
+  const [operationDirectory, setOperationDirectory] = useState(path);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
+  const [readingUpload, setReadingUpload] = useState(false);
+  const [uploadDirectory, setUploadDirectory] = useState(path);
+  const [stopRequested, setStopRequested] = useState(false);
+  const [retryUpload, setRetryUpload] = useState<{ items: UploadItem[]; directory: string } | null>(null);
+  const stopUpload = useRef(false);
+  const pendingPicker = useRef<{ rootId: string; directory: string } | null>(null);
+  const dragged = useRef<{ token: string; paths: string[] } | null>(null);
   const [name, setName] = useState('');
   const [destinationRoot, setDestinationRoot] = useState(root.id);
   const [destinationPath, setDestinationPath] = useState(path);
@@ -90,13 +115,14 @@ export default function FileManager(props: Props) {
   const editorRequest = useRef<AbortController | null>(null);
   const destinationRequest = useRef<AbortController | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
-  const all = entries.length > 0 && entries.every((entry) => selection.includes(entry.path));
+  const all = entries.length > 0 && entries.every((entry) => selectedPaths.has(entry.path));
   const blocked = disabled || busy || dialog !== null;
   const destinationDialog = dialog === 'copy' || dialog === 'move';
   useEffect(() => {
     folderInput.current?.setAttribute('webkitdirectory', '');
   }, []);
   useEffect(() => () => {
+    stopUpload.current = true;
     editorRequest.current?.abort();
     destinationRequest.current?.abort();
   }, []);
@@ -133,10 +159,20 @@ export default function FileManager(props: Props) {
   }, [destinationDialog, destinationRoot, destinationPath]);
   useEffect(() => {
     setDialog(null);
+    setMenu(null);
+    setRetryUpload(null);
     setMessage('');
     setIssues([]);
+    dragged.current = null;
+    onDropTarget(null);
     editorRequest.current?.abort();
   }, [root.id, path]);
+  useEffect(() => {
+    if (!uploadProgress && !readingUpload) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [!!uploadProgress, readingUpload]);
 
   function applyDetails(value: Properties) {
     setDetails(value);
@@ -144,7 +180,9 @@ export default function FileManager(props: Props) {
     setAcl(value.acl || '');
   }
 
-  function open(next: Dialog) {
+  function open(next: Dialog, directory = path) {
+    setOperationDirectory(directory);
+    setMenu(null);
     setName(next === 'rename' && single ? single.name : next === 'duplicate' && single ? duplicateName(single) : '');
     if (next === 'compress') setName(single ? single.name + '.zip' : '文件归档.zip');
     if (next === 'extract' && single) setName(single.name.replace(/\.zip$/i, ''));
@@ -267,46 +305,60 @@ export default function FileManager(props: Props) {
     await requireOk(response);
     return response.json() as Promise<FileOperationReport>;
   }
-  async function uploadFiles(files: File[], folders: boolean) {
-    if (!files.length) return;
+  async function beginUpload(source: () => Promise<UploadItem[]>, directory: string) {
+    if (blocked || operationLock.current) return;
     await run(async () => {
-      const report: FileOperationReport = { items: [], index_errors: [] };
-      const directories = new Map<string, boolean>();
-      for (const file of files) {
-        const relative = folders ? file.webkitRelativePath || file.name : file.name;
-        const parts = relative.split('/');
-        const filename = parts.pop()!;
-        let parent = path;
-        try {
-          for (const part of parts) {
-            const child = join(parent, part);
-            if (!directories.has(child)) {
-              const result = await post<FileOperationReport>(endpoint(root.id, 'operations'), {
-                action: 'create', directory: parent, name: part, folder: true, exist_ok: true,
-              });
-              report.index_errors.push(...result.index_errors);
-              directories.set(child, result.items.every((item) => !item.error));
-            }
-            if (!directories.get(child)) throw new Error('无法创建上传目录：' + child);
-            parent = child;
-          }
-          const result = await upload(file, join(parent, filename));
-          report.items.push(...result.items);
-          report.index_errors.push(...result.index_errors);
-        } catch (error) {
-          report.items.push({ path: relative, error: errorText(error) });
+      stopUpload.current = false;
+      setStopRequested(false);
+      setRetryUpload(null);
+      setReadingUpload(true);
+      setUploadDirectory(directory);
+      setMessage('正在读取上传项目…');
+      try {
+        const items = await source();
+        setReadingUpload(false);
+        if (stopUpload.current) {
+          setMessage('已停止读取上传项目。');
+          return;
         }
-        setMessage('正在上传：' + report.items.length + ' / ' + files.length);
+        if (!items.length) {
+          setMessage('没有可上传的项目。空文件夹可以直接拖入文件列表。');
+          return;
+        }
+        const result = await uploadBatch(items, directory, {
+          createDirectory: (parent, name) => post(endpoint(root.id, 'operations'), {
+            action: 'create', directory: parent, name, folder: true, exist_ok: true,
+          }),
+          upload: (file, target) => upload(file, target),
+        }, { stopped: () => stopUpload.current, progress: setUploadProgress });
+        setRetryUpload(result.remaining.length ? { items: result.remaining, directory } : null);
+        await finish(result.report, result.stopped ? '上传已停止' : '上传完成');
+      } finally {
+        setReadingUpload(false);
+        setUploadProgress(null);
       }
-      await finish(report, '上传完成');
     });
+  }
+  function chooseUpload(folders: boolean, directory = path) {
+    pendingPicker.current = { rootId: root.id, directory };
+    (folders ? folderInput : fileInput).current?.click();
+  }
+  function uploadFiles(files: File[], folders: boolean) {
+    const target = pendingPicker.current;
+    pendingPicker.current = null;
+    if (!files.length) return;
+    if (target && target.rootId !== root.id) {
+      setIssues(['资料库已切换，请重新选择上传位置。']);
+      return;
+    }
+    void beginUpload(async () => selectedUploadItems(files, folders), target?.directory ?? path);
   }
   async function submit() {
     await run(async () => {
       let report: FileOperationReport;
       const operationUrl = endpoint(root.id, 'operations');
       if (dialog === 'file' || dialog === 'folder') {
-        report = await post(operationUrl, { action: 'create', directory: path, name, folder: dialog === 'folder' });
+        report = await post(operationUrl, { action: 'create', directory: operationDirectory, name, folder: dialog === 'folder' });
       } else if (dialog === 'rename' && single) {
         report = await post(operationUrl, { action: 'rename', path: single.path, name });
       } else if (dialog === 'duplicate' && single) {
@@ -320,7 +372,7 @@ export default function FileManager(props: Props) {
       } else if (dialog === 'batchRename') {
         report = await post(operationUrl, { action: 'batch_rename', entries: selected.map((entry) => ({ path: entry.path, name: renameNames[entry.path] })) });
       } else if (dialog === 'link') {
-        report = await post(operationUrl, { action: 'link', directory: path, name, target: linkTarget, hard: hardLink });
+        report = await post(operationUrl, { action: 'link', directory: operationDirectory, name, target: linkTarget, hard: hardLink });
       } else if (destinationDialog) {
         report = await transfer({ root_id: root.id, paths: selected.map((entry) => entry.path), move: dialog === 'move' }, destinationRoot, destinationPath);
       } else if (dialog === 'edit' && single && text) {
@@ -343,18 +395,21 @@ export default function FileManager(props: Props) {
     });
   }
 
-  function download() {
+  function download(targets = selected) {
+    if (!targets.length) return;
     void run(async () => {
-      const archive = selected.length > 1;
-      const filename = archive ? 'files.zip' : single!.name + (single!.kind === 'directory' ? '.zip' : '');
-      await saveDownload(filename, () => fetch('/api' + (archive ? endpoint(root.id, 'archive') : fileUrl(root.id, single!.path)), {
+      const archive = targets.length > 1;
+      const first = targets[0];
+      const filename = archive ? 'files.zip' : first.name + (first.kind === 'directory' ? '.zip' : '');
+      setMessage(first.kind === 'directory' || archive ? '正在准备 ZIP 下载…' : '正在准备下载…');
+      await saveDownload(filename, () => fetch('/api' + (archive ? endpoint(root.id, 'archive') : fileUrl(root.id, first.path)), {
         method: archive ? 'POST' : 'GET',
         headers: { ...authHeaders(), ...(archive ? { 'Content-Type': 'application/json' } : {}) },
-        ...(archive ? { body: JSON.stringify({ paths: selected.map((entry) => entry.path) }) } : {}),
+        ...(archive ? { body: JSON.stringify({ paths: targets.map((entry) => entry.path) }) } : {}),
       }), () => api<{ id: string }>(endpoint(root.id, 'download-ticket'), {
-        method: 'POST',
-        body: JSON.stringify({ paths: selected.map((entry) => entry.path) }),
+        method: 'POST', body: JSON.stringify({ paths: targets.map((entry) => entry.path) }),
       }));
+      setMessage('下载请求已处理。');
     });
   }
   function setClipboard(move: boolean) {
@@ -362,6 +417,142 @@ export default function FileManager(props: Props) {
     setMessage((move ? '已剪切 ' : '已复制 ') + selected.length + ' 项，请进入目标目录后粘贴');
     setIssues([]);
   }
+  function paste(directory = path) {
+    if (!clipboard) return;
+    void run(async () => { await finish(await transfer(clipboard, root.id, directory)); });
+  }
+  function showMenu(x: number, y: number, entry?: DirectoryEntry) {
+    if (blocked || operationLock.current) return;
+    if (entry && !selection.includes(entry.path)) onSelection([entry.path]);
+    if (!entry) onSelection([]);
+    setMenu({ x, y, entry });
+  }
+  function endDrag() {
+    dragged.current = null;
+    onDropTarget(null);
+  }
+  useImperativeHandle(props.ref, () => ({
+    showMenu,
+    startDrag(data, entry) {
+      if (blocked || operationLock.current) return false;
+      const paths = selection.includes(entry.path) ? selected.map((item) => item.path) : [entry.path];
+      onSelection(paths);
+      const token = newId();
+      dragged.current = { token, paths };
+      data.setData(FILE_DRAG_TYPE, token);
+      data.effectAllowed = 'move';
+      setMenu(null);
+      return true;
+    },
+    dragOver(data, directory) {
+      const internal = data.types.includes(FILE_DRAG_TYPE);
+      const supported = internal ? !!dragged.current : data.types.includes('Files');
+      const error = blocked || operationLock.current ? '请等待当前操作完成。'
+        : !supported ? '请在当前文件列表中选择需要移动的项目。'
+          : internal ? moveTargetError(dragged.current!.paths, directory) : '';
+      data.dropEffect = error ? 'none' : internal ? 'move' : 'copy';
+      onDropTarget({ path: directory, mode: internal ? 'move' : 'upload', error });
+    },
+    drop(data, directory) {
+      onDropTarget(null);
+      if (blocked || operationLock.current) return;
+      if (data.types.includes(FILE_DRAG_TYPE)) {
+        const value = dragged.current;
+        dragged.current = null;
+        if (!value || data.getData(FILE_DRAG_TYPE) !== value.token) return;
+        const error = moveTargetError(value.paths, directory);
+        if (error) { setIssues([error]); return; }
+        void run(async () => {
+          setMessage('正在移动 ' + value.paths.length + ' 项…');
+          const report = await transfer({ root_id: root.id, paths: value.paths, move: true }, root.id, directory);
+          await finish(report, '移动完成');
+          onSelection(report.items.filter((item) => item.error).map((item) => item.path));
+        });
+      } else if (data.types.includes('Files')) {
+        try {
+          const sources = captureDrop(data);
+          void beginUpload(() => collectDropItems(sources, {
+            stopped: () => stopUpload.current,
+            progress: (count) => setMessage('正在读取上传项目：已发现 ' + count.toLocaleString() + ' 项'),
+          }), directory);
+        } catch (error) { setIssues([errorText(error)]); }
+      }
+    },
+    endDrag,
+    shortcut(event) {
+      if (blocked || operationLock.current || event.defaultPrevented) return;
+      const target = event.target as HTMLElement;
+      if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
+      const command = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (command && key === 'a') { event.preventDefault(); onSelection(entries.map((entry) => entry.path)); }
+      else if (command && key === 'v' && clipboard) { event.preventDefault(); paste(); }
+      else if (command && (key === 'c' || key === 'x') && selected.length && !window.getSelection()?.toString()) {
+        event.preventDefault(); setClipboard(key === 'x');
+      } else if (event.key === 'Delete' && selected.length) {
+        event.preventDefault(); open(event.shiftKey ? 'delete' : 'recycle');
+      } else if (event.key === 'F2' && single) { event.preventDefault(); open('rename'); }
+    },
+  }));
+  const menuDirectory = menu?.entry?.kind === 'directory' && selected.length === 1 ? menu.entry.path : path;
+  const currentDirectory: DirectoryEntry = {
+    name: path.split('/').at(-1) || root.name, path,
+    absolute_path: root.path + (path ? '/' + path : ''), kind: 'directory',
+    document_id: null, extension: '', size: null, modified_at: null,
+  };
+  const menuGroups: FileMenuItem[][] = [
+    menu?.entry ? [
+      ...(single ? [{ label: single.kind === 'directory' ? '打开文件夹' : '预览文件', icon: <FolderOpen size={16} />,
+        disabled: single.kind === 'symlink' || (single.kind === 'file' && !single.document_id && !canPreviewFile(single.extension)),
+        action: () => onOpenEntry(single) }] : []),
+      { label: single?.kind === 'directory' ? '下载文件夹（ZIP）' : selected.length > 1 ? '打包下载（ZIP）' : '下载文件',
+        icon: <ArrowDownToLine size={16} />, disabled: selected.some((entry) => entry.kind === 'symlink'), action: () => download() },
+    ] : [{ label: '下载当前文件夹（ZIP）', icon: <ArrowDownToLine size={16} />, action: () => download([currentDirectory]) }],
+    ...(!menu?.entry || single?.kind === 'directory' ? [[
+      { label: '上传文件', icon: <Upload size={16} />, action: () => chooseUpload(false, menuDirectory) },
+      { label: '上传文件夹', icon: <FolderOpen size={16} />, action: () => chooseUpload(true, menuDirectory) },
+      { label: '新建文件夹', icon: <FolderPlus size={16} />, action: () => open('folder', menuDirectory) },
+      { label: '新建文件', icon: <FilePlus2 size={16} />, action: () => open('file', menuDirectory) },
+    ]] : []),
+    [
+      ...(menu?.entry ? [
+        { label: '剪切', icon: <Scissors size={16} />, shortcut: 'Ctrl+X', action: () => setClipboard(true) },
+        { label: '复制', icon: <Copy size={16} />, shortcut: 'Ctrl+C', action: () => setClipboard(false) },
+        { label: '移动到…', icon: <ArrowRightLeft size={16} />, action: () => open('move') },
+        { label: '复制到…', icon: <Copy size={16} />, action: () => open('copy') },
+      ] : []),
+      { label: single?.kind === 'directory' && menu?.entry ? '粘贴到此文件夹' : '粘贴', icon: <ClipboardPaste size={16} />,
+        shortcut: 'Ctrl+V', disabled: !clipboard || !roots.some((item) => item.id === clipboard.root_id), action: () => paste(menuDirectory) },
+    ],
+    menu?.entry ? [
+      { label: single ? '重命名' : '批量重命名', icon: <Pencil size={16} />, shortcut: single ? 'F2' : undefined,
+        action: () => open(single ? 'rename' : 'batchRename') },
+      ...(single ? [{ label: '创建副本', icon: <Copy size={16} />, action: () => open('duplicate') }] : []),
+      ...(single?.kind === 'file' ? [
+        { label: '编辑文本', icon: <FilePenLine size={16} />, action: () => open('edit') },
+        { label: '替换文件', icon: <FileUp size={16} />, action: () => open('replace') },
+      ] : []),
+      { label: '压缩为 ZIP', icon: <FileArchive size={16} />, disabled: selected.some((entry) => entry.kind === 'symlink'), action: () => open('compress') },
+      ...(single?.extension.toLowerCase() === 'zip' && single.kind === 'file'
+        ? [{ label: '解压 ZIP', icon: <FolderArchive size={16} />, action: () => open('extract') }] : []),
+    ] : [
+      { label: '创建链接', icon: <Link2 size={16} />, action: () => open('link', menuDirectory) },
+      { label: '回收站', icon: <ArchiveRestore size={16} />, action: () => open('trash') },
+    ],
+    menu?.entry ? [
+      { label: '移入回收站', icon: <ArchiveRestore size={16} />, shortcut: 'Delete', action: () => open('recycle') },
+      { label: '永久删除', icon: <Trash2 size={16} />, danger: true, action: () => open('delete') },
+    ] : [],
+    single && menu?.entry ? [
+      { label: '创建链接', icon: <Link2 size={16} />, action: () => open('link') },
+      { label: '复制路径', icon: <Copy size={16} />, action: () => {
+        void navigator.clipboard.writeText(single.absolute_path)
+          .then(() => setMessage('已复制文件路径'))
+          .catch(() => setIssues(['无法访问系统剪贴板，请在文件属性中复制路径。']));
+      } },
+      { label: '属性与权限', icon: <Info size={16} />, action: () => open('properties') },
+    ] : [],
+  ];
   const labels: Record<Dialog, string> = {
     file: '新建文件', folder: '新建文件夹', rename: '重命名', duplicate: '创建副本', delete: '永久删除',
     copy: '复制到目录', move: '移动到目录', edit: '编辑原始文本', replace: '替换原始文件',
@@ -373,20 +564,15 @@ export default function FileManager(props: Props) {
     dialog === 'replace' && !replacement || destinationDialog && (!destinationEntries || destinationBusy);
 
   return (
-    <section className="file-manager" aria-label="文件管理"
-      onDragOver={(event) => { if (!blocked && event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
-      onDrop={(event) => {
-        if (blocked || !event.dataTransfer.types.includes('Files')) return;
-        event.preventDefault();
-        void uploadFiles(Array.from(event.dataTransfer.files), false);
-      }}
-    >
+    <section className="file-manager" aria-label="文件管理">
+      {menu && <FileContextMenu x={menu.x} y={menu.y}
+        title={menu.entry ? selected.length > 1 ? '已选择 ' + selected.length + ' 项' : menu.entry.name : '当前目录：' + currentDirectory.name}
+        groups={menuGroups} onClose={() => setMenu(null)} />}
       <div className="file-actions">
         <Button variant="secondary" disabled={blocked} onClick={() => open('folder')}><FolderPlus size={16} />新建文件夹</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => open('file')}><FilePlus2 size={16} />新建文件</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => fileInput.current?.click()}><Upload size={16} />上传文件</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => folderInput.current?.click()}><FolderOpen size={16} />上传文件夹</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => open('link')}><Link2 size={16} />创建链接</Button>
+        <Button variant="secondary" disabled={blocked} onClick={() => chooseUpload(false)}><Upload size={16} />上传文件</Button>
+        <Button variant="secondary" disabled={blocked} onClick={() => chooseUpload(true)}><FolderOpen size={16} />上传文件夹</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => open('trash')}><ArchiveRestore size={16} />回收站</Button>
         <input hidden multiple type="file" aria-label="选择上传文件" ref={fileInput} onChange={(event) => {
           const files = Array.from(event.target.files || []);
@@ -410,32 +596,27 @@ export default function FileManager(props: Props) {
           </div>
         )}
       </div>
-      {selected.length > 0 && (
         <div className="file-actions selection-actions">
-          <Button variant="secondary" disabled={blocked || !single} onClick={() => open('rename')}><Pencil size={15} />重命名</Button>
-          {selected.length > 1 && <Button variant="secondary" disabled={blocked} onClick={() => open('batchRename')}><Pencil size={15} />批量重命名</Button>}
-          <Button variant="secondary" disabled={blocked || !single} onClick={() => open('duplicate')}><Copy size={15} />创建副本</Button>
-          <Button variant="secondary" disabled={blocked} onClick={() => setClipboard(false)}><Copy size={15} />复制</Button>
-          <Button variant="secondary" disabled={blocked} onClick={() => setClipboard(true)}><Scissors size={15} />剪切</Button>
-          <Button variant="secondary" disabled={blocked} onClick={() => open('copy')}><Copy size={15} />复制到…</Button>
-          <Button variant="secondary" disabled={blocked} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
-          <Button variant="secondary" disabled={blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={download}><ArrowDownToLine size={15} />下载</Button>
-          <Button variant="secondary" disabled={blocked || single?.kind !== 'file'} onClick={() => open('edit')}><FilePenLine size={15} />编辑文本</Button>
-          <Button variant="secondary" disabled={blocked || single?.kind !== 'file'} onClick={() => open('replace')}><FileUp size={15} />替换文件</Button>
-          <Button variant="secondary" disabled={blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={() => open('compress')}><FileArchive size={15} />压缩为 ZIP</Button>
-          {single?.kind === 'file' && single.extension.toLowerCase() === 'zip' && <Button variant="secondary" disabled={blocked} onClick={() => open('extract')}><FolderArchive size={15} />解压 ZIP</Button>}
-          <Button variant="secondary" disabled={blocked || !single} onClick={() => open('properties')}><Info size={15} />属性与权限</Button>
-          <Button variant="secondary" disabled={blocked} onClick={() => open('recycle')}><ArchiveRestore size={15} />移入回收站</Button>
-          <Button variant="danger" disabled={blocked} onClick={() => open('delete')}><Trash2 size={15} />删除</Button>
-          {single && <CopyButton text={single.absolute_path} label="复制路径" />}
+          <Button variant="secondary" disabled={!selected.length || blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={() => download()}><ArrowDownToLine size={15} />下载</Button>
+          <Button variant="secondary" disabled={!selected.length || blocked} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
+          <Button variant="secondary" disabled={!selected.length || blocked} aria-haspopup="menu" onClick={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect();
+            setMenu({ x: rect.left, y: rect.bottom + 4, entry: selected[0] });
+          }}><MoreHorizontal size={16} />更多操作</Button>
         </div>
-      )}
-      {busy && <p role="status" className="file-operation-progress">{message || '正在处理文件及更新索引…'}</p>}
+      {(readingUpload || uploadProgress) ? <div className="file-upload-progress" role="status" aria-live="polite">
+        <div><strong>{stopRequested ? '正在完成已开始的上传…' : readingUpload ? message : '正在上传到 ' + root.name + (uploadDirectory ? ' / ' + uploadDirectory : '')}</strong>
+          <Button variant="secondary" disabled={stopRequested} onClick={() => { stopUpload.current = true; setStopRequested(true); }}>停止剩余上传</Button></div>
+        {uploadProgress && <><progress aria-label="上传进度" value={uploadProgress.completed} max={Math.max(1, uploadProgress.total)} />
+          <p>已处理 {uploadProgress.completed} / {uploadProgress.total} 项{uploadProgress.active.length > 0 && ' · ' + uploadProgress.active.join('、')}</p></>}
+      </div> : busy && <p role="status" className="file-operation-progress">{message || '正在处理文件及更新索引…'}</p>}
+      {!busy && retryUpload && <Button variant="secondary" onClick={() => void beginUpload(async () => retryUpload.items, retryUpload.directory)}>重试未完成的 {retryUpload.items.length} 项</Button>}
       {!busy && message && <p role="status" className="file-operation-progress">{message}</p>}
       {!dialog && issues.length > 0 && <div className="error-card file-operation-errors" role="alert">{issues.map((issue, index) => <div key={index}>{issue}</div>)}</div>}
       {dialog && (
         <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || dialog === 'batchRename' || destinationDialog}>
           <form onSubmit={(event) => { event.preventDefault(); if (!invalid && !busy && dialog !== 'trash' && dialog !== 'properties') void submit(); }}>
+            {(dialog === 'file' || dialog === 'folder') && <p className="destination-path">创建位置：{root.name} / {operationDirectory}</p>}
             {requiresName && <Field label="文件名称"><TextInput autoFocus value={name} disabled={busy} onChange={(event) => setName(event.target.value)} required /></Field>}
             {(dialog === 'delete' || dialog === 'recycle') && <div className="file-delete-confirmation"><p>{dialog === 'delete' ? '将永久删除' : '将移入回收站'}以下 {selected.length} 项及文件夹中的全部内容。</p><ul>{selected.map((entry) => <li key={entry.path}>{entry.name}</li>)}</ul></div>}
             {dialog === 'batchRename' && (

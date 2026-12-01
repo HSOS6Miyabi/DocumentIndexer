@@ -65,6 +65,7 @@ export default function App() {
   const historyRequest = useRef<AbortController | null>(null);
   const [chatKey, setChatKey] = useState(0);
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const fileOperationActive = useRef(false);
   const [directoryLocation, setDirectoryLocation] = useState<{
     rootId: string;
     path: string;
@@ -146,7 +147,14 @@ export default function App() {
     },
     [],
   );
+  function canLeaveDirectory() {
+    if (!fileOperationActive.current) return true;
+    notify('文件操作正在进行。上传时可先停止剩余上传，待正在传输的文件完成后再切换页面。', 'error');
+    setSidebarOpen(false);
+    return false;
+  }
   function navigate(next: Page) {
+    if (next !== page && !canLeaveDirectory()) return;
     historyRequest.current?.abort();
     historyRequest.current = null;
     setOpeningId(null);
@@ -156,6 +164,7 @@ export default function App() {
     setPreview(null);
   }
   function newChat() {
+    if (!canLeaveDirectory()) return;
     setChatDirectory(null);
     setSelectedId(null);
     setInitialConversation(null);
@@ -163,6 +172,7 @@ export default function App() {
     navigate('chat');
   }
   async function selectConversation(conversation: Conversation) {
+    if (!canLeaveDirectory()) return;
     if (conversation.id === selectedId) {
       navigate('chat');
       return;
@@ -207,6 +217,7 @@ export default function App() {
     }
   }
   function browseDirectory(directory: DirectoryScope) {
+    if (!canLeaveDirectory()) return;
     setDirectoryLocation({ rootId: directory.root_id, path: directory.path });
     navigate('directory');
   }
@@ -435,6 +446,7 @@ export default function App() {
             {page === 'directory' &&
               (browsingRoot && directoryLocation ? (
                 <LibraryExplorer
+                  onOperationStateChange={(active) => { fileOperationActive.current = active; }}
                   root={browsingRoot}
                   roots={roots}
                   clipboard={fileClipboard}

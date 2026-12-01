@@ -73,7 +73,7 @@ export default function SearchView({
 }) {
   const [query, setQuery] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
-  const [mode, setMode] = useState<Mode>('keyword');
+  const [mode, setMode] = useState<Mode>(config.rag.embedding_model_id ? config.rag.default_mode : 'keyword');
   const [rootId, setRootId] = useState('');
   const [extensions, setExtensions] = useState('');
   const [topK, setTopK] = useState(String(config.rag.top_k));
@@ -91,6 +91,15 @@ export default function SearchView({
     setResult(null);
     setError('');
   }, [directory?.root_id, directory?.path, directory?.recursive]);
+  useEffect(() => {
+    controller.current?.abort();
+    setBusy(false);
+    setResult(null);
+    setError('');
+  }, [mode, rootId, extensions, topK, rerank, config.rag.embedding_model_id, config.rag.reranker_model_id]);
+  useEffect(() => {
+    if (!config.rag.embedding_model_id) setMode('keyword');
+  }, [config.rag.embedding_model_id]);
   function changeDirectory(next: DirectoryScope | null) {
     if (!next) setRootId('');
     onDirectoryChange(next);
