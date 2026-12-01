@@ -1,0 +1,40 @@
+name: Public model image quality
+on:
+  push:
+    branches: [work/pdf-page-index-check]
+    paths: [.github/workflows/public-image-quality.yml]
+permissions: {contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -q gradio_client==1.10.4 huggingface_hub scikit-image==0.25.2 pillow
+      - run: |
+          mkdir results
+          python - <<'PY'
+          import re, json, os, hashlib, sys
+          from pathlib import Path
+          from skimage import data
+          from PIL import Image
+          from gradio_client import Client,handle_file
+          from huggingface_hub import HfApi
+          root=Path('results');f=root/'subject.jpg';Image.fromarray(data.chelsea()).save(f,quality=95)
+          visits=[];payload={'sample_sha256':hashlib.sha256(f.read_bytes()).hexdigest(),'expected':'a cat','tests':visits}
+          for sid,mid in [('aifeifei798/Image-To-Flux-Prompt-Gemini','gemini-3-flash-preview'),('bennn44/Image-To-Flux-Prompt','pixtral-large-2411')]:
+              record={'space':sid,'model':mid};visits.append(record)
+              try:
+                  space=HfApi().space_info(sid);record['revision']=space.sha;record['stage']=str(space.runtime.stage);print(sid,record['stage']);cl=Client(sid,verbose=False,download_files=False);names=cl.view_api(return_format='dict',print_info=False)['named_endpoints'];record['endpoints']=list(names)
+                  name=next(n for n,api in names.items() if len(api['parameters'])==1 and api['parameters'][0].get('component','').lower()=='image'); print(name);s=cl.submit(handle_file(str(f)),api_name=name).result(timeout=80)
+                  if not isinstance(s,str) or len(s)<10 or re.search(r'^(?:an error|error|please upload|failed to)|api.key.{0,8}(invalid|not valid)|exceeded your current quota|retired|not found for api version|resource_exhausted|rate.limit',s,re.I):
+                      record['status']='service_error';record['detail']=re.sub(r'(AIza[\w-]{25,}|sk-[\w-]{18,})','[redacted]',str(s))[:350];continue
+                  record['status']='completed';record['description']=s[:6000];record['subject_recognized']=bool(re.search(r'\bcat\b|feline|tabby|kitten|猫',s,re.I));break
+              except Exception as e:record['status']='unavailable';record['detail']=re.sub(r'(AIza[\w-]{25,}|sk-[\w-]{18,})','[redacted]',str(e))[:350]
+              finally:(root/'assessment.json').write_text(json.dumps(payload,indent=2,ensure_ascii=False))
+          print([(r['space'],r['status']) for r in visits]);assert any(r['status']=='completed' for r in visits)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: hosted-assessment, path: results/}
