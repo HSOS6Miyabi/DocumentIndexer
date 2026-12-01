@@ -4,37 +4,36 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Released version to verify
-        required: true
-        default: v0.1.13
+        description: Released version to verify (leave empty for the checked-out version)
+        required: false
         type: string
-  push:
+  workflow_run:
+    workflows: ['Build and test']
     branches: [main]
-    paths:
-      - '.github/workflows/real-mrag.yml'
-      - 'scripts/verify_real_mrag.py'
-      - 'scripts/test_real_mrag.py'
-      - 'scripts/requirements-real-mrag.txt'
-      - 'frontend/scripts/check-real-mrag.mjs'
+    types: [completed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: real-mrag-${{ github.ref }}
+  group: real-mrag-${{ github.event.workflow_run.head_sha || github.sha }}-${{ inputs.release_tag }}
   cancel-in-progress: true
 
 jobs:
   verify:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
       HF_HUB_DISABLE_XET: '1'
       HF_HUB_DISABLE_TELEMETRY: '1'
       TOKENIZERS_PARALLELISM: 'false'
-      RELEASE_TAG: ${{ inputs.release_tag || 'v0.1.13' }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -64,13 +63,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ -z "$RELEASE_TAG" ]]; then
+            RELEASE_TAG=v$(python -c 'import tomllib; print(tomllib.load(open("backend/Cargo.toml", "rb"))["package"]["version"])')
+          fi
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           mkdir -p release-check
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir release-check --pattern '*linux-x64.tar.gz' --pattern 'SHA256SUMS.txt'
           cd release-check
           grep 'linux-x64.tar.gz$' SHA256SUMS.txt | sha256sum --check --strict
           tar -xzf document-indexer-*-linux-x64.tar.gz
-          ./document-indexer --version
+          [[ "$(./document-indexer --version)" == "document-indexer ${RELEASE_TAG#v}" ]]
       - name: Verify real-model retrieval and browser previews
         run: |
           python scripts/verify_real_mrag.py --binary release-check/document-indexer --output real-mrag-results --ui-script frontend/scripts/check-real-mrag.mjs
