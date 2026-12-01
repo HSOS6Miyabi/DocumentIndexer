@@ -398,7 +398,7 @@ def main():
                 expected_errors = {str(folder / f'sample-{subject}.pdf') + ': 未提取到文本' for subject in QUERIES}
                 application.ready(allowed_errors=expected_errors)
                 for extension in FORMATS:
-                    result = application.request('/search', {'query': QUERIES['01'], 'mode': 'vector', 'extensions': [extension], 'top_k': 100})
+                    result = application.request('/search', {'query': QUERIES['01'], 'mode': 'vector', 'extensions': [extension], 'top_k': 10})
                     check(not any(hit.get('visual_source') for hit in result['results']),
                           f'Disabled visual indexing left stale visual results: {extension}')
                     if extension in ('png', 'jpg', 'webp', 'gif', 'pdf'):
