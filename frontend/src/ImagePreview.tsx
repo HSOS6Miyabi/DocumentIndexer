@@ -12,7 +12,8 @@ export default function ImagePreview({ file, onClose, onReadText }: {
 }) {
   const query = new URLSearchParams();
   if (file.relative_path !== undefined) query.set('path', file.relative_path);
-  if (file.image_asset) query.set('asset', file.image_asset);
+  if (file.image_chunk) query.set('chunk', file.image_chunk);
+  else if (file.image_asset) query.set('asset', file.image_asset);
   const endpoint = (file.root_id && file.relative_path !== undefined
     ? '/api/roots/' + encodeURIComponent(file.root_id) + '/image'
     : '/api/documents/' + encodeURIComponent(file.document_id || '') + '/image') + (query.size ? '?' + query : '');
