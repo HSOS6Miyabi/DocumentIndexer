@@ -316,6 +316,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/browse", get(browse))
         .route("/api/search", post(search))
         .route("/api/catalog/documents", get(crate::core::catalog::list))
+        .route("/api/catalog/download", post(crate::file_manager::catalog_download))
+        .route("/api/catalog/download-ticket", post(crate::file_manager::catalog_download_ticket))
+        .route("/api/catalog/transfer", post(crate::file_manager::catalog_transfer))
         .route(
             "/api/catalog/documents/{id}",
             get(crate::core::catalog::get_metadata).put(crate::core::catalog::put_metadata),

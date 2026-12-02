@@ -1675,6 +1675,113 @@ pub(crate) async fn download_ticket(
     Ok(Json(state.downloads.issue(response, Some(access))?))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct DocumentSelection {
+    document_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CatalogTransfer {
+    document_ids: Vec<String>,
+    destination_root: String,
+    directory: String,
+    move_files: bool,
+}
+
+struct SelectedDocument {
+    root: String,
+    relative: String,
+    path: PathBuf,
+}
+
+fn resolve_documents(engine: &Engine, ids: Vec<String>) -> Result<Vec<SelectedDocument>> {
+    let ids = ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+    ensure!(!ids.is_empty() && ids.len() <= 200, "请选择 1 至 200 个文档");
+    let mut result = Vec::with_capacity(ids.len());
+    let mut physical_paths = std::collections::HashSet::new();
+    for id in ids {
+        let (root, path) = engine.document_location(&id)?.context("所选文档已失效，请重新检索")?;
+        let root_directory = root_path(engine, &root)?;
+        let path = PathBuf::from(path);
+        let relative = path.strip_prefix(&root_directory)?.components()
+            .map(|part| part.as_os_str().to_str().context("文件路径无效"))
+            .collect::<Result<Vec<_>>>()?.join("/");
+        let actual = selected(engine, &root, &relative)?;
+        ensure!(actual.is_file(), "所选文档已失效");
+        ensure!(physical_paths.insert(actual.clone()), "请勿重复选择来自重叠资料库的同一文件");
+        result.push(SelectedDocument { root, relative, path: actual });
+    }
+    Ok(result)
+}
+
+fn prepare_catalog_download(engine: &Engine, ids: Vec<String>) -> Result<(Response, Vec<Arc<std::sync::atomic::AtomicBool>>)> {
+    let documents = resolve_documents(engine, ids)?;
+    let roots: std::collections::BTreeSet<_> = documents.iter().map(|doc| doc.root.as_str()).collect();
+    let access = roots.iter().map(|root| engine.root_access_token(root)).collect::<Result<Vec<_>>>()?;
+    if documents.len() == 1 {
+        let document = &documents[0];
+        let file = File::open(&document.path)?;
+        let length = file.metadata()?.len();
+        let name = document.path.file_name().and_then(|name| name.to_str()).context("文件名称无效")?;
+        return Ok((download_response(file,None,name,length),access));
+    }
+    let (temporary, file) = Temporary::create(engine.data_directory())?;
+    let mut archive = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).large_file(true);
+    let mut labels = std::collections::BTreeMap::new();
+    for (index, root) in roots.iter().enumerate() {
+        let path = root_path(engine, root)?;
+        let label = path.file_name().and_then(|name| name.to_str()).filter(|name| validate_name(name).is_ok()).unwrap_or("library");
+        labels.insert(*root, format!("{:03}-{label}",index + 1));
+    }
+    for document in &documents {
+        for part in document.relative.split('/') { validate_name(part)?; }
+        archive.start_file(format!("{}/{}",labels[document.root.as_str()],document.relative),options)?;
+        io::copy(&mut File::open(&document.path)?,&mut archive)?;
+    }
+    drop(archive.finish()?);
+    let file = File::open(&temporary.0)?;
+    let length = file.metadata()?.len();
+    Ok((download_response(file,Some(temporary),"documents.zip",length),access))
+}
+
+pub(crate) async fn catalog_download(State(state): State<Arc<AppState>>, Json(request): Json<DocumentSelection>) -> ApiResult<Response> {
+    let (response, _) = blocking(move || state.engine.with_file_operation(|| prepare_catalog_download(&state.engine,request.document_ids))).await?;
+    Ok(response)
+}
+
+pub(crate) async fn catalog_download_ticket(State(state): State<Arc<AppState>>, Json(request): Json<DocumentSelection>) -> ApiResult<Json<crate::download::Ticket>> {
+    let worker = state.clone();
+    let (response, access) = blocking(move || worker.engine.with_file_operation(|| prepare_catalog_download(&worker.engine,request.document_ids))).await?;
+    Ok(Json(state.downloads.issue_many(response,access)?))
+}
+
+pub(crate) async fn catalog_transfer(State(state): State<Arc<AppState>>, Json(request): Json<CatalogTransfer>) -> ApiResult<Json<Report>> {
+    Ok(Json(blocking(move || {
+        let mut report = state.engine.with_file_operation(|| {
+            let documents = resolve_documents(&state.engine,request.document_ids)?;
+            let mut groups = std::collections::BTreeMap::<String,Vec<String>>::new();
+            for document in documents {
+                groups.entry(document.root).or_default().push(document.relative);
+            }
+            directory(&state.engine,&request.destination_root,&request.directory)?;
+            let mut report = Report::default();
+            for (root,paths) in groups {
+                let part = apply(&state.engine,&root,Operation::Transfer {paths,destination_root:request.destination_root.clone(),directory:request.directory.clone(),move_files:request.move_files,name:None})?;
+                report.items.extend(part.items);
+                report.index_errors.extend(part.index_errors);
+                report.changed.extend(part.changed);
+                report.rescan_all |= part.rescan_all;
+            }
+            Ok(report)
+        })?;
+        if let Err(error) = update_indexes(&state,&mut report) {
+            report.index_errors.push(format!("{error:#}"));
+        }
+        Ok(report)
+    }).await?))
+}
+
 pub(crate) fn download_recovery(file: File, name: &str, length: u64) -> Response {
     download_response(file, None, name, length)
 }

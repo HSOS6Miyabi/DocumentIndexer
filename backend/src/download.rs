@@ -25,7 +25,7 @@ pub(crate) struct Ticket {
 struct Entry {
     response: Response,
     expires: Instant,
-    access: Option<Arc<AtomicBool>>,
+    access: Vec<Arc<AtomicBool>>,
 }
 
 impl Entry {
@@ -33,8 +33,8 @@ impl Entry {
         self.expires > Instant::now()
             && self
                 .access
-                .as_ref()
-                .is_none_or(|access| access.load(Ordering::Acquire))
+                .iter()
+                .all(|access| access.load(Ordering::Acquire))
     }
 }
 
@@ -55,6 +55,10 @@ impl DownloadStore {
         response: Response,
         access: Option<Arc<AtomicBool>>,
     ) -> ApiResult<Ticket> {
+        self.issue_many(response, access.into_iter().collect())
+    }
+
+    pub(crate) fn issue_many(&self, response: Response, access: Vec<Arc<AtomicBool>>) -> ApiResult<Ticket> {
         let entry = Entry {
             response,
             expires: Instant::now() + LIFETIME,
