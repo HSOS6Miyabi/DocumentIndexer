@@ -58,7 +58,8 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
     archive
         .write_all(b"<document><p>Native document text</p></document>")
         .unwrap();
-    archive.start_file("Pictures/photo.png", options).unwrap();
+    let asset = format!("Pictures/{}/图 #+%.png", "nested-directory/".repeat(40));
+    archive.start_file(&asset, options).unwrap();
     archive.write_all(png).unwrap();
     archive.finish().unwrap();
 
@@ -97,7 +98,7 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
     );
     assert!(
         hits.iter()
-            .any(|hit| { hit.visual_source.as_deref() == Some("Pictures/photo.png") })
+            .any(|hit| { hit.visual_source.as_deref() == Some(asset.as_str()) })
     );
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
 
