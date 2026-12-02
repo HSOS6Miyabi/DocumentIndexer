@@ -121,6 +121,8 @@ export interface SearchHit {
   snippet: string;
   chunk_index: number;
   visual_source?: string | null;
+  file_size?: number | null;
+  modified_at?: string | null;
   score: number;
   lexical_score: number | null;
   vector_score: number | null;
@@ -159,6 +161,7 @@ export interface Conversation {
   updated_at: string;
   messages: Message[];
   directory?: DirectoryScope | null;
+  document_ids?: string[] | null;
 }
 export const modeLabels: Record<Mode, string> = {
   keyword: '经典搜索',
