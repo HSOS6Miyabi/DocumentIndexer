@@ -22,6 +22,7 @@ import { modeDescriptions, modeLabels } from './types';
 import { api, errorText } from './api';
 import type { Notify } from './App';
 import DirectoryScopeControl from './DirectoryScopeControl';
+import { visualSourceLabel } from './officeTypes';
 import {
   Button,
   EmptyState,
@@ -325,9 +326,9 @@ export default function SearchView({
                       />
                     </p>
                     <div className="result-meta">
-                      <span>
+                      <span title={hit.visual_source || undefined}>
                         <BookOpen size={13} />
-                        {hit.visual_source ? '图片语义 · ' + hit.visual_source : '片段 ' + (hit.chunk_index + 1)}
+                        {hit.visual_source ? '图片语义 · ' + visualSourceLabel(hit.visual_source) : '片段 ' + (hit.chunk_index + 1)}
                       </span>
                       <span>{roots.find((root) => root.id === hit.root_id)?.name || '资料库'}</span>
                       <div>
