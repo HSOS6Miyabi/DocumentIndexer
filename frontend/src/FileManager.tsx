@@ -1,13 +1,15 @@
 import { useEffect, useImperativeHandle, useRef, useState, type Ref, type KeyboardEvent } from 'react';
 import {
   ArrowDownToLine, ClipboardPaste, Copy, FilePlus2, FolderPlus, FolderOpen,
-  Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw, FileArchive, FolderArchive, MoreHorizontal,
+  Star, MessageSquare, Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw, FileArchive, FolderArchive, MoreHorizontal,
 } from 'lucide-react';
 import type { DirectoryEntry, DirectoryEntries, FileClipboard, FileOperationReport, SourceRoot } from './types';
 import { api, authHeaders, errorText, post, requireOk, saveDownload } from './api';
 import { Button, Field, Modal, Select, TextInput } from './ui';
 import FileContextMenu, { type FileMenuItem } from './FileContextMenu';
 import { newId } from './id';
+import { MetadataDialog, CollectionDialog } from './CatalogDialogs';
+import { documentPrompts } from './catalog';
 import { canPreviewFile } from './officeTypes';
 import { FILE_DRAG_TYPE, captureDrop, collectDropItems, moveTargetError, selectedUploadItems, uploadBatch, type UploadItem, type UploadProgress } from './fileTransfers';
 
@@ -33,6 +35,7 @@ type Properties = {
 type Props = {
   ref?: Ref<FileManagerHandle>;
   onOpenEntry: (entry: DirectoryEntry) => void;
+  onChatDocuments: (ids: string[], prompt?: string) => void;
   onDropTarget: (target: FileDropTarget | null) => void;
   root: SourceRoot;
   roots: SourceRoot[];
@@ -75,6 +78,9 @@ export default function FileManager(props: Props) {
   const selected = entries.filter((entry) => selectedPaths.has(entry.path));
   const single = selected.length === 1 ? selected[0] : null;
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [metadataEntry, setMetadataEntry] = useState<DirectoryEntry | null>(null);
+  const [collectionIds, setCollectionIds] = useState<string[] | null>(null);
+  const indexedIds = selected.flatMap((entry) => entry.kind === 'file' && entry.document_id ? [entry.document_id] : []);
   const [menu, setMenu] = useState<{ x: number; y: number; entry?: DirectoryEntry } | null>(null);
   const [operationDirectory, setOperationDirectory] = useState(path);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
@@ -539,6 +545,12 @@ export default function FileManager(props: Props) {
       { label: '创建链接', icon: <Link2 size={16} />, action: () => open('link', menuDirectory) },
       { label: '回收站', icon: <ArchiveRestore size={16} />, action: () => open('trash') },
     ],
+    menu?.entry && indexedIds.length > 0 && indexedIds.length === selected.length ? [
+      ...(single?.document_id ? [{ label: '标签、收藏与备注', icon: <Star size={16} />, action: () => setMetadataEntry(single) }] : []),
+      { label: '添加至资料集', icon: <FolderPlus size={16} />, action: () => setCollectionIds(indexedIds) },
+      { label: '与所选文档对话', icon: <MessageSquare size={16} />, action: () => props.onChatDocuments(indexedIds) },
+      ...documentPrompts.slice(1, 4).map(([label, prompt]) => ({ label, icon: <MessageSquare size={16} />, action: () => props.onChatDocuments(indexedIds, prompt) })),
+    ] : [],
     menu?.entry ? [
       { label: '移入回收站', icon: <ArchiveRestore size={16} />, shortcut: 'Delete', action: () => open('recycle') },
       { label: '永久删除', icon: <Trash2 size={16} />, danger: true, action: () => open('delete') },
@@ -565,6 +577,8 @@ export default function FileManager(props: Props) {
 
   return (
     <section className="file-manager" aria-label="文件管理">
+      {metadataEntry?.document_id && <MetadataDialog id={metadataEntry.document_id} title={metadataEntry.name} onClose={() => setMetadataEntry(null)} onSaved={() => { setMetadataEntry(null); setMessage('资料属性已保存'); }} />}
+      {collectionIds && <CollectionDialog ids={collectionIds} onClose={() => setCollectionIds(null)} onSaved={() => { setCollectionIds(null); setMessage('资料集已保存'); }} />}
       {menu && <FileContextMenu x={menu.x} y={menu.y}
         title={menu.entry ? selected.length > 1 ? '已选择 ' + selected.length + ' 项' : menu.entry.name : '当前目录：' + currentDirectory.name}
         groups={menuGroups} onClose={() => setMenu(null)} />}

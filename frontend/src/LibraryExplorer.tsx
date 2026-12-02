@@ -38,6 +38,7 @@ export default function LibraryExplorer({
   onBack,
   onSearch,
   onChat,
+  onChatDocuments,
   onDocument,
   onOffice,
   onOperationStateChange,
@@ -53,6 +54,7 @@ export default function LibraryExplorer({
   onBack: () => void;
   onSearch: (directory: DirectoryScope) => void;
   onChat: (directory: DirectoryScope) => void;
+  onChatDocuments: (ids: string[], prompt?: string) => void;
   onDocument: (document: DocumentReference) => void;
   onOffice: (file: OfficeFile) => void;
 }) {
@@ -270,6 +272,7 @@ export default function LibraryExplorer({
             <FileManager
               ref={manager}
               onOpenEntry={openEntry}
+              onChatDocuments={onChatDocuments}
               onDropTarget={updateDropTarget}
               root={root}
               roots={roots}

@@ -15,6 +15,7 @@ import {
   WandSparkles,
   X,
 } from 'lucide-react';
+import { downloadText, documentPrompts } from './catalog';
 import type {
   AppConfig,
   Conversation,
@@ -98,6 +99,8 @@ export default function ChatView({
   roots,
   status,
   initialConversation,
+  documentIds,
+  initialDraft,
   directory,
   onDirectoryChange,
   onBrowseDirectory,
@@ -112,6 +115,8 @@ export default function ChatView({
   roots: SourceRoot[];
   status: Status;
   initialConversation: Conversation | null;
+  documentIds: string[] | null;
+  initialDraft: string;
   directory: DirectoryScope | null;
   onDirectoryChange: (directory: DirectoryScope | null) => void;
   onBrowseDirectory: (directory: DirectoryScope) => void;
@@ -125,7 +130,7 @@ export default function ChatView({
   const llms = config.models.filter((model) => model.kind === 'llm');
   const [messages, setMessages] = useState<Message[]>(initialConversation?.messages || []);
   const conversationId = useRef(initialConversation?.id);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = useState(initialDraft);
   const [modelId, setModelId] = useState(config.default_llm_id || llms[0]?.id || '');
   const [mode, setMode] = useState<Mode>(
     config.rag.embedding_model_id ? config.rag.default_mode : 'keyword',
@@ -186,6 +191,7 @@ export default function ChatView({
   async function send() {
     const question = draft.trim();
     if (!question || sending) return;
+    if (documentIds && !documentIds.length) { notify('所选文档已失效，请新建对话。', 'error'); return; }
     if (Array.from(question).length > 16000) {
       notify('问题不能超过 16000 个字符，请精简后发送。', 'error');
       return;
@@ -251,6 +257,7 @@ export default function ChatView({
           mode,
           root_ids: directory ? [directory.root_id] : rootIds,
           directory,
+          document_ids: documentIds,
           rerank: rerank && hasReranker,
           parameters: overrideParameters(selectedModel, effort, temperature, topP, maxTokens),
         },
@@ -472,6 +479,7 @@ export default function ChatView({
                     !(sending && index === messages.length - 1) && (
                       <div className="message-actions">
                         <CopyButton text={message.content} label="复制回答" />
+                        <button className="text-button" onClick={() => downloadText('文档分析.md', message.content + '\n\n## 参考来源\n' + message.sources.map((source, i) => '[' + (i + 1) + '] ' + source.title + ' — ' + source.path + '\n' + source.text).join('\n\n'))}>导出 Markdown</button>
                         {message.interrupted && <span>已停止生成</span>}
                       </div>
                     )}
@@ -482,6 +490,13 @@ export default function ChatView({
         )}
       </div>
       <div className="composer-area">
+        {documentIds !== null && <div className="catalog-chat-scope" role="status">
+          <BookOpen size={16} /><span>本次对话限定在 {documentIds.length} 个指定文档内</span>
+          {!messages.length && <select aria-label="文档分析方式" value="" disabled={sending} onChange={(event) => choosePrompt(event.target.value)}>
+            <option value="">选择阅读与分析方式</option>
+            {documentPrompts.slice(1).map(([name, prompt]) => <option key={name} value={prompt}>{name}</option>)}
+          </select>}
+        </div>}
         {directory && (
           <DirectoryScopeControl
             directory={directory}
@@ -642,6 +657,7 @@ export default function ChatView({
               <button
                 type="button"
                 className={`scope-button ${scopeOpen ? 'selected' : ''}`}
+                disabled={documentIds !== null}
                 onClick={() => {
                   setScopeOpen(!scopeOpen);
                   setParamsOpen(false);
@@ -650,7 +666,7 @@ export default function ChatView({
               >
                 <FolderOpen size={15} />
                 <span>
-                  {removedRoots || removedDirectory
+                  {documentIds !== null ? `${documentIds.length} 个指定文档` : removedRoots || removedDirectory
                     ? '更新检索范围'
                     : directory
                       ? '当前目录'

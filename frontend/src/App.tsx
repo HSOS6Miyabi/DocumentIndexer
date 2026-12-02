@@ -7,6 +7,7 @@ import {
   CircleHelp,
   Database,
   FileSearch,
+  Bookmark,
   KeyRound,
   LoaderCircle,
   Menu,
@@ -41,11 +42,14 @@ import McpView from './McpView';
 import SourcePreview from './SourcePreview';
 import OfficePreview from './OfficePreview';
 import LibraryExplorer from './LibraryExplorer';
+import CatalogView from './CatalogView';
+import type { SearchQuery } from './catalog';
 
-type Page = 'chat' | 'search' | 'library' | 'directory' | 'settings' | 'mcp';
+type Page = 'chat' | 'search' | 'library' | 'directory' | 'settings' | 'mcp' | 'catalog';
 const navigation = [
   { id: 'search', label: '搜索文件', icon: Search },
   { id: 'library', label: '资料库', icon: Database },
+  { id: 'catalog', label: '资料集', icon: Bookmark },
   { id: 'settings', label: '模型与设置', icon: Settings2 },
   { id: 'mcp', label: 'MCP 集成', icon: Network },
 ] as const;
@@ -72,6 +76,10 @@ export default function App() {
   } | null>(null);
   const [searchDirectory, setSearchDirectory] = useState<DirectoryScope | null>(null);
   const [chatDirectory, setChatDirectory] = useState<DirectoryScope | null>(null);
+  const [chatDocuments, setChatDocuments] = useState<string[] | null>(null);
+  const [chatDraft, setChatDraft] = useState('');
+  const [savedSearch, setSavedSearch] = useState<SearchQuery | null>(null);
+  const [searchKey, setSearchKey] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const configurationLoaded = useRef(false);
@@ -166,10 +174,25 @@ export default function App() {
   function newChat() {
     if (!canLeaveDirectory()) return;
     setChatDirectory(null);
+    setChatDocuments(null);
+    setChatDraft('');
     setSelectedId(null);
     setInitialConversation(null);
     setChatKey((key) => key + 1);
     navigate('chat');
+  }
+  function chatWithDocuments(ids: string[], prompt = '') {
+    if (!canLeaveDirectory() || !ids.length) return;
+    newChat();
+    setChatDocuments([...new Set(ids)]);
+    setChatDraft(prompt);
+  }
+  function openSavedSearch(query: SearchQuery) {
+    if (!canLeaveDirectory()) return;
+    setSavedSearch(query);
+    setSearchDirectory(query.directory);
+    setSearchKey((key) => key + 1);
+    navigate('search');
   }
   async function selectConversation(conversation: Conversation) {
     if (!canLeaveDirectory()) return;
@@ -192,6 +215,8 @@ export default function App() {
       if (request.signal.aborted || historyRequest.current !== request) return;
       setInitialConversation(item);
       setChatDirectory(item.directory ?? null);
+      setChatDocuments(item.document_ids ?? null);
+      setChatDraft('');
       setSelectedId(item.id);
       setChatKey((key) => key + 1);
       navigate('chat');
@@ -401,6 +426,8 @@ export default function App() {
                 roots={roots}
                 status={status}
                 initialConversation={initialConversation}
+                documentIds={chatDocuments}
+                initialDraft={chatDraft}
                 directory={chatDirectory}
                 onDirectoryChange={setChatDirectory}
                 onBrowseDirectory={browseDirectory}
@@ -418,6 +445,9 @@ export default function App() {
             {searchOpened && (
               <div className="search-route" hidden={page !== 'search'}>
                 <SearchView
+                  key={searchKey}
+                  initialQuery={savedSearch}
+                  onChatDocuments={chatWithDocuments}
                   config={config}
                   roots={roots}
                   status={status}
@@ -431,6 +461,9 @@ export default function App() {
                 />
               </div>
             )}
+            {page === 'catalog' && <CatalogView roots={roots} notify={notify}
+              onDocument={(document) => setPreview({ type: 'document', document })}
+              onSearch={openSavedSearch} onChat={chatWithDocuments} />}
             {page === 'library' && (
               <LibraryView
                 roots={roots}
@@ -456,6 +489,8 @@ export default function App() {
                   onNavigate={(path) => setDirectoryLocation({ rootId: browsingRoot.id, path })}
                   onBack={() => navigate('library')}
                   onSearch={(directory) => {
+                    setSavedSearch(null);
+                    setSearchKey((key) => key + 1);
                     setSearchDirectory(directory);
                     navigate('search');
                   }}
@@ -463,6 +498,7 @@ export default function App() {
                     newChat();
                     setChatDirectory(directory);
                   }}
+                  onChatDocuments={chatWithDocuments}
                   onDocument={(document) => setPreview({ type: 'document', document })}
                   onOffice={(file) => setPreview({ type: 'office', file })}
                 />
