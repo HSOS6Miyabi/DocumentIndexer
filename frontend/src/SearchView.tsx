@@ -123,6 +123,8 @@ export default function SearchView({
     controller.current?.abort();
     setBusy(false);
     setResult(null);
+    setSelected([]);
+    setExpanded([]);
     setError('');
   }, [directory?.root_id, directory?.path, directory?.recursive]);
   useEffect(() => {

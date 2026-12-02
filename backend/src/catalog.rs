@@ -226,7 +226,7 @@ impl Engine {
             .collect::<rusqlite::Result<_>>()?;
         for (id,path,hash) in docs {
             let Ok(relative) = FsPath::new(&path).strip_prefix(from) else { continue; };
-            let target = to.join(relative);
+            let target = if relative.as_os_str().is_empty() { to.to_path_buf() } else { to.join(relative) };
             let target = target.to_str().context("目标路径包含无效字符")?;
             let members = tx.prepare("SELECT collection_id FROM catalog_members WHERE document_id=?1 ORDER BY collection_id")?
                 .query_map([&id], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -237,7 +237,7 @@ impl Engine {
         }
         for (path,hash,snapshot) in pending {
             let Ok(relative) = FsPath::new(&path).strip_prefix(from) else { continue; };
-            let target = to.join(relative);
+            let target = if relative.as_os_str().is_empty() { to.to_path_buf() } else { to.join(relative) };
             let target = target.to_str().context("目标路径包含无效字符")?;
             tx.execute("DELETE FROM catalog_pending WHERE root_id=?1 AND path=?2",params![from_root,path])?;
             tx.execute("INSERT INTO catalog_pending(root_id,path,content_hash,snapshot) VALUES(?1,?2,?3,?4)

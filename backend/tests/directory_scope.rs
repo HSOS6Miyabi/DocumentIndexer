@@ -914,3 +914,80 @@ async fn catalog_metadata_collections_and_document_scope() {
     assert_eq!(smart["search"]["filters"]["favorite"],true);
     assert_eq!(app.get("/api/catalog/collections").await.as_array().unwrap().len(),2);
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_metadata_follows_managed_file_operations() {
+    let app = Application::start().await;
+    let source = app.add_library("catalog-source", 0).await;
+    let target = app.add_library("catalog-target", 0).await;
+    let entries = app.entries(&source.id, "sub", 0, 100).await;
+    let id = entries["entries"].as_array().unwrap().iter()
+        .find(|e| e["name"] == "a.md").unwrap()["document_id"].as_str().unwrap().to_owned();
+    let value = json!({"favorite":true,"tags":["重要"],"note":"实验记录","properties":{"作者":"测试"}});
+    let saved = json_response(app.client.put(format!("{}/api/catalog/documents/{id}",app.url))
+        .json(&value).send().await.unwrap()).await;
+    let collection = app.post("/api/catalog/collections",json!({"name":"实验资料","document_ids":[id]})).await;
+    let cid = collection["id"].as_str().unwrap();
+    let source_ops = format!("/api/roots/{}/operations",source.id);
+    let report = app.post(&source_ops,json!({"action":"rename","path":"sub/a.md","name":"renamed.md"})).await;
+    assert!(report["items"][0]["error"].is_null(), "{report}");
+    assert!(report["index_errors"].as_array().unwrap().is_empty(), "{report}");
+    let page = app.get("/api/catalog/documents?query=renamed.md").await;
+    assert_eq!(page["total"],1);
+    assert_eq!(page["documents"][0]["metadata"],saved);
+    let moved_id = page["documents"][0]["id"].as_str().unwrap();
+    assert_eq!(app.get(&format!("/api/catalog/collections/{cid}")).await["document_ids"],json!([moved_id]));
+    let report = app.post(&source_ops,json!({"action":"transfer","paths":["sub/renamed.md"],"destination_root":target.id,"directory":"","move_files":true})).await;
+    assert!(report["items"][0]["error"].is_null(), "{report}");
+    assert!(report["index_errors"].as_array().unwrap().is_empty(), "{report}");
+    let page = app.get("/api/catalog/documents?query=renamed.md").await;
+    assert_eq!(page["documents"][0]["root_id"],target.id);
+    assert_eq!(page["documents"][0]["metadata"],saved);
+    let target_id = page["documents"][0]["id"].as_str().unwrap();
+    assert_eq!(app.get(&format!("/api/catalog/collections/{cid}")).await["document_ids"],json!([target_id]));
+    let target_ops = format!("/api/roots/{}/operations",target.id);
+    let report = app.post(&target_ops,json!({"action":"recycle","paths":["renamed.md"]})).await;
+    assert!(report["items"][0]["error"].is_null(), "{report}");
+    assert!(report["index_errors"].as_array().unwrap().is_empty(), "{report}");
+    assert_eq!(app.get("/api/catalog/documents?query=renamed.md").await["total"],0);
+    let trash = app.get(&format!("/api/roots/{}/trash",target.id)).await;
+    let trash_id = trash[0]["id"].as_str().unwrap();
+    let report = app.post(&target_ops,json!({"action":"restore","ids":[trash_id]})).await;
+    assert!(report["items"][0]["error"].is_null(), "{report}");
+    assert!(report["index_errors"].as_array().unwrap().is_empty(), "{report}");
+    let page = app.get("/api/catalog/documents?query=renamed.md").await;
+    assert_eq!(page["total"],1);
+    assert_eq!(page["documents"][0]["metadata"],saved);
+    assert_eq!(app.get(&format!("/api/catalog/collections/{cid}")).await["document_ids"],json!([page["documents"][0]["id"]]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_document_chat_scope_persists_and_is_shared_with_mcp() {
+    let app = Application::start().await;
+    let library = app.add_library("selected-library", 0).await;
+    app.wait_embeddings(4).await;
+    let page = app.entries(&library.id, "sub", 0, 100).await;
+    let document_id = page["entries"].as_array().unwrap().iter().find(|e| e["name"] == "a.md").unwrap()["document_id"].as_str().unwrap().to_owned();
+    let ids = json!([document_id]);
+    let result = app.mcp("search_documents",json!({"query":QUERY,"mode":"hybrid","document_ids":ids})).await;
+    assert_eq!(relative_hits(&result["structuredContent"], &library), expected_paths(&["sub/a.md"]));
+    let response = app.client.post(format!("{}/api/chat",app.url)).json(&json!({"message":QUERY,"mode":"hybrid","document_ids":ids})).send().await.unwrap();
+    assert_eq!(response.status(),StatusCode::OK);
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().all(|(name,_)| name != "error"),"{events:?}");
+    let id = events.iter().find(|(name,_)| name == "start").unwrap().1["conversation_id"].as_str().unwrap();
+    assert_eq!(app.get(&format!("/api/conversations/{id}")).await["document_ids"],ids);
+    let sources = &events.iter().find(|(name,_)| name == "sources").unwrap().1;
+    assert_eq!(relative_hits(sources,&library),expected_paths(&["sub/a.md"]));
+    let response = app.client.post(format!("{}/api/chat",app.url)).json(&json!({"conversation_id":id,"message":QUERY,"mode":"keyword"})).send().await.unwrap();
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().all(|(name,_)| name != "error"),"{events:?}");
+    let sources = &events.iter().find(|(name,_)| name == "sources").unwrap().1;
+    assert_eq!(relative_hits(sources,&library),expected_paths(&["sub/a.md"]));
+    assert_eq!(app.get(&format!("/api/conversations/{id}")).await["document_ids"],ids);
+    let response = app.client.post(format!("{}/api/chat",app.url)).json(&json!({"conversation_id":id,"message":QUERY,"mode":"keyword","document_ids":null})).send().await.unwrap();
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().all(|(name,_)| name != "error"),"{events:?}");
+    assert!(app.get(&format!("/api/conversations/{id}")).await["document_ids"].is_null());
+}

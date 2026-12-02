@@ -30,7 +30,8 @@ jobs:
       - name: Format source
         run: |
           cargo fmt --all
-          git diff > formatting.patch
+          git diff --no-color > formatting.patch
+          cat formatting.patch
       - uses: actions/upload-artifact@v4
         with:
           name: formatting
