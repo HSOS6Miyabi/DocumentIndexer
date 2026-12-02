@@ -25,6 +25,8 @@ pub struct ChatRequest {
     pub root_ids: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_directory")]
     pub directory: Option<Option<DirectoryScope>>,
+    #[serde(default, deserialize_with = "deserialize_documents")]
+    pub document_ids: Option<Option<Vec<String>>>,
     #[serde(default)]
     pub rerank: bool,
     #[serde(default)]
@@ -35,6 +37,12 @@ fn deserialize_directory<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<DirectoryScope>>, D::Error> {
     Option::<DirectoryScope>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_documents<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    Option::<Vec<String>>::deserialize(deserializer).map(Some)
 }
 
 type EventSender = mpsc::Sender<std::result::Result<Event, Infallible>>;
@@ -92,6 +100,9 @@ pub async fn chat(
         let engine = state.engine.clone();
         blocking(move || engine.validate_directory_scope(&directory)).await?;
     }
+    if request.document_ids.as_ref().and_then(Option::as_ref).is_some_and(|ids| ids.len() > 5000) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "所选文档过多".into()));
+    }
     let config = state.config.get();
     let model_id = request.model_id.as_ref().or(config.default_llm_id.as_ref());
     let model = model_id
@@ -142,6 +153,7 @@ pub async fn chat(
         interrupted: false,
     };
     let directory = request.directory.unwrap_or(conversation.directory.clone());
+    let document_ids = request.document_ids.unwrap_or(conversation.document_ids.clone());
     if let Some(directory) = directory.clone() {
         let engine = state.engine.clone();
         blocking(move || engine.validate_directory_scope(&directory)).await?;
@@ -149,11 +161,13 @@ pub async fn chat(
     let state_for_store = state.clone();
     let id = conversation.id.clone();
     let saved_directory = directory.clone();
+    let saved_documents = document_ids.clone();
     blocking(move || {
-        state_for_store.conversations.append_with_directory(
+        state_for_store.conversations.append_with_scope(
             &id,
             &user_message,
             saved_directory.as_ref(),
+            saved_documents.as_deref(),
         )
     })
     .await?;
@@ -175,6 +189,7 @@ pub async fn chat(
             top_k: config.rag.top_k,
             root_ids: request.root_ids,
             directory,
+            document_ids,
             rerank: request.rerank,
             ..Default::default()
         };

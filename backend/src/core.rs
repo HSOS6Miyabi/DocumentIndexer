@@ -1,4 +1,7 @@
 use crate::{extract, types::*};
+
+#[path = "catalog.rs"]
+pub(crate) mod catalog;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -179,6 +182,7 @@ impl Engine {
                 PRIMARY KEY(namespace,chunk_id));
             CREATE INDEX IF NOT EXISTS embeddings_chunk ON embeddings(chunk_id);
             CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, data TEXT NOT NULL, started_at TEXT NOT NULL);")?;
+        catalog::initialize(&db)?;
         let has_visual_source: bool = db.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name='visual_source'",
             [],
@@ -387,6 +391,24 @@ impl Engine {
             .into_iter()
             .map(|(id, _)| id)
             .collect())
+    }
+
+    fn search_document_ids(&self, request: &SearchRequest) -> Result<Option<HashSet<String>>> {
+        request.filters.validate()?;
+        let mut ids = request
+            .directory
+            .as_ref()
+            .map(|scope| self.directory_document_ids(scope))
+            .transpose()?;
+        if let Some(documents) = &request.document_ids {
+            ensure!(documents.len() <= 5000, "所选文档过多");
+            let selected: HashSet<String> = documents.iter().cloned().collect();
+            intersect_ids(&mut ids, selected);
+        }
+        if request.filters != DocumentFilters::default() {
+            intersect_ids(&mut ids, self.catalog_filter_ids(&request.filters)?);
+        }
+        Ok(ids)
     }
 
     pub fn list_directory(
@@ -1262,7 +1284,7 @@ impl Engine {
         let mut text = lock(&self.text)?;
         text.writer.delete_all_documents()?;
         let db = lock(&self.db)?;
-        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source FROM chunks c JOIN documents d ON d.id=c.document_id")?;
+        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source,d.file_size,d.modified_at FROM chunks c JOIN documents d ON d.id=c.document_id")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             text.add(&row_to_hit(row)?)?;
@@ -1283,11 +1305,7 @@ impl Engine {
         if request.query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let directory_ids = request
-            .directory
-            .as_ref()
-            .map(|scope| self.directory_document_ids(scope))
-            .transpose()?;
+        let directory_ids = self.search_document_ids(request)?;
         if directory_ids.as_ref().is_some_and(HashSet::is_empty) {
             return Ok(Vec::new());
         }
@@ -1343,7 +1361,7 @@ impl Engine {
             }
         }
         let db = lock(&self.db)?;
-        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.id=?1")?;
+        let mut stmt = db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source,d.file_size,d.modified_at FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.id=?1")?;
         let mut hits = Vec::with_capacity(scored.len());
         for (id, score) in scored {
             if let Some(mut hit) = stmt.query_row([id], row_to_hit).optional()?
@@ -1464,11 +1482,7 @@ impl Engine {
         query: &[f32],
         candidate_k: usize,
     ) -> Result<Vec<SearchHit>> {
-        let directory_ids = request
-            .directory
-            .as_ref()
-            .map(|scope| self.directory_document_ids(scope))
-            .transpose()?;
+        let directory_ids = self.search_document_ids(request)?;
         if directory_ids.as_ref().is_some_and(HashSet::is_empty) {
             return Ok(Vec::new());
         }
@@ -1583,7 +1597,7 @@ impl Engine {
                 })?
         };
         let db = lock(&self.db)?;
-        let mut stmt=db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.pk=?1")?;
+        let mut stmt=db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source,d.file_size,d.modified_at FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.pk=?1")?;
         let mut hits = Vec::with_capacity(matches.keys.len());
         for (key, distance) in matches.keys.into_iter().zip(matches.distances) {
             if let Some(mut hit) = stmt.query_row([key as i64], row_to_hit).optional()?
@@ -1703,6 +1717,14 @@ fn actual_directory_entry(
     Ok(candidate.to_owned())
 }
 
+fn intersect_ids(current: &mut Option<HashSet<String>>, incoming: HashSet<String>) {
+    if let Some(ids) = current {
+        ids.retain(|id| incoming.contains(id));
+    } else {
+        *current = Some(incoming);
+    }
+}
+
 fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
     let text: String = row.get(6)?;
     Ok(SearchHit {
@@ -1716,6 +1738,8 @@ fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
         text,
         chunk_index: row.get::<_, i64>(7)? as usize,
         visual_source: row.get(8)?,
+        file_size: row.get(9)?,
+        modified_at: row.get(10)?,
         ..Default::default()
     })
 }

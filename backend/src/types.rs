@@ -159,6 +159,8 @@ pub struct SearchRequest {
     pub top_k: usize,
     pub root_ids: Vec<String>,
     pub directory: Option<DirectoryScope>,
+    pub document_ids: Option<Vec<String>>,
+    pub filters: DocumentFilters,
     pub extensions: Vec<String>,
     pub rerank: bool,
     pub embedding_model_id: Option<String>,
@@ -173,11 +175,51 @@ impl Default for SearchRequest {
             top_k: 8,
             root_ids: vec![],
             directory: None,
+            document_ids: None,
+            filters: DocumentFilters::default(),
             extensions: vec![],
             rerank: false,
             embedding_model_id: None,
             reranker_model_id: None,
         }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct DocumentFilters {
+    pub favorite: bool,
+    pub tags: Vec<String>,
+    pub modified_from: Option<String>,
+    pub modified_to: Option<String>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+}
+
+impl DocumentFilters {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        ensure!(
+            self.tags.len() <= 20 && self.tags.iter().all(|tag| !tag.trim().is_empty() && tag.chars().count() <= 80),
+            "标签筛选条件无效"
+        );
+        for date in [&self.modified_from, &self.modified_to].into_iter().flatten() {
+            let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
+            ensure!(parsed.format("%Y-%m-%d").to_string() == *date, "日期格式无效");
+        }
+        if let (Some(start), Some(end)) = (&self.modified_from, &self.modified_to) {
+            ensure!(start <= end, "开始日期不能晚于结束日期");
+        }
+        ensure!(
+            self.min_size.unwrap_or(0) <= self.max_size.unwrap_or(u64::MAX),
+            "文件大小范围无效"
+        );
+        ensure!(
+            self.min_size.unwrap_or(0) <= i64::MAX as u64
+                && self.max_size.unwrap_or(0) <= i64::MAX as u64,
+            "文件大小超出范围"
+        );
+        Ok(())
     }
 }
 
@@ -233,6 +275,10 @@ pub struct SearchHit {
     pub chunk_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_source: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+    #[serde(default)]
+    pub modified_at: Option<String>,
     pub score: f32,
     pub lexical_score: Option<f32>,
     pub vector_score: Option<f32>,
@@ -350,6 +396,8 @@ pub struct Conversation {
     pub updated_at: String,
     #[serde(default)]
     pub directory: Option<DirectoryScope>,
+    #[serde(default)]
+    pub document_ids: Option<Vec<String>>,
     #[serde(default)]
     pub messages: Vec<Message>,
 }

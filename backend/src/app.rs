@@ -315,6 +315,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/jobs", get(jobs))
         .route("/api/browse", get(browse))
         .route("/api/search", post(search))
+        .route("/api/catalog/documents", get(crate::core::catalog::list))
+        .route(
+            "/api/catalog/documents/{id}",
+            get(crate::core::catalog::get_metadata).put(crate::core::catalog::put_metadata),
+        )
+        .route(
+            "/api/catalog/collections",
+            get(crate::core::catalog::collections).post(crate::core::catalog::create_collection),
+        )
+        .route(
+            "/api/catalog/collections/{id}",
+            axum::routing::put(crate::core::catalog::update_collection)
+                .delete(crate::core::catalog::delete_collection),
+        )
         .route("/api/documents/{id}", get(document))
         .route(
             "/api/documents/{id}/image",

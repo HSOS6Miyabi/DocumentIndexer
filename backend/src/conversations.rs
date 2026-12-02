@@ -21,6 +21,14 @@ impl ConversationStore {
         if !has_directory {
             connection.execute("ALTER TABLE conversations ADD COLUMN directory TEXT", [])?;
         }
+        let has_documents: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='document_ids')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_documents {
+            connection.execute("ALTER TABLE conversations ADD COLUMN document_ids TEXT", [])?;
+        }
         Ok(Self(Mutex::new(connection)))
     }
 
@@ -30,6 +38,7 @@ impl ConversationStore {
             title: clean_title(title),
             updated_at: chrono::Utc::now().to_rfc3339(),
             directory: None,
+            document_ids: None,
             messages: vec![],
         };
         self.0.lock().unwrap_or_else(|e| e.into_inner()).execute(
@@ -42,7 +51,7 @@ impl ConversationStore {
     pub fn list(&self) -> Result<Vec<Conversation>> {
         let connection = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut statement = connection.prepare(
-            "SELECT id,title,updated_at,directory FROM conversations ORDER BY updated_at DESC LIMIT 500",
+            "SELECT id,title,updated_at,directory,document_ids FROM conversations ORDER BY updated_at DESC LIMIT 500",
         )?;
         Ok(statement
             .query_map([], |row| {
@@ -51,6 +60,7 @@ impl ConversationStore {
                     title: row.get(1)?,
                     updated_at: row.get(2)?,
                     directory: read_directory(row)?,
+                    document_ids: read_document_ids(row)?,
                     messages: vec![],
                 })
             })?
@@ -61,7 +71,7 @@ impl ConversationStore {
         let connection = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut conversation = connection
             .query_row(
-                "SELECT id,title,updated_at,directory FROM conversations WHERE id=?1",
+                "SELECT id,title,updated_at,directory,document_ids FROM conversations WHERE id=?1",
                 [id],
                 |row| {
                     Ok(Conversation {
@@ -69,6 +79,7 @@ impl ConversationStore {
                         title: row.get(1)?,
                         updated_at: row.get(2)?,
                         directory: read_directory(row)?,
+                        document_ids: read_document_ids(row)?,
                         messages: vec![],
                     })
                 },
@@ -87,7 +98,7 @@ impl ConversationStore {
     }
 
     pub fn append(&self, id: &str, message: &Message) -> Result<()> {
-        self.append_message(id, message, None)
+        self.append_message(id, message, None, None)
     }
 
     pub fn append_with_directory(
@@ -96,10 +107,31 @@ impl ConversationStore {
         message: &Message,
         directory: Option<&DirectoryScope>,
     ) -> Result<()> {
-        self.append_message(id, message, Some(serde_json::to_string(&directory)?))
+        self.append_message(id, message, Some(serde_json::to_string(&directory)?), None)
     }
 
-    fn append_message(&self, id: &str, message: &Message, directory: Option<String>) -> Result<()> {
+    pub fn append_with_scope(
+        &self,
+        id: &str,
+        message: &Message,
+        directory: Option<&DirectoryScope>,
+        documents: Option<&[String]>,
+    ) -> Result<()> {
+        self.append_message(
+            id,
+            message,
+            Some(serde_json::to_string(&directory)?),
+            Some(serde_json::to_string(&documents)?),
+        )
+    }
+
+    fn append_message(
+        &self,
+        id: &str,
+        message: &Message,
+        directory: Option<String>,
+        documents: Option<String>,
+    ) -> Result<()> {
         let mut connection = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let transaction = connection.transaction()?;
         transaction.execute(
@@ -107,8 +139,9 @@ impl ConversationStore {
             params![message.id, id, serde_json::to_string(message)?],
         )?;
         let changed = transaction.execute(
-            "UPDATE conversations SET updated_at=?2,directory=CASE WHEN ?3 THEN ?4 ELSE directory END WHERE id=?1",
-            params![id, chrono::Utc::now().to_rfc3339(), directory.is_some(), directory],
+            "UPDATE conversations SET updated_at=?2,directory=CASE WHEN ?3 THEN ?4 ELSE directory END,
+             document_ids=CASE WHEN ?5 THEN ?6 ELSE document_ids END WHERE id=?1",
+            params![id, chrono::Utc::now().to_rfc3339(), directory.is_some(), directory, documents.is_some(), documents],
         )?;
         ensure!(changed == 1, "对话不存在");
         transaction.commit()?;
@@ -142,6 +175,17 @@ fn read_directory(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<DirectoryS
                     rusqlite::types::Type::Text,
                     Box::new(error),
                 )
+            })
+        })
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn read_document_ids(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Vec<String>>> {
+    row.get::<_, Option<String>>(4)?
+        .map(|value| {
+            serde_json::from_str(&value).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
             })
         })
         .transpose()

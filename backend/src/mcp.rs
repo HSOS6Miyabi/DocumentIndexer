@@ -47,6 +47,9 @@ pub struct SearchArguments {
     )]
     directory: Option<crate::types::DirectoryScope>,
     extensions: Option<Vec<String>>,
+    #[schemars(description = "Restrict retrieval to these indexed document IDs; an empty array selects no documents.")]
+    document_ids: Option<Vec<String>>,
+    filters: Option<crate::types::DocumentFilters>,
     rerank: Option<bool>,
     embedding_model_id: Option<String>,
     reranker_model_id: Option<String>,
@@ -139,6 +142,8 @@ impl DocumentMcp {
             top_k: args.top_k.unwrap_or(8),
             root_ids: args.root_ids.unwrap_or_default(),
             directory: args.directory,
+            document_ids: args.document_ids,
+            filters: args.filters.unwrap_or_default(),
             extensions: args.extensions.unwrap_or_default(),
             rerank: args.rerank.unwrap_or(false),
             embedding_model_id: args.embedding_model_id,

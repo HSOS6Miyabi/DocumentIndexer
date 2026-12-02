@@ -26,9 +26,19 @@ pub async fn search(state: Arc<AppState>, mut request: SearchRequest) -> Result<
         request.root_ids.len() <= 100 && request.extensions.len() <= 100,
         "过滤条件过多"
     );
+    request.filters.validate()?;
+    ensure!(request.document_ids.as_ref().is_none_or(|ids| ids.len() <= 5000), "所选文档过多");
     if let Some(directory) = request.directory.clone() {
         let engine = state.engine.clone();
         tokio::task::spawn_blocking(move || engine.validate_directory_scope(&directory)).await??;
+    }
+    if request.document_ids.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(SearchResponse {
+            results: vec![],
+            mode: request.mode,
+            took_ms: started.elapsed().as_millis(),
+            warnings: vec![],
+        });
     }
     let config = state.config.get();
     let candidate_k = config.rag.candidate_k.max(request.top_k).min(500);
