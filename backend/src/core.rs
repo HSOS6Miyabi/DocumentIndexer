@@ -1738,7 +1738,7 @@ fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
         text,
         chunk_index: row.get::<_, i64>(7)? as usize,
         visual_source: row.get(8)?,
-        file_size: row.get(9)?,
+        file_size: row.get::<_, Option<i64>>(9)?.map(|size| size.max(0) as u64),
         modified_at: row.get(10)?,
         ..Default::default()
     })

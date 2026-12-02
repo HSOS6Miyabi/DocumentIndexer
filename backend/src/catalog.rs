@@ -234,14 +234,15 @@ pub(crate) async fn list(
             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM catalog_tags t WHERE t.document_id=d.id AND t.tag=?2))
             AND (?3 IS NULL OR EXISTS(SELECT 1 FROM catalog_members c WHERE c.document_id=d.id AND c.collection_id=?3))
             AND (?4='' OR instr(lower(d.title),lower(?4))>0 OR instr(lower(d.path),lower(?4))>0)";
-        let total: usize = db.query_row(&format!("SELECT count(*){WHERE}"), params![query.favorite, query.tag, query.collection_id, query.query], |row| row.get(0))?;
+        let total: i64 = db.query_row(&format!("SELECT count(*){WHERE}"), params![query.favorite, query.tag, query.collection_id, query.query], |row| row.get(0))?;
+        let total = usize::try_from(total)?;
         let mut stmt = db.prepare(&format!("SELECT d.id,d.root_id,d.title,d.path,d.extension,d.modified_at,d.file_size{WHERE} ORDER BY d.title COLLATE NOCASE,d.id LIMIT ?5 OFFSET ?6"))?;
         let mut documents = stmt.query_map(
-            params![query.favorite, query.tag, query.collection_id, query.query, limit, query.offset],
+            params![query.favorite, query.tag, query.collection_id, query.query, limit as i64, query.offset as i64],
             |row| Ok(CatalogDocument {
                 id: row.get(0)?, root_id: row.get(1)?, title: row.get(2)?,
                 path: display_path(&row.get::<_, String>(3)?), extension: row.get(4)?,
-                modified_at: row.get(5)?, size: row.get(6)?, metadata: Metadata::default(),
+                modified_at: row.get(5)?, size: row.get::<_, i64>(6)?.max(0) as u64, metadata: Metadata::default(),
             }),
         )?.collect::<rusqlite::Result<Vec<_>>>()?;
         for document in &mut documents {
@@ -257,12 +258,12 @@ fn collection(db: &Connection, id: &str, members: bool) -> Result<Collection> {
         "SELECT name,description,search_json,updated_at FROM catalog_collections WHERE id=?1",
         [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
     ).optional()?.context("资料集不存在")?;
-    let count = db.query_row("SELECT count(*) FROM catalog_members WHERE collection_id=?1", [id], |row| row.get(0))?;
+    let count: i64 = db.query_row("SELECT count(*) FROM catalog_members WHERE collection_id=?1", [id], |row| row.get(0))?;
     let document_ids = if members {
         let mut stmt = db.prepare("SELECT document_id FROM catalog_members WHERE collection_id=?1 ORDER BY document_id")?;
         Some(stmt.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
     } else { None };
-    Ok(Collection { id: id.into(), name, description, search: search.map(|s| serde_json::from_str(&s)).transpose()?, updated_at, count, document_ids })
+    Ok(Collection { id: id.into(), name, description, search: search.map(|s| serde_json::from_str(&s)).transpose()?, updated_at, count: usize::try_from(count)?, document_ids })
 }
 
 fn write_collection(db: &mut Connection, id: &str, mut value: CollectionInput, creating: bool) -> Result<Collection> {
@@ -271,7 +272,7 @@ fn write_collection(db: &mut Connection, id: &str, mut value: CollectionInput, c
     let search_json = value.search.as_ref().map(serde_json::to_string).transpose()?;
     let updated_at = chrono::Utc::now().to_rfc3339();
     if creating {
-        let count: usize = tx.query_row("SELECT count(*) FROM catalog_collections", [], |row| row.get(0))?;
+        let count: i64 = tx.query_row("SELECT count(*) FROM catalog_collections", [], |row| row.get(0))?;
         ensure!(count < 500, "资料集数量已达到上限");
         tx.execute(
             "INSERT INTO catalog_collections(id,name,description,search_json,updated_at) VALUES(?1,?2,?3,?4,?5)",
