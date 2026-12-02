@@ -8,6 +8,10 @@ import {
   Filter,
   Search,
   Sparkles,
+  Bookmark,
+  Star,
+  MessageSquare,
+  ChevronDown,
 } from 'lucide-react';
 import type {
   AppConfig,
@@ -20,6 +24,9 @@ import type {
 } from './types';
 import { modeDescriptions, modeLabels } from './types';
 import { api, errorText } from './api';
+import { MetadataDialog, CollectionDialog } from './CatalogDialogs';
+import { fileSize, type DocumentFilters, type SearchQuery, documentPrompts } from './catalog';
+import { formatDate } from './ui';
 import type { Notify } from './App';
 import DirectoryScopeControl from './DirectoryScopeControl';
 import { visualSourceLabel } from './officeTypes';
@@ -50,6 +57,8 @@ function Highlight({ text, query }: { text: string; query: string }) {
   );
 }
 export default function SearchView({
+  initialQuery,
+  onChatDocuments,
   config,
   roots,
   status,
@@ -61,6 +70,8 @@ export default function SearchView({
   onSettings,
   notify,
 }: {
+  initialQuery: SearchQuery | null;
+  onChatDocuments: (ids: string[], prompt?: string) => void;
   config: AppConfig;
   roots: SourceRoot[];
   status: Status;
@@ -72,18 +83,40 @@ export default function SearchView({
   onSettings: () => void;
   notify: Notify;
 }) {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery?.query || '');
   const [submittedQuery, setSubmittedQuery] = useState('');
-  const [mode, setMode] = useState<Mode>(config.rag.embedding_model_id ? config.rag.default_mode : 'keyword');
-  const [rootId, setRootId] = useState('');
-  const [extensions, setExtensions] = useState('');
-  const [topK, setTopK] = useState(String(config.rag.top_k));
-  const [rerank, setRerank] = useState(false);
+  const [mode, setMode] = useState<Mode>(config.rag.embedding_model_id ? initialQuery?.mode || config.rag.default_mode : 'keyword');
+  const [rootId, setRootId] = useState(initialQuery?.root_ids[0] || '');
+  const [extraRootIds, setExtraRootIds] = useState(initialQuery?.root_ids.slice(1) || []);
+  const [documentIds, setDocumentIds] = useState(initialQuery?.document_ids ?? null);
+  const [extensions, setExtensions] = useState(initialQuery?.extensions.join(', ') || '');
+  const [topK, setTopK] = useState(String(initialQuery?.top_k || config.rag.top_k));
+  const [rerank, setRerank] = useState(initialQuery?.rerank ?? false);
+  const [filterOpen, setFilterOpen] = useState(!!initialQuery?.filters && Object.values(initialQuery.filters).some(Boolean));
+  const [favoriteOnly, setFavoriteOnly] = useState(initialQuery?.filters?.favorite ?? false);
+  const [tags, setTags] = useState(initialQuery?.filters?.tags?.join('，') || '');
+  const [from, setFrom] = useState(initialQuery?.filters?.modified_from || '');
+  const [to, setTo] = useState(initialQuery?.filters?.modified_to || '');
+  const [minSize, setMinSize] = useState(initialQuery?.filters?.min_size == null ? '' : String(initialQuery.filters.min_size));
+  const [maxSize, setMaxSize] = useState(initialQuery?.filters?.max_size == null ? '' : String(initialQuery.filters.max_size));
+  const [presentation, setPresentation] = useState<'chunks' | 'documents' | 'table'>('chunks');
+  const [sort, setSort] = useState('score');
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [editing, setEditing] = useState<SearchHit | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [saving, setSaving] = useState<SearchQuery | null>(null);
+  const [history, setHistory] = useState<string[]>(() => {
+    try {
+      const data: unknown = JSON.parse(sessionStorage.getItem('document-indexer-search-history') || '[]');
+      return Array.isArray(data) ? data.filter((item): item is string => typeof item === 'string').slice(0, 20) : [];
+    } catch { return []; }
+  });
   const [result, setResult] = useState<SearchResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const controller = useRef<AbortController | null>(null);
-  const removedRoot = !!rootId && !roots.some((root) => root.id === rootId);
+  const removedRoot = [rootId, ...extraRootIds].filter(Boolean).some((id) => !roots.some((root) => root.id === id));
   useEffect(() => () => controller.current?.abort(), []);
   useEffect(() => {
     if (directory) setRootId(directory.root_id);
@@ -96,14 +129,22 @@ export default function SearchView({
     controller.current?.abort();
     setBusy(false);
     setResult(null);
+    setSelected([]);
+    setExpanded([]);
     setError('');
-  }, [mode, rootId, extensions, topK, rerank, config.rag.embedding_model_id, config.rag.reranker_model_id]);
+  }, [mode, rootId, extraRootIds, documentIds, extensions, topK, rerank, favoriteOnly, tags, from, to, minSize, maxSize, config.rag.embedding_model_id, config.rag.reranker_model_id]);
   useEffect(() => {
     if (!config.rag.embedding_model_id) setMode('keyword');
   }, [config.rag.embedding_model_id]);
   function changeDirectory(next: DirectoryScope | null) {
     if (!next) setRootId('');
+    setExtraRootIds([]);
     onDirectoryChange(next);
+  }
+  function buildRequest(): SearchQuery | null {
+    const filters: DocumentFilters = { favorite: favoriteOnly, tags: tags.split(/[,，\n]/).map((tag) => tag.trim()).filter(Boolean), modified_from: from || null, modified_to: to || null, min_size: minSize === '' ? null : Number(minSize), max_size: maxSize === '' ? null : Number(maxSize) };
+    if ((from && to && from > to) || [filters.min_size, filters.max_size].some((n) => n != null && (!Number.isSafeInteger(n) || n < 0)) || (filters.min_size != null && filters.max_size != null && filters.min_size > filters.max_size)) { notify('请输入有效的日期和文件大小范围。', 'error'); return null; }
+    return { query: query.trim(), mode, top_k: Number(topK), root_ids: directory ? [directory.root_id] : rootId ? [rootId, ...extraRootIds] : [], directory, document_ids: documentIds, filters, extensions: extensions.split(/[,，\s]+/).map((ext) => ext.replace(/^\./, '').toLowerCase()).filter(Boolean), rerank: rerank && !!config.rag.reranker_model_id };
   }
   async function search() {
     if (!query.trim()) return;
@@ -120,6 +161,8 @@ export default function SearchView({
       notify('结果数量应为 1 至 50 之间的整数。', 'error');
       return;
     }
+    const body = buildRequest();
+    if (!body) return;
     controller.current?.abort();
     const request = new AbortController();
     controller.current = request;
@@ -127,21 +170,17 @@ export default function SearchView({
     setError('');
     setResult(null);
     setSubmittedQuery(query.trim());
+    setSelected([]);
+    setExpanded([]);
+    setHistory((previous) => {
+      const next = [body.query, ...previous.filter((item) => item !== body.query)].slice(0, 20);
+      try { sessionStorage.setItem('document-indexer-search-history', JSON.stringify(next)); } catch { /* session storage unavailable */ }
+      return next;
+    });
     try {
       const response = await api<SearchResponse>('/search', {
         method: 'POST',
-        body: JSON.stringify({
-          query: query.trim(),
-          mode,
-          top_k: top,
-          root_ids: directory ? [directory.root_id] : rootId ? [rootId] : [],
-          directory,
-          extensions: extensions
-            .split(/[,，\s]+/)
-            .map((extension) => extension.replace(/^\./, '').toLowerCase())
-            .filter(Boolean),
-          rerank: rerank && !!config.rag.reranker_model_id,
-        }),
+        body: JSON.stringify(body),
         signal: request.signal,
       });
       if (!request.signal.aborted && controller.current === request) setResult(response);
@@ -150,6 +189,34 @@ export default function SearchView({
     } finally {
       if (!request.signal.aborted) setBusy(false);
     }
+  }
+  const hits = [...(result?.results || [])];
+  if (sort !== 'score') hits.sort((a,b) => sort === 'name' ? a.title.localeCompare(b.title, 'zh-CN') : sort === 'size' ? (b.file_size ?? -1) - (a.file_size ?? -1) : (b.modified_at || '').localeCompare(a.modified_at || ''));
+  const grouped = new Map<string, SearchHit[]>();
+  for (const hit of hits) {
+    const values = grouped.get(hit.document_id) || [];
+    values.push(hit);
+    grouped.set(hit.document_id, values);
+  }
+  const allIds = [...grouped.keys()];
+  function toggle(id: string, checked: boolean) {
+    setSelected((items) => checked ? [...new Set([...items,id])] : items.filter((item) => item !== id));
+  }
+  function resultCard(hit: SearchHit, index: number) {
+    return <div className="search-result-wrap" key={hit.chunk_id + '-' + index}>
+      <button className="search-result" onClick={() => onPreview(hit)}>
+        <div className="result-top"><FileBadge extension={hit.extension} /><div><h3>{hit.title}</h3><p>{hit.path}</p></div><ArrowUpRight size={18} /></div>
+        <p className="result-snippet"><Highlight text={hit.snippet || hit.text.slice(0,320)} query={submittedQuery} /></p>
+        <div className="result-meta"><span title={hit.visual_source || undefined}><BookOpen size={13} />{hit.visual_source ? '图片语义 · ' + visualSourceLabel(hit.visual_source) : '片段 ' + (hit.chunk_index + 1)}</span>
+          <span>{roots.find((root) => root.id === hit.root_id)?.name || '资料库'}</span>
+          <div>{hit.lexical_score != null && <span>BM25 {hit.lexical_score.toFixed(2)}</span>}{hit.vector_score != null && <span>向量 {hit.vector_score.toFixed(3)}</span>}{hit.rerank_score != null && <span>重排 {hit.rerank_score.toFixed(3)}</span>}</div></div>
+      </button>
+      <div className="search-hit-actions">
+        <label className="catalog-check"><input type="checkbox" aria-label={'选择搜索文档 ' + hit.title + ' 片段 ' + (hit.chunk_index + 1)} checked={selected.includes(hit.document_id)} onChange={(event) => toggle(hit.document_id,event.target.checked)} />选择文档</label>
+        <Button variant="ghost" aria-label={'编辑资料属性 ' + hit.title} onClick={() => setEditing(hit)}><Star size={15} />资料属性</Button>
+        <Button variant="ghost" onClick={() => onChatDocuments([hit.document_id])}><MessageSquare size={15} />文档问答</Button>
+      </div>
+    </div>;
   }
   return (
     <div className="page-scroll">
@@ -169,11 +236,13 @@ export default function SearchView({
           <Search size={22} />
           <input
             aria-label="搜索内容"
+            list="search-history-suggestions"
             placeholder="输入关键词，或描述你要寻找的内容…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             autoFocus
           />
+          <datalist id="search-history-suggestions">{history.map((item) => <option key={item} value={item} />)}</datalist>
           <Button type="submit" disabled={!query.trim()} busy={busy}>
             搜索
             <ArrowRight size={16} />
@@ -201,6 +270,7 @@ export default function SearchView({
             value={rootId}
             onChange={(value) => {
               setRootId(value);
+              setExtraRootIds([]);
               onDirectoryChange(null);
             }}
           >
@@ -240,6 +310,21 @@ export default function SearchView({
             </button>
           )}
         </div>
+        <div className="catalog-filter-row search-advanced-row">
+          <Button variant="secondary" aria-expanded={filterOpen} onClick={() => setFilterOpen((open) => !open)}><Filter size={15} />高级筛选<ChevronDown size={14} /></Button>
+          {extraRootIds.length > 0 && <span>{extraRootIds.length + 1} 个资料库</span>}
+          {documentIds !== null && <Button variant="secondary" onClick={() => setDocumentIds(null)}>限定 {documentIds.length} 个文档 · 清除</Button>}
+          <Button variant="ghost" disabled={!query.trim()} onClick={() => { const body = buildRequest(); if (body) setSaving(body); }}><Bookmark size={15} />保存搜索条件</Button>
+          {history.length > 0 && <Button variant="ghost" onClick={() => { setHistory([]); try { sessionStorage.removeItem('document-indexer-search-history'); } catch { /* storage unavailable */ } }}>清除本次会话搜索历史</Button>}
+        </div>
+        {filterOpen && <div className="catalog-advanced">
+          <label className="catalog-check"><input type="checkbox" checked={favoriteOnly} onChange={(event) => setFavoriteOnly(event.target.checked)} />仅搜索收藏</label>
+          <label>标签（全部匹配）<TextInput aria-label="搜索标签" value={tags} onChange={(event) => setTags(event.target.value)} placeholder="以逗号分隔" /></label>
+          <label>修改日期起（UTC）<TextInput aria-label="修改日期起" type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+          <label>修改日期止（UTC）<TextInput aria-label="修改日期止" type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
+          <label>最小文件大小（字节）<TextInput aria-label="最小文件大小" type="number" min="0" step="1" value={minSize} onChange={(event) => setMinSize(event.target.value)} /></label>
+          <label>最大文件大小（字节）<TextInput aria-label="最大文件大小" type="number" min="0" step="1" value={maxSize} onChange={(event) => setMaxSize(event.target.value)} /></label>
+        </div>}
         {directory && (
           <DirectoryScopeControl
             directory={directory}
@@ -292,8 +377,8 @@ export default function SearchView({
                   <Button
                     variant="secondary"
                     onClick={() => {
-                      setRootId('');
-                      setExtensions('');
+                      setRootId(''); setExtraRootIds([]); setDocumentIds(null);
+                      setExtensions(''); setFavoriteOnly(false); setTags(''); setFrom(''); setTo(''); setMinSize(''); setMaxSize('');
                       onDirectoryChange(null);
                     }}
                   >
@@ -304,48 +389,26 @@ export default function SearchView({
                 试试更简短的关键词，或扩大检索范围。
               </EmptyState>
             ) : (
-              <div className="search-results">
-                {result.results.map((hit, index) => (
-                  <button
-                    className="search-result"
-                    key={`${hit.chunk_id}-${index}`}
-                    onClick={() => onPreview(hit)}
-                  >
-                    <div className="result-top">
-                      <FileBadge extension={hit.extension} />
-                      <div>
-                        <h3>{hit.title}</h3>
-                        <p>{hit.path}</p>
-                      </div>
-                      <ArrowUpRight size={18} />
-                    </div>
-                    <p className="result-snippet">
-                      <Highlight
-                        text={hit.snippet || hit.text.slice(0, 320)}
-                        query={submittedQuery}
-                      />
-                    </p>
-                    <div className="result-meta">
-                      <span title={hit.visual_source || undefined}>
-                        <BookOpen size={13} />
-                        {hit.visual_source ? '图片语义 · ' + visualSourceLabel(hit.visual_source) : '片段 ' + (hit.chunk_index + 1)}
-                      </span>
-                      <span>{roots.find((root) => root.id === hit.root_id)?.name || '资料库'}</span>
-                      <div>
-                        {hit.lexical_score != null && (
-                          <span>BM25 {hit.lexical_score.toFixed(2)}</span>
-                        )}
-                        {hit.vector_score != null && (
-                          <span>向量 {hit.vector_score.toFixed(3)}</span>
-                        )}
-                        {hit.rerank_score != null && (
-                          <span>重排 {hit.rerank_score.toFixed(3)}</span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                ))}
-              </div>
+              <>
+                <div className="catalog-filter-row search-result-tools">
+                  <label className="catalog-check"><input type="checkbox" aria-label="选择全部搜索文档" checked={allIds.length > 0 && selected.length === allIds.length} onChange={(event) => setSelected(event.target.checked ? allIds : [])} />已选 {selected.length} / {allIds.length} 个文档</label>
+                  <select aria-label="搜索结果显示方式" value={presentation} onChange={(event) => setPresentation(event.target.value as typeof presentation)}><option value="chunks">相关片段</option><option value="documents">按文件聚合</option><option value="table">文档表格</option></select>
+                  <select aria-label="搜索结果排序" value={sort} onChange={(event) => setSort(event.target.value)}><option value="score">检索相关性</option><option value="name">文件名</option><option value="date">最近修改</option><option value="size">文件大小</option></select>
+                  <Button variant="secondary" disabled={!selected.length} onClick={() => setAdding(true)}><Bookmark size={15} />加入资料集</Button>
+                  <Button variant="secondary" disabled={!selected.length} onClick={() => onChatDocuments(selected)}><MessageSquare size={15} />所选文档问答</Button>
+                  {!!selected.length && <select aria-label="搜索文档 AI 分析" value="" onChange={(event) => { if (event.target.value) onChatDocuments(selected,event.target.value); }}><option value="">AI 阅读与分析…</option>{documentPrompts.slice(1).map(([label,prompt]) => <option key={label} value={prompt}>{label}</option>)}</select>}
+                </div>
+                {presentation === 'chunks' ? <div className="search-results">{hits.map(resultCard)}</div> : presentation === 'documents' ?
+                  <div className="search-results">{[...grouped].map(([id,values]) => <div className="search-group" key={id}>
+                    {resultCard(values[0],0)}
+                    {values.length > 1 && <Button variant="ghost" aria-expanded={expanded.includes(id)} onClick={() => setExpanded((items) => items.includes(id) ? items.filter((item) => item !== id) : [...items,id])}>{expanded.includes(id) ? '收起' : '展开'}其余 {values.length - 1} 个匹配片段</Button>}
+                    {expanded.includes(id) && values.slice(1).map((hit,i) => resultCard(hit,i+1))}
+                  </div>)}</div> :
+                  <div className="catalog-table-wrap"><table className="catalog-table"><thead><tr><th scope="col">选择</th><th scope="col">文件</th><th scope="col">匹配片段</th><th scope="col">修改时间</th><th scope="col">大小</th><th scope="col">操作</th></tr></thead><tbody>{[...grouped].map(([id,values]) => {
+                    const hit = values[0];
+                    return <tr key={id}><td><input type="checkbox" aria-label={'选择搜索文档 ' + hit.title} checked={selected.includes(id)} onChange={(event) => toggle(id,event.target.checked)} /></td><td><button className="catalog-table-title" onClick={() => onPreview(hit)}><FileBadge extension={hit.extension} /><span><strong>{hit.title}</strong><small>{hit.path}</small></span></button></td><td>{values.length}</td><td>{hit.modified_at ? formatDate(hit.modified_at) : '—'}</td><td>{fileSize(hit.file_size)}</td><td><Button variant="ghost" aria-label={'编辑资料属性 ' + hit.title} onClick={() => setEditing(hit)}><Star size={15} /></Button><Button variant="ghost" aria-label={'与文档对话 ' + hit.title} onClick={() => onChatDocuments([id])}><MessageSquare size={15} /></Button></td></tr>;
+                  })}</tbody></table></div>}
+              </>
             )}
           </>
         ) : (
@@ -377,6 +440,9 @@ export default function SearchView({
             </div>
           )
         )}
+        {editing && <MetadataDialog id={editing.document_id} title={editing.title} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); notify('资料属性已保存'); }} />}
+        {adding && <CollectionDialog ids={selected} onClose={() => setAdding(false)} onSaved={() => { setAdding(false); notify('资料集已保存'); }} />}
+        {saving && <CollectionDialog search={saving} onClose={() => setSaving(null)} onSaved={() => { setSaving(null); notify('搜索条件已保存'); }} />}
       </div>
     </div>
   );
