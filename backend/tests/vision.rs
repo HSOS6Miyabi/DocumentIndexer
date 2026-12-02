@@ -185,7 +185,6 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
     task.abort();
 }
 
-
 async fn image_response(state: &Arc<AppState>, uri: &str) -> (u16, Vec<u8>) {
     let response = router(state.clone())
         .oneshot(
