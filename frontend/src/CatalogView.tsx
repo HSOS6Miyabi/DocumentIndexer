@@ -3,6 +3,7 @@ import { ArrowRight, FolderOpen, Search, Star, Tag, BookOpen, Plus, Trash2, Mess
 import { api, errorText } from './api';
 import { Button, EmptyState, FileBadge, PageHeader, TextInput, Modal, formatDate } from './ui';
 import { CollectionDialog, MetadataDialog } from './CatalogDialogs';
+import SelectedDocumentActions from './SelectedDocumentActions';
 import { getCollections, getCollection, changeMembers, fileSize, type Collection, type CatalogDocument, type CatalogPage, type SearchQuery, documentPrompts } from './catalog';
 import type { DocumentReference, SourceRoot } from './types';
 import type { Notify } from './App';
@@ -117,6 +118,7 @@ export default function CatalogView({ roots, onDocument, onSearch, onChat, notif
         {data && <>
           <div className="catalog-filter-row">
             <label className="catalog-check"><input type="checkbox" aria-label="选择本页文档" checked={data.documents.length > 0 && selected.length === data.documents.length} disabled={!data.documents.length} onChange={(event) => setSelected(event.target.checked ? data.documents.map((doc) => doc.id) : [])} />已选 {selected.length} / {data.total}</label>
+            <SelectedDocumentActions documents={data.documents.filter((doc) => selected.includes(doc.id)).map((doc) => ({id:doc.id,title:doc.title}))} roots={roots} notify={notify} onChanged={reload} />
             <Button variant="secondary" disabled={!selected.length} onClick={() => setAdding(true)}><Plus size={15} />添加至资料集</Button>
             <Button variant="secondary" disabled={!selected.length} onClick={() => onChat(selected)}><MessageSquare size={15} />所选文档问答</Button>
             {selected.length > 0 && <select aria-label="所选文档 AI 操作" value="" onChange={(event) => { if (event.target.value) onChat(selected, event.target.value); }}><option value="">AI 阅读与分析…</option>{documentPrompts.slice(1).map(([name,prompt]) => <option key={name} value={prompt}>{name}</option>)}</select>}

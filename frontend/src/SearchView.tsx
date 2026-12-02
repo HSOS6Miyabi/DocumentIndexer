@@ -25,6 +25,8 @@ import type {
 import { modeDescriptions, modeLabels } from './types';
 import { api, errorText } from './api';
 import { MetadataDialog, CollectionDialog } from './CatalogDialogs';
+import SelectedDocumentActions from './SelectedDocumentActions';
+import { ResultThumbnail } from './ResultThumbnail';
 import { fileSize, type DocumentFilters, type SearchQuery, documentPrompts } from './catalog';
 import { formatDate } from './ui';
 import type { Notify } from './App';
@@ -99,7 +101,7 @@ export default function SearchView({
   const [to, setTo] = useState(initialQuery?.filters?.modified_to || '');
   const [minSize, setMinSize] = useState(initialQuery?.filters?.min_size == null ? '' : String(initialQuery.filters.min_size));
   const [maxSize, setMaxSize] = useState(initialQuery?.filters?.max_size == null ? '' : String(initialQuery.filters.max_size));
-  const [presentation, setPresentation] = useState<'chunks' | 'documents' | 'table'>('chunks');
+  const [presentation, setPresentation] = useState<'chunks' | 'documents' | 'table' | 'grid'>('chunks');
   const [sort, setSort] = useState('score');
   const [expanded, setExpanded] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -394,8 +396,9 @@ export default function SearchView({
               <>
                 <div className="catalog-filter-row search-result-tools">
                   <label className="catalog-check"><input type="checkbox" aria-label="选择全部搜索文档" checked={allIds.length > 0 && selected.length === allIds.length} onChange={(event) => setSelected(event.target.checked ? allIds : [])} />已选 {selected.length} / {allIds.length} 个文档</label>
-                  <select aria-label="搜索结果显示方式" value={presentation} onChange={(event) => setPresentation(event.target.value as typeof presentation)}><option value="chunks">相关片段</option><option value="documents">按文件聚合</option><option value="table">文档表格</option></select>
+                  <select aria-label="搜索结果显示方式" value={presentation} onChange={(event) => setPresentation(event.target.value as typeof presentation)}><option value="chunks">相关片段</option><option value="documents">按文件聚合</option><option value="table">文档表格</option><option value="grid">缩略图</option></select>
                   <select aria-label="搜索结果排序" value={sort} onChange={(event) => setSort(event.target.value)}><option value="score">检索相关性</option><option value="name">文件名</option><option value="date">最近修改</option><option value="size">文件大小</option></select>
+                  <SelectedDocumentActions documents={allIds.filter((id) => selected.includes(id)).map((id) => ({id,title:grouped.get(id)![0].title}))} roots={roots} notify={notify} onChanged={() => {setSelected([]); void search();}} />
                   <Button variant="secondary" disabled={!selected.length} onClick={() => setAdding(true)}><Bookmark size={15} />加入资料集</Button>
                   <Button variant="secondary" disabled={!selected.length} onClick={() => onChatDocuments(selected)}><MessageSquare size={15} />所选文档问答</Button>
                   {!!selected.length && <select aria-label="搜索文档 AI 分析" value="" onChange={(event) => { if (event.target.value) onChatDocuments(selected,event.target.value); }}><option value="">AI 阅读与分析…</option>{documentPrompts.slice(1).map(([label,prompt]) => <option key={label} value={prompt}>{label}</option>)}</select>}
@@ -406,6 +409,7 @@ export default function SearchView({
                     {values.length > 1 && <Button variant="ghost" aria-expanded={expanded.includes(id)} onClick={() => setExpanded((items) => items.includes(id) ? items.filter((item) => item !== id) : [...items,id])}>{expanded.includes(id) ? '收起' : '展开'}其余 {values.length - 1} 个匹配片段</Button>}
                     {expanded.includes(id) && values.slice(1).map((hit,i) => resultCard(hit,i+1))}
                   </div>)}</div> :
+                  presentation === 'grid' ? <div className="catalog-thumbnail-grid">{[...grouped].map(([id,values]) => {const hit = values[0]; return <article className="catalog-grid-card" key={id}><button className="catalog-grid-preview" onClick={() => onPreview(hit)}><ResultThumbnail hit={hit} /><strong title={hit.title}>{hit.title}</strong><small>{values.length} 个匹配片段 · {fileSize(hit.file_size)}</small></button><label className="catalog-check"><input type="checkbox" aria-label={'选择搜索文档 ' + hit.title} checked={selected.includes(id)} onChange={(event) => toggle(id,event.target.checked)} />选择</label><Button variant="ghost" onClick={() => onChatDocuments([id])}>文档问答</Button></article>;})}</div> :
                   <div className="catalog-table-wrap"><table className="catalog-table"><thead><tr><th scope="col">选择</th><th scope="col">文件</th><th scope="col">匹配片段</th><th scope="col">修改时间</th><th scope="col">大小</th><th scope="col">操作</th></tr></thead><tbody>{[...grouped].map(([id,values]) => {
                     const hit = values[0];
                     return <tr key={id}><td><input type="checkbox" aria-label={'选择搜索文档 ' + hit.title} checked={selected.includes(id)} onChange={(event) => toggle(id,event.target.checked)} /></td><td><button className="catalog-table-title" onClick={() => onPreview(hit)}><FileBadge extension={hit.extension} /><span><strong>{hit.title}</strong><small>{hit.path}</small></span></button></td><td>{values.length}</td><td>{hit.modified_at ? formatDate(hit.modified_at) : '—'}</td><td>{fileSize(hit.file_size)}</td><td><Button variant="ghost" aria-label={'编辑资料属性 ' + hit.title} onClick={() => setEditing(hit)}><Star size={15} /></Button><Button variant="ghost" aria-label={'与文档对话 ' + hit.title} onClick={() => onChatDocuments([id])}><MessageSquare size={15} /></Button></td></tr>;
