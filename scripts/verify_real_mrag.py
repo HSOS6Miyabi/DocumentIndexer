@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import zipfile
@@ -29,6 +30,7 @@ EMBEDDING_REVISION = 'e8f8c211226b894fcb81acc59f3b34ba3efd5f42'
 QUERIES = {'01': '一只猫', '02': '一杯咖啡', '03': '一枚正在发射的火箭'}
 FORMATS = ('png', 'jpg', 'webp', 'gif', 'docx', 'pptx', 'xlsx', 'pdf', 'odt', 'epub')
 MAX_REQUEST_BYTES = 20 * 1024 * 1024
+LONG_EPUB_ASSET = 'images/' + 'nested-directory/' * 40 + 'image.png'
 
 
 def check(condition: bool, message: str) -> None:
@@ -156,7 +158,7 @@ def model_server(models):
         thread.join(timeout=10)
 
 
-def make_samples(directory: Path) -> list[dict]:
+def make_samples(directory: Path, long_asset_paths: bool = False) -> list[dict]:
     from PIL import Image
     from skimage import data
     from docx import Document
@@ -209,6 +211,7 @@ def make_samples(directory: Path) -> list[dict]:
                 '<manifest:file-entry manifest:full-path="Pictures/image.png" manifest:media-type="image/png"/>'
                 '</manifest:manifest>')
             archive.write(png, 'Pictures/image.png')
+        epub_asset = LONG_EPUB_ASSET if long_asset_paths else 'image.png'
         with zipfile.ZipFile(directory / (stem + '.epub'), 'w', zipfile.ZIP_DEFLATED) as archive:
             archive.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
             archive.writestr('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" '
@@ -219,15 +222,15 @@ def make_samples(directory: Path) -> list[dict]:
                 'xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
                 f'<dc:identifier id="id">urn:uuid:sample-{number}</dc:identifier><dc:title>Visual sample</dc:title>'
                 '<dc:language>en</dc:language></metadata><manifest><item id="page" href="page.xhtml" '
-                'media-type="application/xhtml+xml"/><item id="image" href="image.png" media-type="image/png"/>'
+                f'media-type="application/xhtml+xml"/><item id="image" href="{epub_asset}" media-type="image/png"/>'
                 '<item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/></manifest>'
                 '<spine toc="toc"><itemref idref="page"/></spine></package>')
             archive.writestr('page.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Visual sample</title>'
-                '</head><body><p>Visual sample</p><img src="image.png" alt="Visual sample"/></body></html>')
+                f'</head><body><p>Visual sample</p><img src="{epub_asset}" alt="Visual sample"/></body></html>')
             archive.writestr('toc.ncx', '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
                 '<head/><docTitle><text>Visual sample</text></docTitle><navMap><navPoint id="page" playOrder="1">'
                 '<navLabel><text>Visual sample</text></navLabel><content src="page.xhtml"/></navPoint></navMap></ncx>')
-            archive.write(png, 'image.png')
+            archive.write(png, epub_asset)
         for extension in FORMATS:
             path = directory / f'{stem}.{extension}'
             samples.append({'file': path.name, 'subject': number, 'extension': extension,
@@ -245,6 +248,7 @@ class Application:
         self.log = (self.output / 'application.log').open('ab')
         environment = {key: value for key, value in os.environ.items() if not key.startswith('DOCUMENT_INDEXER_')}
         environment['DOCUMENT_INDEXER_TOKEN'] = self.token
+        environment['RUST_LOG'] = 'document_indexer=info'
         self.process = subprocess.Popen([str(self.binary), 'serve', '--listen', '127.0.0.1:0',
                                          '--data-dir', str(self.directory)], env=environment,
                                         stdout=self.log, stderr=subprocess.STDOUT)
@@ -324,7 +328,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix='document-indexer-real-mrag-') as temporary, model_server(models) as provider:
             workspace = Path(temporary)
             folder = workspace / 'samples'
-            report['samples'] = make_samples(folder)
+            version = tuple(map(int, report['version'].split()[-1].split('.')))
+            long_asset_paths = version >= (0, 1, 15)
+            report['samples'] = make_samples(folder, long_asset_paths=long_asset_paths)
             shutil.copytree(folder, output / 'samples')
             application = Application(binary, workspace / 'data', output)
             try:
@@ -365,11 +371,14 @@ def main():
                                 check(hit['visual_source'] == 'PDF 第 2 页', f'Wrong PDF page: {hit}')
                             if mode == 'vector':
                                 if extension not in ('pdf',):
-                                    params = {} if extension in ('png', 'jpg', 'webp', 'gif') else {'asset': hit['visual_source']}
+                                    embedded = extension not in ('png', 'jpg', 'webp', 'gif')
+                                    params = ({'chunk': hit['chunk_id']} if long_asset_paths else {'asset': hit['visual_source']}) if embedded else {}
                                     raw = application.request('/documents/' + hit['document_id'] + '/image?' + urlencode(params), raw=True)
-                                    if params:
+                                    if embedded:
+                                        if extension == 'epub' and long_asset_paths:
+                                            check(hit['visual_source'] == LONG_EPUB_ASSET, 'EPUB asset path changed')
                                         with zipfile.ZipFile(folder / expected) as archive:
-                                            expected_raw = archive.read(params['asset'])
+                                            expected_raw = archive.read(hit['visual_source'])
                                     else:
                                         expected_raw = (folder / expected).read_bytes()
                                     check(raw == expected_raw, f'Image preview differs from source: {expected}')
@@ -383,9 +392,21 @@ def main():
                     check(sorted(locations) == sorted(expected_locations), f'Unexpected PDF visual chunks: {locations}')
                     report['pdf_visual_chunks'] = locations
                     report['checks'].append('blank PDF pages have no visual chunks; each illustrated page remains searchable')
+                if long_asset_paths:
+                    epub_hits = [entry['results'][0] for entry in report['queries'] if entry['extension'] == 'epub' and entry['mode'] == 'vector']
+                    first, second = epub_hits[:2]
+                    for params in ({'chunk': second['chunk_id']}, {'chunk': first['chunk_id'], 'asset': LONG_EPUB_ASSET}):
+                        try:
+                            application.request('/documents/' + first['document_id'] + '/image?' + urlencode(params), raw=True)
+                        except HTTPError as error:
+                            check(error.code == 400, f'Unexpected image lookup error: {error.code}')
+                        else:
+                            raise AssertionError('Invalid image chunk lookup succeeded')
+                    report['checks'].append('complete EPUB asset paths and document-scoped image chunk lookups')
                 if args.ui_script:
                     subprocess.run(['node', str(args.ui_script.resolve()), application.url, str(output)],
-                                   env={**os.environ, 'DOCUMENT_INDEXER_TEST_TOKEN': application.token}, check=True, timeout=240)
+                                   env={**os.environ, 'DOCUMENT_INDEXER_TEST_TOKEN': application.token,
+                                        'DOCUMENT_INDEXER_LONG_ASSET': '1' if long_asset_paths else '0'}, check=True, timeout=240)
                     report['checks'].append('desktop and mobile browser search and original-image preview')
                 before = len(models.calls)
                 application.request('/roots/' + root['id'] + '/scan', {})
