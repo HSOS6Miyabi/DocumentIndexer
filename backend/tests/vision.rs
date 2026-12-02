@@ -1,8 +1,10 @@
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{Json, Router, body::Body, extract::State, http::Request, routing::post};
 use document_indexer::{
+    app::{AppState, router},
     core::Engine,
     types::{AppConfig, ModelConfig, SearchRequest},
 };
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -12,6 +14,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+use tower::ServiceExt;
 
 #[derive(Default)]
 struct Model {
@@ -58,7 +61,8 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
     archive
         .write_all(b"<document><p>Native document text</p></document>")
         .unwrap();
-    archive.start_file("Pictures/photo.png", options).unwrap();
+    let asset = format!("Pictures/{}图 #+%.png", "nested-directory/".repeat(40));
+    archive.start_file(&asset, options).unwrap();
     archive.write_all(png).unwrap();
     archive.finish().unwrap();
 
@@ -97,7 +101,7 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
     );
     assert!(
         hits.iter()
-            .any(|hit| { hit.visual_source.as_deref() == Some("Pictures/photo.png") })
+            .any(|hit| { hit.visual_source.as_deref() == Some(asset.as_str()) })
     );
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
 
@@ -178,5 +182,127 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
             .unwrap()
             .is_empty()
     );
+    task.abort();
+}
+
+
+async fn image_response(state: &Arc<AppState>, uri: &str) -> (u16, Vec<u8>) {
+    let response = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("host", "localhost")
+                .header("authorization", "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn image_chunk_preview_uses_the_full_asset_path_and_document_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("documents");
+    fs::create_dir(&folder).unwrap();
+    let state = AppState::open(
+        &temp.path().join("index"),
+        Some("test-token".into()),
+        vec!["localhost".into()],
+        vec![],
+    )
+    .unwrap();
+    let root = state
+        .engine
+        .add_root(folder.to_str().unwrap(), None, false)
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if state
+                .engine
+                .list_roots()
+                .unwrap()
+                .iter()
+                .any(|r| r.id == root.id && r.last_scan.is_some() && r.status == "ready")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let png = include_bytes!("../test-data/ocr-sample.png");
+    let asset = format!("Pictures/{}image.png", "nested-directory/".repeat(40));
+    for name in ["first.odt", "second.odt"] {
+        let mut archive = zip::ZipWriter::new(fs::File::create(folder.join(name)).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file("content.xml", options).unwrap();
+        archive
+            .write_all(b"<document><p>Native document text</p></document>")
+            .unwrap();
+        archive.start_file(&asset, options).unwrap();
+        archive.write_all(png).unwrap();
+        archive.finish().unwrap();
+    }
+    let model = Arc::new(Model::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/vision", listener.local_addr().unwrap());
+    let service = Router::new()
+        .route("/vision", post(describe))
+        .with_state(model);
+    let task = tokio::spawn(async move {
+        axum::serve(listener, service).await.unwrap();
+    });
+    let mut config = AppConfig::default();
+    config.models.push(ModelConfig {
+        id: "vision".into(),
+        name: "Vision".into(),
+        endpoint,
+        model: "test".into(),
+        ..Default::default()
+    });
+    config.indexing.vision.model_id = Some("vision".into());
+    scan(state.engine.clone(), root.id.clone(), config.clone()).await;
+    let hits = state
+        .engine
+        .keyword_search(
+            &SearchRequest {
+                query: "雪山".into(),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(
+        hits.iter()
+            .all(|hit| hit.visual_source.as_deref() == Some(asset.as_str()))
+    );
+    let base = format!("/api/documents/{}/image", hits[0].document_id);
+    let uri = format!("{base}?chunk={}", hits[0].chunk_id);
+    assert_eq!(image_response(&state, &uri).await, (200, png.to_vec()));
+    assert_eq!(
+        image_response(&state, &format!("{base}?asset={asset}")).await,
+        (200, png.to_vec())
+    );
+    assert_eq!(
+        image_response(&state, &format!("{base}?chunk={}", hits[1].chunk_id))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        image_response(&state, &format!("{uri}&asset={asset}"))
+            .await
+            .0,
+        400
+    );
+    config.indexing.vision.model_id = None;
+    scan(state.engine.clone(), root.id.clone(), config).await;
+    assert_eq!(image_response(&state, &uri).await.0, 400);
     task.abort();
 }

@@ -86,7 +86,7 @@ pub(crate) fn mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn package(extension: &str) -> bool {
+pub(crate) fn package(extension: &str) -> bool {
     matches!(
         extension,
         "docx"
@@ -260,32 +260,32 @@ impl Analyzer<'_> {
                 }
             }
         };
-        let label: String = label
+        let display_label: String = label
             .chars()
             .filter(|ch| !ch.is_control())
             .take(500)
             .collect();
-        let fragment = format!("\n\n[图片语义：{label}]\n{text}");
+        let fragment = format!("\n\n[图片语义：{display_label}]\n{text}");
         ensure!(
             self.output.text.len() + fragment.len() <= MAX_EXTRACTED_BYTES,
             "图片描述超过文档文本大小限制"
         );
         self.output.text.push_str(&fragment);
-        self.output.visuals.push((label, text));
+        self.output.visuals.push((label.to_owned(), text));
         Ok(())
     }
 
     async fn package_images(&mut self, extension: &str, bytes: &[u8]) -> Result<()> {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
         for index in 0..archive.len() {
-            if self.remaining == 0 {
-                self.warning("已达到文档视觉分析数量上限".into(), false);
-                break;
-            }
             let mut entry = archive.by_index(index)?;
             let name = entry.name().to_owned();
             if !media_path(extension, &name) || entry.is_dir() {
                 continue;
+            }
+            if self.remaining == 0 {
+                self.warning("已达到文档视觉分析数量上限".into(), false);
+                break;
             }
             if entry.size() > IMAGE_LIMIT as u64 {
                 self.warning(format!("{name}：图片超过 10 MiB"), false);

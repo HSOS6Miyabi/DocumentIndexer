@@ -22,7 +22,7 @@
 其他检查包括：
 
 - 27 个独立图片及内嵌图片下载结果与源文件字节一致，PDF 检索结果记录第二页。自 v0.1.14 起，还检查每份 PDF 的视觉索引只包含有图的第二页。
-- 390 和 1440 像素宽度下的浅色、深色界面，完成中文搜索、原始图片预览及 Word 内嵌图片预览，保存 12 张截图。
+- 390 和 1440 像素宽度下的浅色、深色界面，完成中文搜索、原始图片预览及 Word 内嵌图片预览，保存 12 张截图。v0.1.15 起增加 EPUB 长资源路径及内嵌图片预览，另保存 8 张截图。
 - 再次扫描未修改的文件时复用视觉索引；重启后仍可检索，且无需重新请求视觉模型。
 - 关闭视觉索引后，检查十种格式均无残留的图片语义结果，并确认 Word 原有正文仍可检索。
 
@@ -60,6 +60,53 @@ python scripts/verify_real_mrag.py \
 | `screenshots/` | 检索页面、独立图片及内嵌图片预览 |
 | `samples/` | 本次生成的 30 份测试文件 |
 | `application.log` | 测试程序运行日志 |
+
+## Ollama 图表检索
+
+图表检索可以使用独立的视觉模型配置，使描述包含指标、坐标轴、数据及实际变化趋势。测试使用两张包含相同年份、不同趋势的折线图，分别执行中文向量检索和混合检索。
+
+### 配置本地模型
+
+安装并启动 Ollama。以下命令会下载视觉模型及嵌入模型，并使用仓库中的 Modelfile 创建专用于图像语义检索的视觉模型：
+
+```bash
+ollama pull qwen2.5vl:3b
+ollama pull qwen3-embedding:0.6b
+ollama create docindexer-vision -f scripts/ollama-vision.Modelfile
+```
+
+在模型设置中添加以下两个模型：
+
+| 配置 | 视觉模型 | 嵌入模型 |
+| --- | --- | --- |
+| 类型 | LLM | Embedding |
+| 协议 | Ollama | OpenAI Embeddings |
+| 模型标识 | `docindexer-vision` | `qwen3-embedding:0.6b` |
+| 接口地址 | `http://127.0.0.1:11434/api/chat` | `http://127.0.0.1:11434/v1/embeddings` |
+| 超时 | 240 秒 | 240 秒 |
+
+视觉模型的参数可填写：
+
+```json
+{"options":{"temperature":0,"num_predict":240,"num_ctx":4096,"seed":931}}
+```
+
+将两个模型分别设为多模态语义索引模型及默认 Embedding 模型，保存并重新扫描资料库。远程部署时，接口地址应从 DocumentIndexer 服务所在的主机或容器访问。
+
+### 执行测试
+
+在 Linux 环境中安装 Python、Pillow 和 DejaVu Sans 字体，确保上述模型服务监听本机 11434 端口。在仓库根目录执行：
+
+```bash
+python -m pip install Pillow==11.3.0
+python scripts/verify_ollama_charts.py --binary /absolute/path/to/document-indexer --output chart-results
+```
+
+测试生成 2 张独立图片，记录 Ollama 版本、模型摘要、实际图像描述、检索排序及程序 SHA-256，要求 4 次查询的首条结果均正确。使用 `--vision-model qwen2.5vl:3b --min-top1 0` 可以独立测试基础模型并记录实际结果。
+
+v0.1.14 的实测使用 Ollama 0.40.19、Qwen2.5-VL 3B 和 Qwen3-Embedding 0.6B，基础模型的首条结果正确数为 2/4，应用 Modelfile 后为 4/4。本次测试样本为两张折线图，适用于验证趋势区分。完整记录：[基础模型](https://github.com/HSOS6Miyabi/DocumentIndexer/actions/runs/46736176800) · [图表识别配置](https://github.com/HSOS6Miyabi/DocumentIndexer/actions/runs/46737151726)。
+
+`Ollama chart retrieval` 工作流在主分支构建及发布成功后运行，也可手动执行；测试结果和原始图片保存为 `chart-results` 构建产物。
 
 ## 资料来源
 

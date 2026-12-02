@@ -75,6 +75,7 @@ pub(crate) fn open_office(bytes: Vec<u8>, extension: &str, strict: bool) -> Resu
 pub(crate) struct PreviewRequest {
     path: Option<String>,
     asset: Option<String>,
+    chunk: Option<String>,
     sheet: Option<usize>,
     row: Option<u32>,
     column: Option<u32>,
@@ -434,6 +435,20 @@ async fn image_response(
 ) -> ApiResult<Response> {
     let (bytes, mime) = blocking(move || {
         state.engine.with_file_read(|| {
+            let asset = if let Some(chunk) = &request.chunk {
+                ensure!(
+                    root.is_none() && request.asset.is_none(),
+                    "图片片段仅适用于已索引文档"
+                );
+                Some(
+                    state
+                        .engine
+                        .visual_source(&id, chunk)?
+                        .context("图片片段已失效，请重新搜索")?,
+                )
+            } else {
+                request.asset
+            };
             let path = if let Some(root) = root {
                 selected(
                     &state.engine,
@@ -449,7 +464,7 @@ async fn image_response(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let bytes = read_file(&path)?;
-            let bytes = if let Some(asset) = &request.asset {
+            let bytes = if let Some(asset) = &asset {
                 crate::vision::embedded_image(&extension, &bytes, asset)?
             } else {
                 ensure!(crate::vision::is_image(&extension), "不支持此图片格式");

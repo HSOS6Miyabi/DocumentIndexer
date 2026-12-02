@@ -1718,12 +1718,14 @@ test('vision settings persist model and per-document limit', async ({ page }) =>
 
 test('visual search result displays the exact embedded image', async ({ page }, info) => {
   await setup(page);
-  const visual = { ...hit, document_id: 'visual-doc', title: '插图.docx', extension: 'docx', visual_source: 'word/media/image1.png', text: '森林和山脉', snippet: '森林和山脉' };
+  const visual = { ...hit, document_id: 'visual-doc', title: '插图.docx', extension: 'docx', visual_source: 'word/media/' + 'nested-directory/'.repeat(40) + 'image1.png', text: '森林和山脉', snippet: '森林和山脉' };
   const png = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'ocr-sample.png'));
   await page.route('**/api/search', (route) => route.fulfill({ json: { results: [visual], mode: 'hybrid', took_ms: 5, warnings: [] } }));
   await page.route('**/api/documents/visual-doc?**', (route) => route.fulfill({ json: { ...visual, id: visual.document_id, content: visual.text, modified_at: null, offset: 0, total_characters: 5, next_offset: null } }));
   await page.route('**/api/documents/visual-doc/image?**', (route) => {
-    expect(new URL(route.request().url()).searchParams.get('asset')).toBe('word/media/image1.png');
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get('chunk')).toBe(visual.chunk_id);
+    expect(params.has('asset')).toBe(false);
     return route.fulfill({ body: png, contentType: 'image/png' });
   });
   await navigate(page, '搜索文件');
@@ -1731,7 +1733,10 @@ test('visual search result displays the exact embedded image', async ({ page }, 
   await page.getByRole('button', { name: '搜索', exact: true }).click();
   await page.getByRole('heading', { name: visual.title, exact: true }).click();
   const source = page.getByRole('complementary', { name: '来源预览' });
-  await expect(source.getByText('图片语义 · word/media/image1.png', { exact: true })).toBeVisible();
+  await expect(source.getByText('图片语义 · …/image1.png', { exact: true })).toBeVisible();
+  await expect(source.getByText('图片语义 · …/image1.png', { exact: true })).toHaveAttribute('title', visual.visual_source);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath('embedded-image-source.png'), fullPage: true, animations: 'disabled' });
   await source.getByRole('button', { name: '查看内嵌图片' }).click();
   const viewer = page.getByRole('dialog', { name: '图片预览' });
   await expect(viewer.getByRole('img', { name: 'image1.png' })).toBeVisible();

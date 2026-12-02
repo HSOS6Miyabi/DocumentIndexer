@@ -13,7 +13,7 @@ import type { Document, PreviewTarget } from './types';
 import { api, errorText } from './api';
 import { Button, CopyButton, FileBadge, IconButton, formatDate } from './ui';
 import OfficePreview from './OfficePreview';
-import { canPreviewFile, isEmbeddedImage, isImage } from './officeTypes';
+import { canPreviewFile, isEmbeddedImage, isImage, visualSourceLabel } from './officeTypes';
 
 const PAGE_SIZE = 50_000;
 
@@ -140,7 +140,7 @@ export default function SourcePreview({
         </div>
         {hit && (hit.text || hit.snippet) && (
           <section className="quoted-source">
-            <span className="eyebrow">{hit.visual_source ? '图片语义 · ' + hit.visual_source : '检索片段'}</span>
+            <span className="eyebrow" title={hit.visual_source || undefined}>{hit.visual_source ? '图片语义 · ' + visualSourceLabel(hit.visual_source) : '检索片段'}</span>
             <p>{hit.text || hit.snippet}</p>
           </section>
         )}
@@ -204,7 +204,7 @@ export default function SourcePreview({
           {document && <pre>{document.content || '本页没有可显示的文本。'}</pre>}
         </section>
       </div>
-      {officeOpen && <OfficePreview file={{ ...reference, initial_page: pdfPage, image_asset: officeOpen === 'asset' ? visualSource || undefined : undefined }} onClose={() => setOfficeOpen(null)} onReadText={() => setOfficeOpen(null)} />}
+      {officeOpen && <OfficePreview file={{ ...reference, initial_page: pdfPage, image_asset: officeOpen === 'asset' ? visualSource || undefined : undefined, image_chunk: officeOpen === 'asset' ? hit?.chunk_id : undefined }} onClose={() => setOfficeOpen(null)} onReadText={() => setOfficeOpen(null)} />}
     </aside>
   );
 }

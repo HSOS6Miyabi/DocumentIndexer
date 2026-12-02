@@ -47,6 +47,21 @@ try {
       await expect(preview.getByRole('region', { name: '图片内容', exact: true }).locator('img')).toBeVisible();
       await expect.poll(() => preview.getByRole('region', { name: '图片内容', exact: true }).locator('img').evaluate((image) => image.naturalWidth)).toBeGreaterThan(0);
       await page.screenshot({ path: join(screenshots, `${width}-${theme}-embedded.png`), animations: 'disabled' });
+      if (process.env.DOCUMENT_INDEXER_LONG_ASSET === '1') {
+        await page.getByRole('button', { name: '关闭图片预览', exact: true }).click();
+        await page.getByRole('button', { name: '关闭来源预览', exact: true }).click();
+        await page.getByRole('textbox', { name: '文件类型筛选', exact: true }).fill('epub');
+        await page.getByRole('button', { name: '搜索', exact: true }).click();
+        await expect(page.locator('.search-result').first()).toContainText('sample-01.epub');
+        await page.locator('.search-result').first().click();
+        const source = page.getByRole('complementary', { name: '来源预览', exact: true });
+        await expect(source.getByText('图片语义 · …/image.png', { exact: true })).toBeVisible();
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+        await page.screenshot({ path: join(screenshots, `${width}-${theme}-long-asset-source.png`), animations: 'disabled' });
+        await source.getByRole('button', { name: '查看内嵌图片', exact: true }).click();
+        await expect.poll(() => preview.locator('img').evaluate((image) => image.naturalWidth)).toBeGreaterThan(0);
+        await page.screenshot({ path: join(screenshots, `${width}-${theme}-long-asset-image.png`), animations: 'disabled' });
+      }
       assert.deepEqual(errors, []);
       checks.push({ width, theme, search: 'passed', image: 'passed', embedded: 'passed', pageErrors: errors });
       await page.close();

@@ -526,6 +526,17 @@ impl Engine {
         })
     }
 
+    pub(crate) fn visual_source(&self, document_id: &str, chunk_id: &str) -> Result<Option<String>> {
+        Ok(lock(&self.db)?
+            .query_row(
+                "SELECT visual_source FROM chunks WHERE document_id=?1 AND id=?2",
+                params![document_id, chunk_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub(crate) fn document_location(&self, id: &str) -> Result<Option<(String, String)>> {
         Ok(lock(&self.db)?
             .query_row(
@@ -842,6 +853,8 @@ impl Engine {
                 );
                 if extension == "pdf" {
                     format!("{spec}:white-pages-v2")
+                } else if crate::vision::package(&extension) {
+                    format!("{spec}:asset-path-v1")
                 } else {
                     spec
                 }
