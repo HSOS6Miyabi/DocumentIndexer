@@ -61,7 +61,7 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
     archive
         .write_all(b"<document><p>Native document text</p></document>")
         .unwrap();
-    let asset = format!("Pictures/{}/图 #+%.png", "nested-directory/".repeat(40));
+    let asset = format!("Pictures/{}图 #+%.png", "nested-directory/".repeat(40));
     archive.start_file(&asset, options).unwrap();
     archive.write_all(png).unwrap();
     archive.finish().unwrap();
