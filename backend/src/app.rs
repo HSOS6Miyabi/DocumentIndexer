@@ -326,7 +326,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/catalog/collections/{id}",
-            axum::routing::put(crate::core::catalog::update_collection)
+            get(crate::core::catalog::get_collection)
+                .put(crate::core::catalog::update_collection)
+                .patch(crate::core::catalog::change_members)
                 .delete(crate::core::catalog::delete_collection),
         )
         .route("/api/documents/{id}", get(document))
