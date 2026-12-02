@@ -526,7 +526,11 @@ impl Engine {
         })
     }
 
-    pub(crate) fn visual_source(&self, document_id: &str, chunk_id: &str) -> Result<Option<String>> {
+    pub(crate) fn visual_source(
+        &self,
+        document_id: &str,
+        chunk_id: &str,
+    ) -> Result<Option<String>> {
         Ok(lock(&self.db)?
             .query_row(
                 "SELECT visual_source FROM chunks WHERE document_id=?1 AND id=?2",
