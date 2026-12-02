@@ -6,6 +6,7 @@ export interface OfficeFile {
   path: string;
   extension: string;
   image_asset?: string;
+  image_chunk?: string;
   initial_page?: number;
 }
 
@@ -30,6 +31,15 @@ export function isEmbeddedImage(extension: string, source?: string | null) {
     (source.startsWith('word/media/') || source.startsWith('ppt/media/') ||
       source.startsWith('xl/media/') || source.startsWith('Pictures/') ||
       extension.toLowerCase() === 'epub');
+}
+
+export function visualSourceLabel(source: string) {
+  const label = source.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  const characters = Array.from(label);
+  if (characters.length <= 100) return label;
+  const name = Array.from(label.split('/').at(-1) || label);
+  if (name.length <= 98 && label.includes('/')) return '…/' + name.join('');
+  return '…' + characters.slice(-99).join('');
 }
 
 export function canPreviewFile(extension: string) {
