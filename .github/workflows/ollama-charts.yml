@@ -1,0 +1,73 @@
+name: Ollama chart retrieval
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Released version to verify (leave empty for the checked-out version)
+        required: false
+        type: string
+  workflow_run:
+    workflows: ['Build and test']
+    branches: [main]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ollama-charts-${{ github.event.workflow_run.head_sha || github.sha }}-${{ inputs.release_tag }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download and verify released executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -z "$RELEASE_TAG" ]]; then
+            RELEASE_TAG=v$(python -c 'import tomllib; print(tomllib.load(open("backend/Cargo.toml", "rb"))["package"]["version"])')
+          fi
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir release-check
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir release-check --pattern '*linux-x64.tar.gz' --pattern 'SHA256SUMS.txt'
+          cd release-check
+          grep 'linux-x64.tar.gz$' SHA256SUMS.txt | sha256sum --check --strict
+          tar -xzf document-indexer-*-linux-x64.tar.gz
+          [[ "$(./document-indexer --version)" == "document-indexer ${RELEASE_TAG#v}" ]]
+      - name: Install chart test dependencies
+        run: python -m pip install Pillow==11.3.0
+      - name: Prepare Ollama models
+        run: |
+          docker run -d --name ollama-chart -p 127.0.0.1:11434:11434 -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_MAX_LOADED_MODELS=1 ollama/ollama:0.40.19
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:11434/api/version; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:11434/api/version
+          for model in qwen2.5vl:3b qwen3-embedding:0.6b; do
+            curl -fsS --max-time 240 -H 'Content-Type: application/json' -d "{\"name\":\"$model\",\"stream\":false}" http://127.0.0.1:11434/api/pull | jq -e '.status=="success"'
+          done
+          docker cp scripts/ollama-vision.Modelfile ollama-chart:/tmp/Modelfile
+          docker exec ollama-chart ollama create docindexer-vision -f /tmp/Modelfile
+      - name: Verify Chinese chart retrieval
+        run: python scripts/verify_ollama_charts.py --binary release-check/document-indexer --output chart-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chart-results
+          path: chart-results/
+          if-no-files-found: ignore
