@@ -1,0 +1,65 @@
+name: Knowledge workspace verification
+on:
+  push:
+    branches: [feature/knowledge-workspace]
+permissions:
+  contents: read
+concurrency:
+  group: knowledge-workspace
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format source
+        run: |
+          cargo fmt --all
+          git diff > formatting.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formatting
+          path: formatting.patch
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: sudo apt-get update -qq && sudo apt-get install -y acl
+      - run: cargo test --workspace --locked
+  browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: npm test
+        working-directory: frontend
+      - run: npm run test:e2e
+        working-directory: frontend
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: knowledge-browser-report
+          path: |
+            frontend/test-results/
+            frontend/playwright-report/
+          if-no-files-found: ignore

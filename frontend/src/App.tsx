@@ -489,8 +489,7 @@ export default function App() {
                   onNavigate={(path) => setDirectoryLocation({ rootId: browsingRoot.id, path })}
                   onBack={() => navigate('library')}
                   onSearch={(directory) => {
-                    setSavedSearch(null);
-                    setSearchKey((key) => key + 1);
+                    if (savedSearch) { setSavedSearch(null); setSearchKey((key) => key + 1); }
                     setSearchDirectory(directory);
                     navigate('search');
                   }}

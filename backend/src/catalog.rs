@@ -211,7 +211,7 @@ pub(crate) async fn put_metadata(
     Path(id): Path<String>,
     Json(value): Json<Metadata>,
 ) -> ApiResult<Json<Metadata>> {
-    Ok(Json(blocking(move || save_metadata(&mut lock(&state.engine.db)?, &id, value)).await?))
+    Ok(Json(blocking(move || { let mut db = lock(&state.engine.db)?; save_metadata(&mut db, &id, value) }).await?))
 }
 
 pub(crate) async fn list(
@@ -306,14 +306,14 @@ pub(crate) async fn get_collection(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Collection>> {
-    Ok(Json(blocking(move || collection(&lock(&state.engine.db)?, &id, true)).await?))
+    Ok(Json(blocking(move || { let db = lock(&state.engine.db)?; collection(&db, &id, true) }).await?))
 }
 
 pub(crate) async fn create_collection(
     State(state): State<Arc<AppState>>,
     Json(value): Json<CollectionInput>,
 ) -> ApiResult<Json<Collection>> {
-    Ok(Json(blocking(move || write_collection(&mut lock(&state.engine.db)?, &uuid::Uuid::new_v4().to_string(), value, true)).await?))
+    Ok(Json(blocking(move || { let mut db = lock(&state.engine.db)?; write_collection(&mut db, &uuid::Uuid::new_v4().to_string(), value, true) }).await?))
 }
 
 pub(crate) async fn update_collection(
@@ -321,7 +321,7 @@ pub(crate) async fn update_collection(
     Path(id): Path<String>,
     Json(value): Json<CollectionInput>,
 ) -> ApiResult<Json<Collection>> {
-    Ok(Json(blocking(move || write_collection(&mut lock(&state.engine.db)?, &id, value, false)).await?))
+    Ok(Json(blocking(move || { let mut db = lock(&state.engine.db)?; write_collection(&mut db, &id, value, false) }).await?))
 }
 
 #[derive(Deserialize)]

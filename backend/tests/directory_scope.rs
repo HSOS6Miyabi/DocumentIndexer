@@ -876,3 +876,41 @@ async fn directory_validation_and_renames_preserve_scope_boundaries() {
         .unwrap();
     assert_eq!(offline.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_metadata_collections_and_document_scope() {
+    let app = Application::start().await;
+    let library = app.add_library("catalog-library", 30).await;
+    app.wait_embeddings(34).await;
+    let page = app.get("/api/catalog/documents?limit=100").await;
+    let documents = page["documents"].as_array().unwrap();
+    assert_eq!(page["total"], 34);
+    let doc = documents.iter().find(|d| d["path"].as_str().unwrap().replace('\\', "/").ends_with("/sub/a.md")).unwrap();
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let other = documents.iter().find(|d| d["id"] != id).unwrap()["id"].as_str().unwrap().to_owned();
+    let metadata = json!({"favorite":true,"tags":["科研","科研","论文"],"note":"阅读计划","properties":{"作者":"测试"}});
+    let saved = json_response(app.client.put(format!("{}/api/catalog/documents/{id}",app.url)).json(&metadata).send().await.unwrap()).await;
+    assert_eq!(saved["tags"], json!(["科研","论文"]));
+    assert_eq!(app.get(&format!("/api/catalog/documents/{id}")).await, saved);
+    let filtered = app.get("/api/catalog/documents?favorite=true").await;
+    assert_eq!(filtered["total"], 1);
+    for mode in ["keyword", "vector", "hybrid"] {
+        let result = app.search(mode, Value::Null, json!({"top_k":1,"document_ids":[id],"filters":{"favorite":true,"tags":["科研"],"min_size":1}})).await;
+        assert_eq!(relative_hits(&result, &library), expected_paths(&["sub/a.md"]));
+        assert!(result["results"][0]["file_size"].as_u64().unwrap()>0);
+        let empty = app.search(mode, Value::Null, json!({"document_ids":[]})).await;
+        assert!(empty["results"].as_array().unwrap().is_empty());
+        let wrong = app.search(mode, Value::Null, json!({"document_ids":[other],"filters":{"favorite":true}})).await;
+        assert!(wrong["results"].as_array().unwrap().is_empty());
+    }
+    let set = app.post("/api/catalog/collections",json!({"name":"研究计划","document_ids":[id,id]})).await;
+    assert_eq!(set["count"],1);
+    let cid = set["id"].as_str().unwrap();
+    let members = app.get(&format!("/api/catalog/documents?collection_id={cid}")).await;
+    assert_eq!(members["total"],1);
+    let updated = json_response(app.client.patch(format!("{}/api/catalog/collections/{cid}",app.url)).json(&json!({"add":[other],"remove":[id]})).send().await.unwrap()).await;
+    assert_eq!(updated["document_ids"],json!([other]));
+    let smart = app.post("/api/catalog/collections",json!({"name":"收藏搜索","search":{"query":QUERY,"mode":"keyword","top_k":20,"filters":{"favorite":true}}})).await;
+    assert_eq!(smart["search"]["filters"]["favorite"],true);
+    assert_eq!(app.get("/api/catalog/collections").await.as_array().unwrap().len(),2);
+}

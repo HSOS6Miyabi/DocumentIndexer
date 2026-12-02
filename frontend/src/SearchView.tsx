@@ -144,7 +144,7 @@ export default function SearchView({
   function buildRequest(): SearchQuery | null {
     const filters: DocumentFilters = { favorite: favoriteOnly, tags: tags.split(/[,，\n]/).map((tag) => tag.trim()).filter(Boolean), modified_from: from || null, modified_to: to || null, min_size: minSize === '' ? null : Number(minSize), max_size: maxSize === '' ? null : Number(maxSize) };
     if ((from && to && from > to) || [filters.min_size, filters.max_size].some((n) => n != null && (!Number.isSafeInteger(n) || n < 0)) || (filters.min_size != null && filters.max_size != null && filters.min_size > filters.max_size)) { notify('请输入有效的日期和文件大小范围。', 'error'); return null; }
-    return { query: query.trim(), mode, top_k: Number(topK), root_ids: directory ? [directory.root_id] : rootId ? [rootId, ...extraRootIds] : [], directory, document_ids: documentIds, filters, extensions: extensions.split(/[,，\s]+/).map((ext) => ext.replace(/^\./, '').toLowerCase()).filter(Boolean), rerank: rerank && !!config.rag.reranker_model_id };
+    return { query: query.trim(), mode, top_k: Number(topK), root_ids: directory ? [directory.root_id] : rootId ? [rootId, ...extraRootIds] : [], directory, ...(documentIds !== null ? { document_ids: documentIds } : {}), ...(favoriteOnly || filters.tags?.length || from || to || minSize !== '' || maxSize !== '' ? { filters } : {}), extensions: extensions.split(/[,，\s]+/).map((ext) => ext.replace(/^\./, '').toLowerCase()).filter(Boolean), rerank: rerank && !!config.rag.reranker_model_id };
   }
   async function search() {
     if (!query.trim()) return;
