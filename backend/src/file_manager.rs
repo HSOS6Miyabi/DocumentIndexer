@@ -648,11 +648,14 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 };
                 report.changed.extend([source.clone(), target.clone()]);
                 if alias {
-                    fs::rename(source, target)?;
-                    Ok(())
+                    fs::rename(&source, &target)?;
                 } else {
-                    move_new(&source, &target)
+                    move_new(&source, &target)?;
                 }
+                if let Err(error) = engine.relocate_catalog(id, &source, id, &target) {
+                    report.index_errors.push(format!("资料属性迁移失败：{error:#}"));
+                }
+                Ok(())
             })();
             report.record(path, result);
         }
@@ -678,7 +681,11 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     };
                     let target = destination(&parent, filename)?;
                     report.changed.extend([source.clone(), target.clone()]);
-                    transfer(engine, &source, &target, move_files)
+                    transfer(engine, &source, &target, move_files)?;
+                    if move_files && let Err(error) = engine.relocate_catalog(id, &source, &destination_root, &target) {
+                        report.index_errors.push(format!("资料属性迁移失败：{error:#}"));
+                    }
+                    Ok(())
                 })();
                 report.record(path, result);
             }
@@ -686,7 +693,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
         Operation::Recycle { paths } => {
             ensure!(!paths.is_empty(), "请选择需要删除的文件");
             for path in paths {
-                let result = recycle(engine, id, &path, &mut report.changed);
+                let result = recycle(engine, id, &path, &mut report);
                 report.record(path, result);
             }
         }
@@ -696,7 +703,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
         } => {
             ensure!(!ids.is_empty(), "请选择需要恢复的文件");
             for entry in ids {
-                let result = restore(engine, id, &entry, parent.as_deref(), &mut report.changed);
+                let result = restore(engine, id, &entry, parent.as_deref(), &mut report);
                 report.record(entry, result);
             }
         }
@@ -705,7 +712,11 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
             for entry in ids {
                 let result = (|| -> Result<()> {
                     let (_, folder) = trash_record(engine, id, &entry)?;
-                    remove(&folder)
+                    remove(&folder)?;
+                    if let Err(error) = engine.discard_pending_catalog(id, &folder) {
+                        report.index_errors.push(format!("资料属性清理失败：{error:#}"));
+                    }
+                    Ok(())
                 })();
                 report.record(entry, result);
             }
@@ -786,6 +797,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 )?;
                 report.items.extend(result.items);
                 report.changed.extend(result.changed);
+                report.index_errors.extend(result.index_errors);
             }
         }
         Operation::Permissions {
@@ -810,7 +822,11 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     protect_registered_roots(engine, &source)?;
                     validate_tree(engine, &source, true)?;
                     report.changed.push(source.clone());
-                    remove(&source)
+                    remove(&source)?;
+                    if let Err(error) = engine.discard_pending_catalog(id, &source) {
+                        report.index_errors.push(format!("资料属性清理失败：{error:#}"));
+                    }
+                    Ok(())
                 })();
                 report.record(path, result);
             }
@@ -863,7 +879,7 @@ fn trash_record(engine: &Engine, root: &str, id: &str) -> Result<(TrashEntry, Pa
     Ok((record, folder))
 }
 
-fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) -> Result<()> {
+fn recycle(engine: &Engine, root: &str, path: &str, report: &mut Report) -> Result<()> {
     let source = selected_entry(engine, root, path)?;
     protect_registered_roots(engine, &source)?;
     validate_tree(engine, &source, true)?;
@@ -895,8 +911,12 @@ fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) 
         let mut info = File::create_new(folder.join("entry.json"))?;
         serde_json::to_writer(&mut info, &record)?;
         info.sync_all()?;
-        changed.push(source.clone());
-        move_new(&source, &content)
+        report.changed.push(source.clone());
+        move_new(&source, &content)?;
+        if let Err(error) = engine.relocate_catalog(root, &source, root, &content) {
+            report.index_errors.push(format!("资料属性迁移失败：{error:#}"));
+        }
+        Ok(())
     })();
     if result.is_err() && fs::symlink_metadata(&content).is_err() {
         let _ = fs::remove_dir_all(&folder);
@@ -909,7 +929,7 @@ fn restore(
     root: &str,
     id: &str,
     parent: Option<&str>,
-    changed: &mut Vec<PathBuf>,
+    report: &mut Report,
 ) -> Result<()> {
     let (record, folder) = trash_record(engine, root, id)?;
     let content = folder.join("content");
@@ -922,8 +942,11 @@ fn restore(
         &record.original_name,
     )?;
     absent(&target)?;
-    changed.push(target.clone());
+    report.changed.push(target.clone());
     move_new(&content, &target)?;
+    if let Err(error) = engine.relocate_catalog(root, &content, root, &target) {
+        report.index_errors.push(format!("资料属性迁移失败：{error:#}"));
+    }
     fs::remove_dir_all(folder)?;
     Ok(())
 }

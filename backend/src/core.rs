@@ -932,7 +932,7 @@ impl Engine {
                 .unwrap_or_else(|_| Utc::now())
                 .to_rfc3339();
             if !force_hash {
-                let same_stat: bool = lock(&self.db)?.query_row("SELECT file_size=?2 AND modified_at=?3 AND chunk_spec=?4 FROM documents WHERE id=?1", params![id,metadata.len() as i64,modified_at,chunk_spec], |r| r.get(0)).optional()?.unwrap_or(false);
+                let same_stat: bool = lock(&self.db)?.query_row("SELECT file_size=?2 AND modified_at=?3 AND chunk_spec=?4 AND NOT EXISTS(SELECT 1 FROM catalog_pending WHERE root_id=?5 AND path=?6) FROM documents WHERE id=?1", params![id,metadata.len() as i64,modified_at,chunk_spec,root.id,path_string], |r| r.get(0)).optional()?.unwrap_or(false);
                 if same_stat {
                     job.skipped += 1;
                     continue;
@@ -960,10 +960,14 @@ impl Engine {
                 .optional()?
                 .unwrap_or(false);
             if unchanged {
-                lock(&self.db)?.execute(
+                let mut db = lock(&self.db)?;
+                let tx = db.transaction()?;
+                tx.execute(
                     "UPDATE documents SET modified_at=?2,file_size=?3 WHERE id=?1",
                     params![id, modified_at, metadata.len() as i64],
                 )?;
+                catalog::apply_pending(&tx, &root.id, &path_string, &hash)?;
+                tx.commit()?;
                 job.skipped += 1;
                 continue;
             }
@@ -1148,6 +1152,7 @@ impl Engine {
                 title=excluded.title,path=excluded.path,extension=excluded.extension,modified_at=excluded.modified_at,
                 content=excluded.content,content_hash=excluded.content_hash,chunk_spec=excluded.chunk_spec,file_size=excluded.file_size",
                 params![id,root.id,title,path_string,extension,modified_at,content,hash,chunk_spec,metadata.len() as i64])?;
+            catalog::apply_pending(&tx, &root.id, &path_string, &hash)?;
             tx.execute("DELETE FROM chunks WHERE document_id=?1", [&id])?;
             for hit in &hits {
                 tx.execute(

@@ -1,4 +1,4 @@
-use super::{Engine, lock};
+use super::{Engine, lock, stable_id};
 use crate::{
     app::{ApiResult, AppState, blocking},
     types::{DocumentFilters, SearchRequest, display_path},
@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{Json, extract::{Path, Query, State}, http::StatusCode};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet, HashSet}, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet, HashSet}, sync::Arc, path::Path as FsPath};
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -34,12 +34,19 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             collection_id TEXT NOT NULL REFERENCES catalog_collections(id) ON DELETE CASCADE,
             document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
             PRIMARY KEY(collection_id, document_id)
+        );
+        CREATE TABLE IF NOT EXISTS catalog_pending (
+            root_id TEXT NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            snapshot TEXT NOT NULL,
+            PRIMARY KEY(root_id,path)
         );",
     )?;
     Ok(())
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct Metadata {
     favorite: bool,
@@ -158,6 +165,12 @@ fn save_metadata(db: &mut Connection, id: &str, value: Metadata) -> Result<Metad
     let value = value.normalize()?;
     let tx = db.transaction()?;
     exists(&tx, id)?;
+    write_metadata(&tx, id, &value)?;
+    tx.commit()?;
+    Ok(value)
+}
+
+fn write_metadata(tx: &Connection, id: &str, value: &Metadata) -> Result<()> {
     tx.execute(
         "INSERT INTO catalog_metadata(document_id,favorite,note,properties) VALUES(?1,?2,?3,?4)
          ON CONFLICT(document_id) DO UPDATE SET favorite=excluded.favorite,note=excluded.note,properties=excluded.properties",
@@ -167,11 +180,88 @@ fn save_metadata(db: &mut Connection, id: &str, value: Metadata) -> Result<Metad
     for tag in &value.tags {
         tx.execute("INSERT INTO catalog_tags(document_id,tag) VALUES(?1,?2)", params![id, tag])?;
     }
-    tx.commit()?;
-    Ok(value)
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct CatalogSnapshot {
+    metadata: Metadata,
+    members: Vec<String>,
+}
+
+pub(super) fn apply_pending(db: &Connection, root: &str, path: &str, hash: &str) -> Result<()> {
+    let entry: Option<(String,String)> = db.query_row(
+        "SELECT content_hash,snapshot FROM catalog_pending WHERE root_id=?1 AND path=?2",
+        params![root,path], |row| Ok((row.get(0)?,row.get(1)?))
+    ).optional()?;
+    let Some((expected, snapshot)) = entry else { return Ok(()); };
+    if expected == hash {
+        let id = stable_id(&format!("{root}\0{path}"));
+        let value: CatalogSnapshot = serde_json::from_str(&snapshot)?;
+        write_metadata(db,&id,&value.metadata)?;
+        db.execute("DELETE FROM catalog_members WHERE document_id=?1",[&id])?;
+        for member in value.members {
+            db.execute("INSERT OR IGNORE INTO catalog_members(collection_id,document_id) SELECT id,?2 FROM catalog_collections WHERE id=?1 AND search_json IS NULL",params![member,id])?;
+        }
+    }
+    db.execute("DELETE FROM catalog_pending WHERE root_id=?1 AND path=?2",params![root,path])?;
+    Ok(())
 }
 
 impl Engine {
+    /// Called while the file-operation lock is held, after a successful move.
+    /// The content digest is checked when the new path is indexed.
+    pub(crate) fn relocate_catalog(&self, from_root: &str, from: &FsPath, to_root: &str, to: &FsPath) -> Result<()> {
+        let mut db = lock(&self.db)?;
+        let tx = db.transaction()?;
+        let docs: Vec<(String,String,String)> = tx.prepare(
+            "SELECT d.id,d.path,d.content_hash FROM documents d WHERE d.root_id=?1
+             AND (EXISTS(SELECT 1 FROM catalog_metadata m WHERE m.document_id=d.id)
+             OR EXISTS(SELECT 1 FROM catalog_members c WHERE c.document_id=d.id))"
+        )?.query_map([from_root], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let pending: Vec<(String,String,String)> = tx.prepare(
+            "SELECT path,content_hash,snapshot FROM catalog_pending WHERE root_id=?1"
+        )?.query_map([from_root], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id,path,hash) in docs {
+            let Ok(relative) = FsPath::new(&path).strip_prefix(from) else { continue; };
+            let target = to.join(relative);
+            let target = target.to_str().context("目标路径包含无效字符")?;
+            let members = tx.prepare("SELECT collection_id FROM catalog_members WHERE document_id=?1 ORDER BY collection_id")?
+                .query_map([&id], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let snapshot = serde_json::to_string(&CatalogSnapshot {metadata:metadata(&tx,&id)?,members})?;
+            tx.execute("INSERT INTO catalog_pending(root_id,path,content_hash,snapshot) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(root_id,path) DO UPDATE SET content_hash=excluded.content_hash,snapshot=excluded.snapshot",
+                params![to_root,target,hash,snapshot])?;
+        }
+        for (path,hash,snapshot) in pending {
+            let Ok(relative) = FsPath::new(&path).strip_prefix(from) else { continue; };
+            let target = to.join(relative);
+            let target = target.to_str().context("目标路径包含无效字符")?;
+            tx.execute("DELETE FROM catalog_pending WHERE root_id=?1 AND path=?2",params![from_root,path])?;
+            tx.execute("INSERT INTO catalog_pending(root_id,path,content_hash,snapshot) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(root_id,path) DO UPDATE SET content_hash=excluded.content_hash,snapshot=excluded.snapshot",
+                params![to_root,target,hash,snapshot])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn discard_pending_catalog(&self, root: &str, path: &FsPath) -> Result<()> {
+        let mut db = lock(&self.db)?;
+        let tx = db.transaction()?;
+        let paths: Vec<String> = tx.prepare("SELECT path FROM catalog_pending WHERE root_id=?1")?
+            .query_map([root], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for candidate in paths {
+            if FsPath::new(&candidate).starts_with(path) {
+                tx.execute("DELETE FROM catalog_pending WHERE root_id=?1 AND path=?2",params![root,candidate])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(super) fn catalog_filter_ids(&self, filters: &DocumentFilters) -> Result<HashSet<String>> {
         let db = lock(&self.db)?;
         let mut stmt = db.prepare(
@@ -377,7 +467,7 @@ mod tests {
     #[test]
     fn metadata_and_collection_transactions() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
-        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE documents(id TEXT PRIMARY KEY); INSERT INTO documents VALUES('a'),('b');")?;
+        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE roots(id TEXT PRIMARY KEY); CREATE TABLE documents(id TEXT PRIMARY KEY); INSERT INTO documents VALUES('a'),('b');")?;
         initialize(&db)?;
         let value = save_metadata(&mut db, "a", Metadata {
             favorite: true, tags: vec![" 科研 ".into(), "科研".into()],
