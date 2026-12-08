@@ -1914,6 +1914,57 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn original_file_endpoints_do_not_wait_for_indexing() -> Result<()> {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("notes.txt"), "content")?;
+        let state = crate::app::AppState::open(
+            data.path(),
+            None,
+            vec!["localhost".into()],
+            vec![],
+        )?;
+        let root = state
+            .engine
+            .add_root(folder.path().to_str().unwrap(), None, false)?;
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let engine = state.engine.clone();
+        let holder = std::thread::spawn(move || {
+            let _mutation = lock(&engine.mutation)?;
+            locked.send(()).unwrap();
+            Ok::<_, anyhow::Error>(released
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok())
+        });
+        ready.await?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for endpoint in ["text?path=notes.txt", "file?path=notes.txt"] {
+                let response = crate::app::router(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/roots/{}/{endpoint}", root.id))
+                            .header("host", "localhost")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+            }
+        })
+        .await;
+        let released_before_timeout = release.send(()).is_ok();
+        assert!(holder.join().unwrap()?);
+        assert!(released_before_timeout);
+        result.expect("original file endpoints blocked by index mutation");
+        Ok(())
+    }
+
     #[test]
     fn chinese_incremental_rename_delete_and_restart() -> Result<()> {
         let data = TempDir::new()?;
