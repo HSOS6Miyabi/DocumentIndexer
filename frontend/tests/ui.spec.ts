@@ -428,7 +428,7 @@ test('model setup preserves secrets and configures defaults', async ({ page }) =
     .fill('http://127.0.0.1:11434/v1/chat/completions');
   await page.getByRole('textbox', { name: '模型标识' }).fill('qwen3');
   await page.getByLabel('API Key', { exact: true }).fill('test-secret-not-for-storage');
-  await page.getByLabel('思考强度', { exact: true }).selectOption('medium');
+  await page.getByRole('dialog').getByLabel('默认思考强度', { exact: true }).selectOption('medium');
   await page.getByRole('button', { name: '保存模型', exact: true }).click();
   await expect(page.getByRole('heading', { name: '本地模型', exact: true })).toBeVisible();
   expect(state.config().default_llm_id).toBeTruthy();
@@ -558,7 +558,7 @@ test('Anthropic thinking can be disabled without sending an effort value', async
   await page.getByRole('textbox', { name: '模型显示名称' }).fill('Claude 模型');
   await page.getByLabel('接口协议').selectOption('anthropic');
   await page.getByRole('textbox', { name: '模型标识' }).fill('claude-model');
-  await page.getByLabel('思考强度', { exact: true }).selectOption('none');
+  await page.getByRole('dialog').getByLabel('默认思考强度', { exact: true }).selectOption('none');
   await page.getByRole('button', { name: '保存模型', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Claude 模型', exact: true })).toBeVisible();
   expect(state.config().models[0].parameters).toMatchObject({ thinking: { type: 'disabled' } });
@@ -780,10 +780,10 @@ test('Ollama model controls edit native thinking and generation options', async 
   await page.reload();
   await navigate(page, '模型与设置');
   await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
-  await expect(page.getByLabel('思考强度', { exact: true })).toHaveValue('none');
+  await expect(page.getByRole('dialog').getByLabel('默认思考强度', { exact: true })).toHaveValue('none');
   await expect(page.getByRole('spinbutton', { name: '模型温度' })).toHaveValue('0.3');
   await expect(page.getByRole('spinbutton', { name: '最大输出长度' })).toHaveValue('2048');
-  await page.getByLabel('思考强度', { exact: true }).selectOption('low');
+  await page.getByRole('dialog').getByLabel('默认思考强度', { exact: true }).selectOption('low');
   await page.getByRole('spinbutton', { name: '模型温度' }).fill('0.6');
   await page.getByRole('spinbutton', { name: '最大输出长度' }).fill('3072');
   await page.getByRole('button', { name: '保存模型', exact: true }).click();

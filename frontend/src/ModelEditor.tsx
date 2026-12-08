@@ -352,8 +352,9 @@ export default function ModelEditor({
                 生成参数
               </h3>
               <div className="form-grid">
-                <Field label="思考强度">
+                <Field label="默认思考强度">
                   <ReasoningEffortSelect
+                    ariaLabel="默认思考强度"
                     model={model}
                     value={effort()}
                     onChange={changeEffort}
