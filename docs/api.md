@@ -108,6 +108,12 @@
 | `done` | `{"message":{...}}`，包含保存后的回答与来源 |
 | `error` | `{"error":"错误说明"}` |
 
+客户端通过 `reasoning` 事件累计服务商提供的思考内容，通过 `delta` 累计正文，二者在 `done.message` 中分别保存为 `reasoning` 和 `content`。只有收到正式回答才能成功结束生成。对话参数中的 `reasoning_effort` 可跨协议使用，后端会转换为相应服务商的请求字段。
+
+### 模型测试
+
+`POST /api/providers/test` 接受 `id`、可选的 `vision` 和 `parameters`。例如 `{"id":"my-llm","parameters":{"reasoning_effort":"high"}}`。对话模型测试在 `details.details` 中返回独立的 `content` 和 `reasoning`；视觉测试（`vision: true`）在响应中分别返回 `description` 与 `reasoning`。模型测试完整接收回答后才报告连接成功。
+
 客户端断开 SSE 请求或服务正常关闭时，会取消生成并保存已经接收到的回答。达到服务商输出长度限制时，保留最后收到的文字并发送说明。未完整生成的消息的 `interrupted` 字段为 `true`。
 
 ## 向量生成状态
