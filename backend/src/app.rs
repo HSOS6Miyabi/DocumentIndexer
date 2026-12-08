@@ -166,14 +166,14 @@ impl AppState {
                     engine.pending_embeddings_after(&ns, cursor, 16)
                 })
                 .await;
-                let batch = match pending {
-                    Ok(Ok(pending)) => pending,
-                    error => {
+                let batch = match pending.unwrap_or_else(|error| Err(error.into())) {
+                    Ok(pending) => pending,
+                    Err(error) => {
                         *state
                             .embedding_error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) =
-                            Some(format!("读取待处理分段失败：{error:?}"));
+                            Some(format!("读取待处理分段失败：{error:#}"));
                         retry_secs = 30;
                         continue;
                     }
