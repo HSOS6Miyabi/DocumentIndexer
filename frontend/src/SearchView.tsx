@@ -18,7 +18,7 @@ import type {
   SourceRoot,
   Status,
 } from './types';
-import { modeDescriptions, modeLabels } from './types';
+import { initialRetrievalMode, modeDescriptions, modeLabels, requiresEmbedding } from './types';
 import { api, errorText } from './api';
 import type { Notify } from './App';
 import DirectoryScopeControl from './DirectoryScopeControl';
@@ -74,7 +74,7 @@ export default function SearchView({
 }) {
   const [query, setQuery] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
-  const [mode, setMode] = useState<Mode>(config.rag.embedding_model_id ? config.rag.default_mode : 'keyword');
+  const [mode, setMode] = useState<Mode>(initialRetrievalMode(config.rag));
   const [rootId, setRootId] = useState('');
   const [extensions, setExtensions] = useState('');
   const [topK, setTopK] = useState(String(config.rag.top_k));
@@ -97,10 +97,12 @@ export default function SearchView({
     setBusy(false);
     setResult(null);
     setError('');
-  }, [mode, rootId, extensions, topK, rerank, config.rag.embedding_model_id, config.rag.reranker_model_id]);
+  }, [mode, rootId, extensions, topK, rerank, config.rag.embedding_model_id, config.rag.reranker_model_id, config.rag.vector_weight, config.rag.rrf_k, config.rag.candidate_k]);
   useEffect(() => {
-    if (!config.rag.embedding_model_id) setMode('keyword');
-  }, [config.rag.embedding_model_id]);
+    if (!config.rag.embedding_model_id) {
+      setMode((current) => requiresEmbedding(current, config.rag.vector_weight) ? 'keyword' : current);
+    }
+  }, [config.rag.embedding_model_id, config.rag.vector_weight]);
   function changeDirectory(next: DirectoryScope | null) {
     if (!next) setRootId('');
     onDirectoryChange(next);
@@ -111,7 +113,7 @@ export default function SearchView({
       notify('所选资料库已被移除，请重新选择检索范围。', 'error');
       return;
     }
-    if (mode !== 'keyword' && !config.rag.embedding_model_id) {
+    if (requiresEmbedding(mode, config.rag.vector_weight) && !config.rag.embedding_model_id) {
       notify('请先配置嵌入模型，生成文档向量后即可使用语义检索。', 'error');
       return;
     }
@@ -248,7 +250,7 @@ export default function SearchView({
             onBrowse={onBrowseDirectory}
           />
         )}
-        {mode !== 'keyword' && !config.rag.embedding_model_id && (
+        {requiresEmbedding(mode, config.rag.vector_weight) && !config.rag.embedding_model_id && (
           <div className="notice-card">
             <Sparkles size={18} />
             <span>配置嵌入模型后，即可按语义检索资料。</span>

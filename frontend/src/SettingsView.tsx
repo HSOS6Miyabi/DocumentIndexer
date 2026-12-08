@@ -463,7 +463,7 @@ export default function SettingsView({
               </div>
               <Field
                 label={`混合检索中的向量权重：${Math.round(draft.rag.vector_weight * 100)}%`}
-                hint="其余权重分配给关键词搜索。"
+                hint="其余权重分配给关键词搜索。0% 仅使用关键词，100% 仅使用语义检索。"
               >
                 <div className="range-row">
                   <span>关键词</span>

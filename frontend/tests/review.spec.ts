@@ -17,13 +17,19 @@ const hit: SearchHit = {
   chunk_index: 0, score: 1, lexical_score: 1, vector_score: null, rerank_score: null,
   visual_source: 'word/media/image.png',
 };
-async function setup(page: Page, configured = true) {
+async function setup(page: Page, configured = true, keywordHybrid = false) {
   let config: AppConfig = structuredClone(emptyConfig);
   if (configured) {
     config.models = [model, { ...model, id: 'embedding', name: '嵌入模型', kind: 'embedding', protocol: 'openai_embeddings' }];
     config.rag.embedding_model_id = 'embedding';
     config.indexing.vision.model_id = 'vision';
     config.default_llm_id = 'vision';
+  }
+  if (keywordHybrid) {
+    config.models = [model];
+    config.rag.embedding_model_id = null;
+    config.rag.vector_weight = 0;
+    config.default_llm_id = model.id;
   }
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -66,6 +72,31 @@ test('search starts with the saved retrieval mode and remains usable without emb
   await setup(page, false);
   await navigate(page, '搜索文件');
   await expect(page.getByRole('button', { name: '经典搜索', exact: true })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('keyword-only hybrid retrieval works in search and chat without an embedding model', async ({ page }) => {
+  await setup(page, true, true);
+  await expect(page.getByRole('button', { name: '混合检索', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  const chatRequest = page.waitForRequest((request) => request.url().endsWith('/api/chat') && request.method() === 'POST');
+  await page.route('**/api/chat', (route) => route.fulfill({
+    contentType: 'text/event-stream',
+    body: 'event: start\ndata: {"conversation_id":"hybrid-keyword"}\n\n' +
+      'event: done\ndata: ' + JSON.stringify({ message: {
+        id: 'answer-keyword', role: 'assistant', content: '关键词检索结果', reasoning: '',
+        sources: [], created_at: '2026-11-27T10:00:00Z', interrupted: false,
+      } }) + '\n\n',
+  }));
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('森林');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  expect((await chatRequest).postDataJSON().mode).toBe('hybrid');
+  await expect(page.getByText('关键词检索结果', { exact: true })).toBeVisible();
+  const searchRequest = page.waitForRequest((request) => request.url().endsWith('/api/search') && request.method() === 'POST');
+  await search(page);
+  expect((await searchRequest).postDataJSON().mode).toBe('hybrid');
+  await expect(page.getByRole('heading', { name: hit.title, exact: true })).toBeVisible();
+  await expect(page.getByText('配置嵌入模型后，即可按语义检索资料。')).toHaveCount(0);
+  await page.getByRole('button', { name: '向量检索', exact: true }).click();
+  await expect(page.getByText('配置嵌入模型后，即可按语义检索资料。')).toBeVisible();
 });
 
 test('a superseded authentication refresh cannot reopen the connection dialog', async ({ page }) => {

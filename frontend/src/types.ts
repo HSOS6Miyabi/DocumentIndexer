@@ -160,6 +160,14 @@ export interface Conversation {
   messages: Message[];
   directory?: DirectoryScope | null;
 }
+export function requiresEmbedding(mode: Mode, vectorWeight: number): boolean {
+  return mode === 'vector' || (mode === 'hybrid' && vectorWeight > 0);
+}
+export function initialRetrievalMode(rag: AppConfig['rag']): Mode {
+  return !rag.embedding_model_id && requiresEmbedding(rag.default_mode, rag.vector_weight)
+    ? 'keyword'
+    : rag.default_mode;
+}
 export const modeLabels: Record<Mode, string> = {
   keyword: '经典搜索',
   vector: '向量检索',
