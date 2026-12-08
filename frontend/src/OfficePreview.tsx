@@ -219,12 +219,13 @@ function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; 
   const [goto, setGoto] = useState('');
   const [invalid, setInvalid] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
-  useEffect(() => { setSelected(null); setGoto(''); stage.current?.scrollTo(0, 0); }, [sheet?.index, sheet?.row, sheet?.column, request.formatted]);
+  useEffect(() => { setSelected(null); setGoto(''); setInvalid(false); stage.current?.scrollTo(0, 0); }, [sheet?.index, sheet?.row, sheet?.column, request.formatted]);
   if (!sheet) return <div className="office-empty">工作簿没有可显示的工作表。</div>;
   const selectSheet = (index: number) => onRequest({ sheet: index, row: 0, column: 0 });
   const rowEnd = sheet.row + sheet.rows;
   const columnEnd = sheet.column + sheet.columns;
   function jump() {
+    if (busy) return;
     const cell = address(goto);
     if (!cell || cell.row >= sheet!.total_rows || cell.column >= sheet!.total_columns) { setInvalid(true); return; }
     setInvalid(false);
@@ -253,7 +254,7 @@ function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; 
         <IconButton label="下一组列" disabled={busy || columnEnd >= sheet.total_columns} onClick={() => onRequest({ column: columnEnd })}><ChevronRight size={16} /></IconButton>
       </div>
       <form className="office-goto" onSubmit={(event) => { event.preventDefault(); jump(); }}>
-        <TextInput aria-label="跳转到单元格" placeholder="如 A120" value={goto} aria-invalid={invalid} onChange={(event) => { setGoto(event.target.value); setInvalid(false); }} />
+        <TextInput aria-label="跳转到单元格" placeholder="如 A120" value={goto} disabled={busy} aria-invalid={invalid} onChange={(event) => { setGoto(event.target.value); setInvalid(false); }} />
         <Button variant="secondary" type="submit" disabled={busy || !goto.trim()}>跳转</Button>
       </form>
       {invalid && <span role="alert" className="office-cell-error">单元格超出数据范围</span>}
