@@ -49,7 +49,7 @@ python scripts/verify_real_mrag.py \
 
 ## GitHub Actions
 
-`Real-model MRAG verification` 工作流默认校验当前版本的 Linux 发行包的 SHA-256，解压并运行实际发行程序。主分支完成构建及发布后自动执行；从 Actions 页面手动运行时，可通过 `release_tag` 选择要检查的正式版本。
+`Real-model MRAG verification` 工作流默认下载并运行当前提交通过 `Build and test` 生成的 Linux 构建产物。主分支完成构建后自动执行；从 Actions 页面手动运行时，默认使用所选提交最近一次成功的构建。指定 `release_tag` 时，下载对应正式发行包并校验 SHA-256。
 
 运行结束后，`real-mrag-results` 构建产物包含：
 
@@ -106,7 +106,7 @@ python scripts/verify_ollama_charts.py --binary /absolute/path/to/document-index
 
 v0.1.14 的实测使用 Ollama 0.40.19、Qwen2.5-VL 3B 和 Qwen3-Embedding 0.6B，基础模型的首条结果正确数为 2/4，应用 Modelfile 后为 4/4。本次测试样本为两张折线图，适用于验证趋势区分。完整记录：[基础模型](https://github.com/HSOS6Miyabi/DocumentIndexer/actions/runs/46736176800) · [图表识别配置](https://github.com/HSOS6Miyabi/DocumentIndexer/actions/runs/46737151726)。
 
-`Ollama chart retrieval` 工作流在主分支构建及发布成功后运行，也可手动执行；测试结果和原始图片保存为 `chart-results` 构建产物。
+`Ollama chart retrieval` 工作流使用相同的可执行文件选择及校验规则，主分支构建成功后自动运行，也可手动执行；测试结果和原始图片保存为 `chart-results` 构建产物。
 
 ## 资料来源
 
