@@ -1466,12 +1466,14 @@ mod tests {
         assert!(parse_embeddings(&json!([[0.0, 0.0]]), 1).is_err());
         assert!(parse_embeddings(&json!([[1e-30, 1e-30]]), 1).is_err());
         assert!(
-            parse_embeddings(&json!([vec![1.0; crate::core::MAX_VECTOR_DIMENSIONS + 1]]), 1)
-                .is_err()
+            parse_embeddings(
+                &json!([vec![1.0; crate::core::MAX_VECTOR_DIMENSIONS + 1]]),
+                1
+            )
+            .is_err()
         );
         assert!(
-            parse_embeddings(&json!([vec![1.0; crate::core::MAX_VECTOR_DIMENSIONS]]), 1)
-                .is_ok()
+            parse_embeddings(&json!([vec![1.0; crate::core::MAX_VECTOR_DIMENSIONS]]), 1).is_ok()
         );
         assert!(parse_embeddings(&json!([[1e100]]), 1).is_err());
         assert!(parse_embeddings(&json!([[1.0]]), 2).is_err());
