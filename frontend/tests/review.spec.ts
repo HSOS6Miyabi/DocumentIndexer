@@ -100,6 +100,35 @@ test('completed search is cleared when its filters change', async ({ page }) => 
   await expect(page.getByRole('heading', { name: hit.title, exact: true })).toHaveCount(0);
 });
 
+for (const width of [320, 768, 1440]) {
+  test(`source preview actions remain readable at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 960 });
+    await setup(page);
+    await search(page);
+    await page.getByRole('heading', { name: hit.title, exact: true }).click();
+    const preview = page.getByRole('complementary', { name: '来源预览' });
+    const actions = preview.locator('.preview-actions');
+    await expect(actions.getByRole('button')).toHaveCount(4);
+    for (const name of ['复制路径', 'Office 预览', '查看内嵌图片', '查看正文']) {
+      await expect(actions.getByRole('button', { name, exact: true })).toBeVisible();
+    }
+    const geometry = await actions.evaluate((container) => {
+      const area = container.getBoundingClientRect();
+      const buttons = Array.from(container.querySelectorAll('button'));
+      return buttons.every((button) => {
+        const rect = button.getBoundingClientRect();
+        const style = getComputedStyle(button);
+        return rect.height >= 36 && rect.left >= area.left - 1 &&
+          rect.right <= area.right + 1 && button.scrollWidth <= button.clientWidth + 1 &&
+          style.whiteSpace === 'nowrap';
+      });
+    });
+    expect(geometry).toBe(true);
+    await noOverflow(page);
+    await page.screenshot({ path: info.outputPath(`source-preview-${width}.png`), animations: 'disabled', fullPage: true });
+  });
+}
+
 for (const shape of ['portrait', 'panorama'] as const) {
   test(`image viewer fits a ${shape} and supports keyboard scrolling`, async ({ page }, info) => {
     await setup(page);
