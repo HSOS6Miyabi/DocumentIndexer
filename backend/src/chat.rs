@@ -59,6 +59,22 @@ impl Drop for ActiveChat {
     }
 }
 
+async fn persist_user_message(
+    guard: ActiveChat,
+    message: Message,
+    directory: Option<DirectoryScope>,
+) -> ApiResult<ActiveChat> {
+    blocking(move || {
+        guard.state.conversations.append_with_directory(
+            &guard.id,
+            &message,
+            directory.as_ref(),
+        )?;
+        Ok(guard)
+    })
+    .await
+}
+
 pub async fn chat(
     State(state): State<Arc<AppState>>,
     Json(mut request): Json<ChatRequest>,
@@ -137,17 +153,7 @@ pub async fn chat(
         let engine = state.engine.clone();
         blocking(move || engine.validate_directory_scope(&directory)).await?;
     }
-    let state_for_store = state.clone();
-    let id = conversation.id.clone();
-    let saved_directory = directory.clone();
-    blocking(move || {
-        state_for_store.conversations.append_with_directory(
-            &id,
-            &user_message,
-            saved_directory.as_ref(),
-        )
-    })
-    .await?;
+    let guard = persist_user_message(guard, user_message, directory.clone()).await?;
     let (sender, receiver) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut answer = Message {
@@ -372,6 +378,51 @@ fn retrieval_query(message: &str, history: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_request_keeps_conversation_reserved_until_message_is_saved()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = AppState::open(directory.path(), None, vec![], vec![])?;
+        let conversation = state.conversations.create("Question")?;
+        let id = conversation.id;
+        let guard = register_chat(&state, &id).unwrap();
+        let mut database =
+            rusqlite::Connection::open(directory.path().join("conversations.sqlite"))?;
+        let transaction =
+            database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let message = Message {
+            id: "message".into(),
+            role: "user".into(),
+            content: "Question".into(),
+            reasoning: String::new(),
+            sources: vec![],
+            created_at: chrono::Utc::now().to_rfc3339(),
+            interrupted: false,
+        };
+        let mut request = Box::pin(persist_user_message(guard, message, None));
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("message saved while database was locked"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(request);
+        assert!(reserve_chat(&state, &id).is_none());
+        transaction.rollback()?;
+        let _guard = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(guard) = reserve_chat(&state, &id) {
+                    break guard;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let saved = state.conversations.get(&id)?.unwrap();
+        assert_eq!(saved.messages.len(), 1);
+        assert_eq!(saved.messages[0].id, "message");
+        Ok(())
+    }
 
     #[test]
     fn follow_up_queries_keep_the_document_topic() {
