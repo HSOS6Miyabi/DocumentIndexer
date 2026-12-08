@@ -514,6 +514,57 @@ test('model service failures are visible and do not insert a fabricated answer',
   await expect(page.locator('.message-assistant .markdown')).toHaveCount(0);
 });
 
+test('failed generation waits for the saved response before enabling another request', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => {
+    const original = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.endsWith('/api/chat')) return original(input, init);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const encoder = new TextEncoder();
+          const emit = (event: string, data: unknown) => controller.enqueue(encoder.encode(
+            `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+          ));
+          emit('start', { conversation_id: 'interrupted-test' });
+          emit('sources', { results: [], mode: 'keyword', took_ms: 1, warnings: [] });
+          emit('reasoning', { content: '已收到的思考内容' });
+          emit('delta', { content: '已生成部分正文' });
+          emit('error', { error: '模型输出达到长度限制' });
+          (window as Window & { finishInterrupted?: () => void }).finishInterrupted = () => {
+            emit('done', { message: {
+              id: 'saved-interrupted-answer',
+              role: 'assistant',
+              content: '已保存的完整部分正文',
+              reasoning: '已保存的思考内容',
+              sources: [],
+              created_at: '2026-11-27T10:00:00Z',
+              interrupted: true,
+            } });
+            controller.close();
+          };
+        },
+      });
+      return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }));
+    };
+  });
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('总结检索结果');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.getByRole('alert')).toContainText('模型输出达到长度限制');
+  await expect(page.getByRole('button', { name: '停止生成' })).toBeVisible();
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('已生成部分正文');
+  const panel = page.locator('.message-assistant details.reasoning');
+  await panel.locator('summary').click();
+  await expect(panel.locator('p')).toHaveText('已收到的思考内容');
+  await page.evaluate(() => (window as Window & { finishInterrupted: () => void }).finishInterrupted());
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('已保存的完整部分正文');
+  await expect(panel).toHaveAttribute('open', '');
+  await expect(panel.locator('p')).toHaveText('已保存的思考内容');
+  await expect(page.getByText('已停止生成')).toBeVisible();
+});
+
 test('Chinese composition does not submit prematurely and partial streaming can be stopped', async ({
   page,
 }) => {
