@@ -826,17 +826,17 @@ fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String,
             saved.insert(key, value);
         }
     }
-    if model.protocol == "openai_responses" {
-        if let Some(reasoning) = saved.get_mut("reasoning").and_then(Value::as_object_mut) {
-            if reasoning.get("effort").and_then(Value::as_str) == Some("none") {
-                reasoning.remove("summary");
-                reasoning.remove("generate_summary");
-            } else if reasoning.get("effort").and_then(Value::as_str).is_some()
-                && !reasoning.contains_key("summary")
-                && !reasoning.contains_key("generate_summary")
-            {
-                reasoning.insert("summary".into(), json!("auto"));
-            }
+    if model.protocol == "openai_responses"
+        && let Some(reasoning) = saved.get_mut("reasoning").and_then(Value::as_object_mut)
+    {
+        if reasoning.get("effort").and_then(Value::as_str) == Some("none") {
+            reasoning.remove("summary");
+            reasoning.remove("generate_summary");
+        } else if reasoning.get("effort").and_then(Value::as_str).is_some()
+            && !reasoning.contains_key("summary")
+            && !reasoning.contains_key("generate_summary")
+        {
+            reasoning.insert("summary".into(), json!("auto"));
         }
     }
     for name in ["options", "reasoning", "output_config"] {
@@ -2354,7 +2354,10 @@ mod tests {
         );
         drop(tx);
         assert_eq!(rx.recv().await, Some(ProviderEvent::Text("正文".into())));
-        assert_eq!(rx.recv().await, Some(ProviderEvent::Reasoning("摘要".into())));
+        assert_eq!(
+            rx.recv().await,
+            Some(ProviderEvent::Reasoning("摘要".into()))
+        );
         assert_eq!(rx.recv().await, None);
     }
 
