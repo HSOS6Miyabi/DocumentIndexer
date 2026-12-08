@@ -5,7 +5,12 @@ use std::{
     path::Path,
 };
 
-fn verify_preview_snapshot(path: &Path, file: &File, before: &Metadata, bytes_read: u64) -> Result<()> {
+fn verify_preview_snapshot(
+    path: &Path,
+    file: &File,
+    before: &Metadata,
+    bytes_read: u64,
+) -> Result<()> {
     let after = file.metadata()?;
     let current = fs::symlink_metadata(path)?;
     ensure!(
@@ -262,9 +267,10 @@ mod tests {
         assert!(verify_preview_snapshot(&path, &file, &before, 7).is_err());
         fs::rename(&path, directory.path().join("old"))?;
         fs::write(&path, b"modified")?;
-        File::options().write(true).open(&path)?.set_times(
-            fs::FileTimes::new().set_modified(before.modified()?),
-        )?;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_times(fs::FileTimes::new().set_modified(before.modified()?))?;
         assert!(verify_preview_snapshot(&path, &file, &before, 8).is_err());
         Ok(())
     }

@@ -373,7 +373,12 @@ async fn render(
                 .context("文件名称无效")?
                 .to_owned();
             let access = state.engine.root_access_token(&root_id)?;
-            Ok((read_preview_file(&path, INPUT_LIMIT as u64)?, title, extension, access))
+            Ok((
+                read_preview_file(&path, INPUT_LIMIT as u64)?,
+                title,
+                extension,
+                access,
+            ))
         })?;
         let preview = parse(bytes, title, extension, &request)?;
         let mut buffer = LimitedBuffer(Vec::new());

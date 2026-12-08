@@ -518,7 +518,12 @@ async fn prepare(
                 "服务器尚未启用 LibreOffice 版式预览"
             );
             let access = state.engine.root_access_token(&root_id)?;
-            Ok((root_id, extension, read_preview_file(&path, MAX_INPUT)?, access))
+            Ok((
+                root_id,
+                extension,
+                read_preview_file(&path, MAX_INPUT)?,
+                access,
+            ))
         })?;
         let revision = blake3::hash(&bytes).to_hex().to_string();
         let cached = state.engine.with_file_read(|| {

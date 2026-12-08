@@ -83,8 +83,9 @@ impl ConversationStore {
             )
             .optional()?;
         if let Some(conversation) = &mut conversation {
-            let mut statement = connection
-                .prepare("SELECT body FROM messages WHERE conversation_id=?1 ORDER BY seq DESC LIMIT ?2")?;
+            let mut statement = connection.prepare(
+                "SELECT body FROM messages WHERE conversation_id=?1 ORDER BY seq DESC LIMIT ?2",
+            )?;
             for row in statement.query_map(params![id, limit], |row| row.get::<_, String>(0))? {
                 conversation
                     .messages
@@ -221,22 +222,34 @@ mod tests {
         let store = ConversationStore::open(dir.path()).unwrap();
         let chat = store.create("长期对话").unwrap();
         for index in 0..30 {
-            store.append(&chat.id, &Message {
-                id: format!("message-{index}"),
-                role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
-                content: index.to_string(),
-                reasoning: String::new(),
-                sources: vec![],
-                created_at: chrono::Utc::now().to_rfc3339(),
-                interrupted: false,
-            }).unwrap();
+            store
+                .append(
+                    &chat.id,
+                    &Message {
+                        id: format!("message-{index}"),
+                        role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
+                        content: index.to_string(),
+                        reasoning: String::new(),
+                        sources: vec![],
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                        interrupted: false,
+                    },
+                )
+                .unwrap();
         }
         let recent = store.get_recent(&chat.id, 20).unwrap().unwrap();
         assert_eq!(recent.messages.len(), 20);
         assert_eq!(recent.messages.first().unwrap().content, "10");
         assert_eq!(recent.messages.last().unwrap().content, "29");
         assert_eq!(store.get(&chat.id).unwrap().unwrap().messages.len(), 30);
-        assert!(store.get_recent(&chat.id, 0).unwrap().unwrap().messages.is_empty());
+        assert!(
+            store
+                .get_recent(&chat.id, 0)
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
         assert!(store.get_recent("missing", 20).unwrap().is_none());
     }
 

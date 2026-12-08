@@ -423,12 +423,7 @@ pub(crate) struct ChunkBudget {
 }
 
 impl ChunkBudget {
-    pub(crate) fn split(
-        &mut self,
-        text: &str,
-        size: usize,
-        overlap: usize,
-    ) -> Result<Vec<String>> {
+    pub(crate) fn split(&mut self, text: &str, size: usize, overlap: usize) -> Result<Vec<String>> {
         chunk_text_with_budget(text, size, overlap, self)
     }
 }
