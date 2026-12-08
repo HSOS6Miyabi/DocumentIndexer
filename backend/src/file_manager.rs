@@ -1767,6 +1767,52 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn waiting_for_a_download_ticket_does_not_block_the_runtime() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("notes.txt"), "content")?;
+        let state = AppState::open(
+            &directory.path().join("data"),
+            None,
+            vec!["localhost".into()],
+            vec![],
+        )?;
+        let root = state
+            .engine
+            .add_root(source.to_str().unwrap(), None, false)?;
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let engine = state.engine.clone();
+        let holder = std::thread::spawn(move || {
+            engine.with_file_operation(|| {
+                locked.send(()).unwrap();
+                Ok(released
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok())
+            })
+        });
+        ready.await?;
+        let mut ticket = Box::pin(download_ticket(
+            State(state),
+            Path(root.id),
+            Json(ArchiveRequest {
+                paths: vec!["notes.txt".into()],
+            }),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut ticket => panic!("download completed while the file lock was held"),
+            () = tokio::task::yield_now() => {}
+        }
+        let released_before_timeout = release.send(()).is_ok();
+        assert!(holder.join().unwrap()?);
+        assert!(released_before_timeout);
+        assert!(ticket.await.is_ok());
+        Ok(())
+    }
+
     #[test]
     fn move_never_replaces_an_existing_destination() -> Result<()> {
         let directory = tempfile::tempdir()?;
