@@ -90,6 +90,8 @@ test('a superseded authentication refresh cannot reopen the connection dialog', 
     };
   });
   await expect(page.locator('html')).toHaveAttribute('data-stale-refresh', 'pending', { timeout: 10000 });
+  const toggle = page.getByRole('button', { name: '打开导航' });
+  if (await toggle.isVisible()) await toggle.click();
   await page.getByRole('button', { name: '连接认证', exact: true }).click();
   await page.getByLabel('服务访问令牌').fill('updated-token');
   await page.getByRole('button', { name: '保存并连接', exact: true }).click();
