@@ -344,16 +344,17 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn registered_root_path(&self, id: &str) -> Result<PathBuf> {
+        let root: Option<String> = lock(&self.db)?
+            .query_row("SELECT path FROM roots WHERE id=?1", [id], |row| row.get(0))
+            .optional()?;
+        Ok(PathBuf::from(root.context("资料库不存在")?))
+    }
+
     fn directory_path(&self, scope: &DirectoryScope) -> Result<PathBuf> {
         let relative = normalize_directory_path(&scope.path)?;
-        let root: Option<String> = lock(&self.db)?
-            .query_row(
-                "SELECT path FROM roots WHERE id=?1",
-                [&scope.root_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let path = resolve_directory_path(Path::new(&root.context("资料库不存在")?), &relative)?;
+        let root = self.registered_root_path(&scope.root_id)?;
+        let path = resolve_directory_path(&root, &relative)?;
         ensure!(
             !crate::file_manager::internal_path(&path),
             "不能访问程序临时目录"
@@ -521,11 +522,12 @@ impl Engine {
                     .map(|time| DateTime::<Utc>::from(time).to_rfc3339()),
             });
         }
-        entries.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
+        entries.sort_by_cached_key(|entry| {
+            (
+                entry.kind.clone(),
+                entry.name.to_lowercase(),
+                entry.name.clone(),
+            )
         });
         let total = entries.len();
         let next = offset.saturating_add(limit);
