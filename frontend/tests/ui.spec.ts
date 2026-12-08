@@ -403,6 +403,56 @@ test('model service failures are visible and do not insert a fabricated answer',
   await expect(page.locator('.message-assistant .markdown')).toHaveCount(0);
 });
 
+test('a streaming error waits for the saved interrupted answer before enabling another question', async ({
+  page,
+}) => {
+  await setup(page);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = async (input, options) => {
+      if (String(input) !== '/api/chat') return original(input, options);
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          const send = (event: string, data: unknown) =>
+            controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          send('start', { conversation_id: 'interrupted' });
+          send('delta', { content: '部分回答' });
+          send('error', { error: '模型服务提前结束' });
+          window.addEventListener(
+            'complete-interrupted-chat',
+            () => {
+              send('done', {
+                message: {
+                  id: 'persisted-message',
+                  role: 'assistant',
+                  content: '已保存的部分回答',
+                  reasoning: '',
+                  sources: [],
+                  created_at: new Date().toISOString(),
+                  interrupted: true,
+                },
+              });
+              controller.close();
+            },
+            { once: true },
+          );
+        },
+      });
+      return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+  });
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('请总结资料');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.locator('.chat-error')).toContainText('模型服务提前结束');
+  await expect(page.getByRole('button', { name: '停止生成' })).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event('complete-interrupted-chat')));
+  await expect(page.getByText('已保存的部分回答', { exact: true })).toBeVisible();
+  await expect(page.getByText('已停止生成')).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await expect(page.locator('.chat-error')).toContainText('模型服务提前结束');
+});
+
 test('Chinese composition does not submit prematurely and partial streaming can be stopped', async ({
   page,
 }) => {
