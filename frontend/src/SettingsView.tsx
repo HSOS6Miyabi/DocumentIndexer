@@ -93,6 +93,23 @@ export default function SettingsView({
       setSaving(false);
     }
   }
+  function clearModelTest(id: string) {
+    setTestResults((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    setTestEfforts((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    if (draft.indexing.vision?.model_id === id) {
+      setVisionResult('');
+      setVisionReasoning('');
+      setVisionEffort('');
+    }
+  }
   async function saveModel(model: ModelConfig) {
     const models = draft.models.some((item) => item.id === model.id)
       ? draft.models.map((item) => (item.id === model.id ? model : item))
@@ -104,6 +121,7 @@ export default function SettingsView({
     if (model.kind === 'reranker' && !next.rag.reranker_model_id)
       next.rag = { ...next.rag, reranker_model_id: model.id };
     await save(next, true);
+    clearModelTest(model.id);
     setEditing(null);
     notify('模型配置已保存');
   }
@@ -131,6 +149,7 @@ export default function SettingsView({
     };
     try {
       await save(next, true);
+      clearModelTest(id);
       setDeleting(null);
       notify('模型已删除');
     } catch {
@@ -333,12 +352,14 @@ export default function SettingsView({
                             <div>
                               <IconButton
                                 label={`编辑模型 ${model.name}`}
+                                disabled={testing.includes(model.id) || (visionTesting && visionModel?.id === model.id)}
                                 onClick={() => setEditing(model)}
                               >
                                 <Edit3 size={15} />
                               </IconButton>
                               <IconButton
                                 label={`删除模型 ${model.name}`}
+                                disabled={testing.includes(model.id) || (visionTesting && visionModel?.id === model.id)}
                                 onClick={() => setDeleting(model)}
                               >
                                 <Trash2 size={15} />

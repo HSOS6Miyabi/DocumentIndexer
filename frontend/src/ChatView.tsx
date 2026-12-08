@@ -123,11 +123,13 @@ export default function ChatView({
   const [paramsOpen, setParamsOpen] = useState(false);
   const [scopeOpen, setScopeOpen] = useState(false);
   const [modelOverrides, setModelOverrides] = useState<Record<string, typeof defaultOverrides>>({});
-  const { effort, temperature, topP, maxTokens } = modelOverrides[modelId] || defaultOverrides;
+  const selectedModel = llms.find((model) => model.id === modelId);
+  const modelOverrideKey = JSON.stringify([modelId, selectedModel?.protocol, selectedModel?.endpoint, selectedModel?.model]);
+  const { effort, temperature, topP, maxTokens } = modelOverrides[modelOverrideKey] || defaultOverrides;
   function changeOverride(key: keyof typeof defaultOverrides, value: string) {
     setModelOverrides((current) => ({
       ...current,
-      [modelId]: { ...defaultOverrides, ...current[modelId], [key]: value },
+      [modelOverrideKey]: { ...defaultOverrides, ...current[modelOverrideKey], [key]: value },
     }));
   }
   const controller = useRef<AbortController | null>(null);
@@ -155,7 +157,6 @@ export default function ChatView({
     if (!llms.some((item) => item.id === modelId))
       setModelId(config.default_llm_id || llms[0]?.id || '');
   }, [config, llms, modelId]);
-  const selectedModel = llms.find((model) => model.id === modelId);
   const hasEmbedding = !!config.rag.embedding_model_id;
   const hasReranker = !!config.rag.reranker_model_id;
   const removedRoots = rootIds.some((id) => !roots.some((root) => root.id === id));

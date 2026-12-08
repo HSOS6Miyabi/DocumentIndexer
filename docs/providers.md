@@ -33,6 +33,10 @@
 
 部分模型只接受其中一部分取值。对于不支持思考参数的模型，可使用服务端默认值；其他服务商支持的 `minimal`、`medium`、`max` 等取值也可以按需选择。
 
+DeepSeek 官方接口（`api.deepseek.com`）将界面的极高强度转换为 `max`，Chat Completions 的输出长度转换为 `max_tokens`。对于已配置 `thinking.type` 为 `enabled` 或 `disabled` 的 Chat Completions 兼容接口，本次请求的思考强度会同步更新思考开关。请求中显式传入的 `thinking` 优先。
+
+在模型编辑器中切换 Chat Completions 与 Responses 时，思考强度和输出长度会转换为目标协议的字段。采用标准接口路径的地址会同步切换路径；其他地址可以手动修改。临时生成参数按模型及接口配置分别保留。
+
 设置 Responses 的非关闭思考强度时，后端默认请求 `reasoning.summary: "auto"`。高级接口配置中可显式设置 `summary` 为 `concise`、`detailed` 或 `null`；`null` 不请求摘要。OpenAI 官方接口只提供公开的思考摘要。兼容服务返回的 `reasoning_content`、`reasoning`、`thinking`、`reasoning_details` 及正文流中的 `<think>`、`<thinking>` 标签均单独解析；加密的思考内容不展示。
 
 对话历史分别保存正文与思考内容，复制回答、后续对话及图片语义索引仅使用正文。界面默认折叠思考区域。没有返回可见思考文本的模型仍可展示生成状态。
@@ -187,6 +191,8 @@ Cohere 和 Jina 协议使用 `query`、`documents`、`model` 和 `top_n`，从�
 
 - [OpenAI Reasoning](https://developers.openai.com/api/docs/guides/reasoning)
 - [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)
+- [DeepSeek Chat Completions](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)
 - [Anthropic Thinking](https://platform.claude.com/docs/en/build-with-claude/thinking-steering-and-cost)
 - [Ollama Embedding](https://docs.ollama.com/api/embed)
 - [Ollama OpenAI Compatibility](https://docs.ollama.com/api/openai-compatibility)

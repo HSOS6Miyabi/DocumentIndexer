@@ -21,6 +21,11 @@ export function configuredEffort(model: ModelConfig | undefined): string {
     if (params.think === true) return 'enabled';
     return String(params.think);
   }
+  if (model.protocol === 'openai_chat') {
+    const mode = objectField(params.thinking).type;
+    if (mode === 'disabled') return 'none';
+    if (mode === 'enabled' && params.reasoning_effort === 'none') return '';
+  }
   return params.reasoning_effort == null ? '' : String(params.reasoning_effort);
 }
 

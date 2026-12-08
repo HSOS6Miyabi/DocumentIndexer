@@ -798,6 +798,25 @@ fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String,
         .clone();
     native_parameters(&model.protocol, &mut saved)?;
     native_parameters(&model.protocol, &mut current)?;
+    // A temporary effort selection must also update a saved native thinking switch.
+    // A switch supplied explicitly in this request takes precedence.
+    if model.protocol == "openai_chat"
+        && !current.contains_key("thinking")
+        && let Some(effort) = current.get("reasoning_effort").and_then(Value::as_str)
+        && let Some(mut thinking) = saved.get("thinking").and_then(Value::as_object).cloned()
+        && matches!(
+            thinking.get("type").and_then(Value::as_str),
+            Some("enabled" | "disabled")
+        )
+    {
+        let mode = if effort == "none" {
+            "disabled"
+        } else {
+            "enabled"
+        };
+        thinking.insert("type".into(), json!(mode));
+        current.insert("thinking".into(), Value::Object(thinking));
+    }
     if model.protocol == "openai_chat"
         && (current.contains_key("max_tokens") || current.contains_key("max_completion_tokens"))
     {
@@ -845,6 +864,28 @@ fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String,
             if object.is_empty() {
                 saved.remove(name);
             }
+        }
+    }
+    // DeepSeek's official endpoints use max for their highest reasoning effort
+    // and max_tokens for the Chat Completions output limit.
+    if reqwest::Url::parse(&model.endpoint)
+        .is_ok_and(|url| url.host_str() == Some("api.deepseek.com"))
+    {
+        match model.protocol.as_str() {
+            "openai_chat" => {
+                move_parameter(&mut saved, "max_completion_tokens", "max_tokens");
+                if saved.get("reasoning_effort").and_then(Value::as_str) == Some("xhigh") {
+                    saved.insert("reasoning_effort".into(), json!("max"));
+                }
+            }
+            "openai_responses" => {
+                if let Some(reasoning) = saved.get_mut("reasoning").and_then(Value::as_object_mut)
+                    && reasoning.get("effort").and_then(Value::as_str) == Some("xhigh")
+                {
+                    reasoning.insert("effort".into(), json!("max"));
+                }
+            }
+            _ => {}
         }
     }
     saved.retain(|key, value| !CONTROL_FIELDS.contains(&key.as_str()) && !value.is_null());
@@ -2571,6 +2612,68 @@ mod tests {
             Some(ProviderEvent::Text("已发送正文".into()))
         );
         assert_eq!(rx.recv().await, None);
+    }
+
+    #[test]
+    fn chat_effort_override_synchronizes_saved_native_thinking_switch() {
+        let mut config = model("llm", "openai_chat", "http://localhost/chat".into());
+        config.parameters = json!({
+            "reasoning_effort": "high",
+            "thinking": {"type": "enabled", "display": "summary"}
+        });
+        let body = chat_parameters(&config, &json!({"reasoning_effort": "none"})).unwrap();
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["thinking"]["display"], "summary");
+
+        config.parameters = json!({"thinking": {"type": "disabled"}});
+        let body = chat_parameters(&config, &json!({"reasoning_effort": "high"})).unwrap();
+        assert_eq!(body["thinking"]["type"], "enabled");
+        let body = chat_parameters(
+            &config,
+            &json!({"reasoning_effort": "high", "thinking": {"type": "disabled"}}),
+        )
+        .unwrap();
+        assert_eq!(body["thinking"]["type"], "disabled");
+
+        config.parameters = json!({});
+        let body = chat_parameters(&config, &json!({"reasoning_effort": "low"})).unwrap();
+        assert!(!body.contains_key("thinking"));
+    }
+
+    #[test]
+    fn deepseek_official_endpoints_use_native_effort_and_token_limit() {
+        let mut config = model(
+            "llm",
+            "openai_chat",
+            "https://api.deepseek.com/v1/chat/completions".into(),
+        );
+        config.parameters = json!({"max_tokens": 4096});
+        for (effort, expected) in [
+            ("none", "none"),
+            ("low", "low"),
+            ("high", "high"),
+            ("xhigh", "max"),
+        ] {
+            let body = chat_parameters(
+                &config,
+                &json!({"reasoning_effort": effort, "max_completion_tokens": 1024}),
+            )
+            .unwrap();
+            assert_eq!(body["reasoning_effort"], expected);
+            assert_eq!(body["max_tokens"], 1024);
+            assert!(!body.contains_key("max_completion_tokens"));
+        }
+
+        config.protocol = "openai_responses".into();
+        config.endpoint = "https://api.deepseek.com/v1/responses".into();
+        let body = chat_parameters(&config, &json!({"reasoning_effort": "xhigh"})).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["max_output_tokens"], 4096);
+
+        config.endpoint = "https://api.deepseek.com.example.com/v1/responses".into();
+        let body = chat_parameters(&config, &json!({"reasoning_effort": "xhigh"})).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "xhigh");
     }
 
     #[test]

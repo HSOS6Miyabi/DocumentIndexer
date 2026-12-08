@@ -178,12 +178,67 @@ export default function ModelEditor({
       } else {
         if (value) params.reasoning_effort = value;
         else delete params.reasoning_effort;
+        const thinking = objectField(params.thinking);
+        if (model.protocol === 'openai_chat' && (thinking.type === 'enabled' || thinking.type === 'disabled')) {
+          if (value) params.thinking = { ...thinking, type: value === 'none' ? 'disabled' : 'enabled' };
+          else delete params.thinking;
+        }
       }
       setParameters(JSON.stringify(params, null, 2));
       setError('');
     } catch (error) {
       setError((error as Error).message);
     }
+  }
+  function changeProtocol(protocol: string) {
+    const next = protocolOptions[model.kind].find((option) => option.value === protocol);
+    if (!next || next.value === model.protocol) return;
+    const current = protocolOptions[model.kind].find((option) => option.value === model.protocol);
+    let endpoint = model.endpoint === current?.endpoint || !model.endpoint ? next.endpoint : model.endpoint;
+    const openAiProtocols = ['openai_chat', 'openai_responses'];
+    if (model.kind === 'llm' && openAiProtocols.includes(model.protocol) && openAiProtocols.includes(protocol)) {
+      try {
+        const params = objectValue(parameters, '模型参数');
+        const strength = configuredEffort({ ...model, parameters: params });
+        const tokens = params[tokenKey] ?? tokenAliases.map((key) => params[key]).find((value) => value != null);
+        for (const key of tokenAliases) delete params[key];
+        delete params.reasoning_effort;
+        if (protocol === 'openai_responses') {
+          const thinking = objectField(params.thinking);
+          if (thinking.type === 'enabled' || thinking.type === 'disabled') delete params.thinking;
+          const reasoning = { ...objectField(params.reasoning) };
+          if (strength) reasoning.effort = strength;
+          else delete reasoning.effort;
+          if (Object.keys(reasoning).length) params.reasoning = reasoning;
+          else delete params.reasoning;
+          if (tokens != null) params.max_output_tokens = tokens;
+        } else {
+          delete params.reasoning;
+          if (strength) params.reasoning_effort = strength;
+          if (tokens != null) params.max_completion_tokens = tokens;
+        }
+        if (endpoint === model.endpoint) {
+          try {
+            const url = new URL(endpoint);
+            const oldSuffix = model.protocol === 'openai_chat' ? '/chat/completions' : '/responses';
+            const newSuffix = protocol === 'openai_chat' ? '/chat/completions' : '/responses';
+            const path = url.pathname.replace(/\/$/, '');
+            if (path.endsWith(oldSuffix)) {
+              url.pathname = path.slice(0, -oldSuffix.length) + newSuffix;
+              endpoint = url.toString();
+            }
+          } catch {
+            // The address can still be edited before saving.
+          }
+        }
+        setParameters(JSON.stringify(params, null, 2));
+        setError('');
+      } catch (error) {
+        setError((error as Error).message);
+        return;
+      }
+    }
+    setModel((item) => ({ ...item, protocol: next.value, endpoint }));
   }
   async function save() {
     setError('');
@@ -255,22 +310,7 @@ export default function ModelEditor({
               <select
                 aria-label="接口协议"
                 value={model.protocol}
-                onChange={(e) => {
-                  const next = protocolOptions[model.kind].find(
-                    (option) => option.value === e.target.value,
-                  )!;
-                  const current = protocolOptions[model.kind].find(
-                    (option) => option.value === model.protocol,
-                  );
-                  setModel((item) => ({
-                    ...item,
-                    protocol: next.value,
-                    endpoint:
-                      item.endpoint === current?.endpoint || !item.endpoint
-                        ? next.endpoint
-                        : item.endpoint,
-                  }));
-                }}
+                onChange={(e) => changeProtocol(e.target.value)}
               >
                 {protocolOptions[model.kind].map((option) => (
                   <option key={option.value} value={option.value}>

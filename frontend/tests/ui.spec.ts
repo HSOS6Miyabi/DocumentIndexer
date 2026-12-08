@@ -408,6 +408,8 @@ test('connection test exposes thinking status, effort and separate response', as
   });
   await card.getByRole('button', { name: '测试连接', exact: true }).click();
   await expect(card.getByRole('status')).toHaveText('正在思考');
+  await expect(card.getByRole('button', { name: '编辑模型 测试对话模型' })).toBeDisabled();
+  await expect(card.getByRole('button', { name: '删除模型 测试对话模型' })).toBeDisabled();
   release();
   await expect(card.getByRole('region', { name: '模型测试回答' })).toHaveText('连接成功。');
   const panel = card.locator('details.reasoning');
@@ -416,6 +418,77 @@ test('connection test exposes thinking status, effort and separate response', as
   await expect(panel.locator('p')).toHaveText('核对连接');
   await page.screenshot({ animations: 'disabled', path: info.outputPath('model-reasoning-test.png') });
   await noOverflow(page);
+  await card.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(card.getByRole('region', { name: '模型测试回答' })).toHaveCount(0);
+  await expect(card.locator('details.reasoning')).toHaveCount(0);
+  await expect(card.getByLabel('测试思考强度 测试对话模型', { exact: true })).toHaveValue('');
+});
+
+test('switching OpenAI protocols converts native generation fields and endpoint paths', async ({ page }) => {
+  const state = await setup(page);
+  state.config().models[0] = {
+    ...llm,
+    protocol: 'openai_responses',
+    endpoint: 'https://example.com/v1/responses?tenant=demo',
+    parameters: {
+      reasoning: { effort: 'high', summary: 'auto' },
+      max_output_tokens: 4096,
+      temperature: 0.2,
+    },
+  };
+  await page.reload();
+  await page.getByLabel('思考强度', { exact: true }).selectOption('xhigh');
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('接口协议').selectOption('openai_chat');
+  await expect(dialog.getByRole('textbox', { name: '接口地址' })).toHaveValue('https://example.com/v1/chat/completions?tenant=demo');
+  await expect(dialog.getByLabel('默认思考强度', { exact: true })).toHaveValue('high');
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.config().models[0].parameters).toEqual({
+    reasoning_effort: 'high',
+    max_completion_tokens: 4096,
+    temperature: 0.2,
+  });
+
+  await navigate(page, '文件对话');
+  await expect(page.getByLabel('思考强度', { exact: true })).toHaveValue('');
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  await dialog.getByLabel('接口协议').selectOption('openai_responses');
+  await expect(dialog.getByRole('textbox', { name: '接口地址' })).toHaveValue('https://example.com/v1/responses?tenant=demo');
+  await expect(dialog.getByLabel('默认思考强度', { exact: true })).toHaveValue('high');
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.config().models[0].parameters).toEqual({
+    reasoning: { effort: 'high' },
+    max_output_tokens: 4096,
+    temperature: 0.2,
+  });
+});
+
+test('Chat Completions default effort synchronizes a configured native thinking switch', async ({ page }) => {
+  const state = await setup(page);
+  state.config().models[0] = {
+    ...llm,
+    parameters: { reasoning_effort: 'high', thinking: { type: 'disabled' } },
+  };
+  await page.reload();
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  const dialog = page.getByRole('dialog');
+  const effort = dialog.getByLabel('默认思考强度', { exact: true });
+  await expect(effort).toHaveValue('none');
+  await effort.selectOption('high');
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.config().models[0].parameters).toMatchObject({
+    reasoning_effort: 'high',
+    thinking: { type: 'enabled' },
+  });
 });
 
 test('model setup preserves secrets and configures defaults', async ({ page }) => {
