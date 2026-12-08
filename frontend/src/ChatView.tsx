@@ -107,6 +107,7 @@ export default function ChatView({
 }) {
   const llms = config.models.filter((model) => model.kind === 'llm');
   const [messages, setMessages] = useState<Message[]>(initialConversation?.messages || []);
+  const messageKeys = useRef(new Map<string, string>());
   const conversationId = useRef(initialConversation?.id);
   const [draft, setDraft] = useState('');
   const [modelId, setModelId] = useState(config.default_llm_id || llms[0]?.id || '');
@@ -215,11 +216,14 @@ export default function ChatView({
     const requestController = new AbortController();
     controller.current = requestController;
     let complete = false;
+    let streamFailed = false;
+    let assistantId = assistant.id;
     const update = (change: Partial<Message> | ((message: Message) => Partial<Message>)) => {
+      const targetId = assistantId;
       if (mounted.current)
         setMessages((items) =>
           items.map((item) =>
-            item.id === assistant.id
+            item.id === targetId
               ? { ...item, ...(typeof change === 'function' ? change(item) : change) }
               : item,
           ),
@@ -256,18 +260,26 @@ export default function ChatView({
             update((item) => ({ reasoning: item.reasoning + String(data.content || '') }));
             setStage('正在思考');
           } else if (event === 'done') {
-            complete = true;
             if (data.message) {
               const message = data.message as unknown as Message;
-              setMessages((items) =>
-                items.map((item) => (item.id === assistant.id ? { ...message, id: item.id } : item)),
-              );
+              messageKeys.current.set(message.id, assistant.id);
+              update({ ...message, interrupted: message.interrupted || streamFailed });
+              assistantId = message.id;
+              complete = true;
             }
-          } else if (event === 'error') throw new Error(String(data.error || '模型请求失败'));
+          } else if (event === 'error') {
+            streamFailed = true;
+            update({ interrupted: true });
+            setStage('正在保存对话');
+            setError(String(data.error || '模型请求失败'));
+          }
         },
       );
-      if (!complete && !requestController.signal.aborted)
-        throw new Error('模型连接已结束，回答未完成。');
+      if (!complete) {
+        update({ interrupted: true });
+        if (!requestController.signal.aborted && !streamFailed)
+          throw new Error('模型连接已结束，回答未完成。');
+      }
     } catch (error) {
       update({ interrupted: true });
       if (!requestController.signal.aborted && mounted.current) setError(errorText(error));
@@ -387,7 +399,10 @@ export default function ChatView({
         ) : (
           <div className="message-list">
             {messages.map((message, index) => (
-              <article key={message.id} className={`message message-${message.role}`}>
+              <article
+                key={messageKeys.current.get(message.id) || message.id}
+                className={`message message-${message.role}`}
+              >
                 <div className="message-avatar">
                   {message.role === 'assistant' ? <FileSearch size={19} /> : '你'}
                 </div>
