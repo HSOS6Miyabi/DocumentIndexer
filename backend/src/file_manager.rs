@@ -1580,16 +1580,20 @@ pub(crate) async fn download(
                 .and_then(|name| name.to_str())
                 .context("文件名称无效")?;
             let (file, temporary, name) = if path.is_dir() {
+                let Ok(_permit) = state.archive_slots.try_acquire() else {
+                    return Ok(None);
+                };
                 let (temporary, file) = zip_paths(&state.engine, std::slice::from_ref(&path))?;
                 (file, Some(temporary), format!("{name}.zip"))
             } else {
                 (File::open(&path)?, None, name.to_owned())
             };
             let length = file.metadata()?.len();
-            Ok((file, temporary, name, length))
+            Ok(Some((file, temporary, name, length)))
         })
     })
-    .await?;
+    .await?
+    .ok_or_else(archive_busy)?;
     Ok(download_response(file, temporary, &name, length))
 }
 
@@ -1604,6 +1608,9 @@ pub(crate) async fn archive(
     Json(request): Json<ArchiveRequest>,
 ) -> ApiResult<Response> {
     let (temporary, file, length) = blocking(move || {
+        let Ok(_permit) = state.archive_slots.try_acquire() else {
+            return Ok(None);
+        };
         state.engine.with_file_read(|| {
             let paths = request
                 .paths
@@ -1612,16 +1619,24 @@ pub(crate) async fn archive(
                 .collect::<Result<Vec<_>>>()?;
             let (temporary, file) = zip_paths(&state.engine, &paths)?;
             let length = file.metadata()?.len();
-            Ok((temporary, file, length))
+            Ok(Some((temporary, file, length)))
         })
     })
-    .await?;
+    .await?
+    .ok_or_else(archive_busy)?;
     Ok(download_response(
         file,
         Some(temporary),
         "files.zip",
         length,
     ))
+}
+
+fn archive_busy() -> ApiError {
+    ApiError(
+        StatusCode::TOO_MANY_REQUESTS,
+        "正在准备其他压缩包，请稍后重试".into(),
+    )
 }
 
 pub(crate) async fn download_ticket(
@@ -1758,6 +1773,68 @@ mod tests {
         let response = download_response(File::open(&path)?, None, "test.txt", 10);
         OpenOptions::new().write(true).open(&path)?.set_len(3)?;
         assert!(response.into_body().collect().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_capacity_does_not_limit_regular_downloads() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("notes.txt"), "content")?;
+        let state = AppState::open(
+            &directory.path().join("data"),
+            None,
+            vec!["localhost".into()],
+            vec![],
+        )?;
+        let root = state
+            .engine
+            .add_root(source.to_str().unwrap(), None, false)?;
+        let permit = state.archive_slots.acquire_many(2).await?;
+        let ordinary = download(
+            State(state.clone()),
+            Path(root.id.clone()),
+            Query(FileRequest {
+                path: "notes.txt".into(),
+                replace: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ordinary.status(), StatusCode::OK);
+        let folder = download(
+            State(state.clone()),
+            Path(root.id.clone()),
+            Query(FileRequest {
+                path: String::new(),
+                replace: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(folder.0, StatusCode::TOO_MANY_REQUESTS);
+        let batch = archive(
+            State(state.clone()),
+            Path(root.id.clone()),
+            Json(ArchiveRequest {
+                paths: vec!["notes.txt".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(batch.0, StatusCode::TOO_MANY_REQUESTS);
+        drop(permit);
+        let batch = archive(
+            State(state.clone()),
+            Path(root.id),
+            Json(ArchiveRequest {
+                paths: vec!["notes.txt".into()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.status(), StatusCode::OK);
         Ok(())
     }
 
