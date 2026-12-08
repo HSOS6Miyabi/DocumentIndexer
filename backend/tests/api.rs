@@ -372,6 +372,24 @@ fn sse_events(text: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
+#[tokio::test]
+async fn manual_scan_requires_a_registered_library() {
+    let app = Application::start().await;
+    let response = app
+        .client
+        .post(format!("{}/api/roots/nonexistent/scan", app.url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (id, _) = app.add_root("library", &[("sample.txt", "资料检索")]).await;
+    assert_eq!(
+        app.post(&format!("/api/roots/{id}/scan"), json!({})).await["accepted"],
+        true
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folders_chinese_search_three_modes_filters_and_file_changes() {
     let models = MockModels::start().await;
