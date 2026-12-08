@@ -20,6 +20,23 @@
 
 后端分别将模型设置和本次对话参数转换为所选协议的字段，再进行合并。本次对话参数优先；原生字段中的其他配置继续保留。例如，Responses 中已有的 `max_output_tokens` 可以被本次对话的 `max_tokens` 覆盖，Ollama 中保存的 `think` 可以被本次对话的 `reasoning_effort` 覆盖。HTTP 调用方可以用 `null` 清除对应参数。
 
+### 思考强度与思考内容
+
+模型设置中可以选择默认思考强度；对话输入区、模型连接测试和视觉模型测试可以单独设置本次请求的强度。默认选项沿用模型设置。
+
+| 界面选项 | OpenAI Chat Completions | OpenAI Responses |
+| --- | --- | --- |
+| 关闭 | `reasoning_effort: "none"` | `reasoning.effort: "none"` |
+| 低 | `reasoning_effort: "low"` | `reasoning.effort: "low"` |
+| 高 | `reasoning_effort: "high"` | `reasoning.effort: "high"` |
+| 极高 | `reasoning_effort: "xhigh"` | `reasoning.effort: "xhigh"` |
+
+部分模型只接受其中一部分取值。对于不支持思考参数的模型，可使用服务端默认值；其他服务商支持的 `minimal`、`medium`、`max` 等取值也可以按需选择。
+
+设置 Responses 的非关闭思考强度时，后端默认请求 `reasoning.summary: "auto"`。高级接口配置中可显式设置 `summary` 为 `concise`、`detailed` 或 `null`；`null` 不请求摘要。OpenAI 官方接口只提供公开的思考摘要。兼容服务返回的 `reasoning_content`、`reasoning`、`thinking`、`reasoning_details` 及正文流中的 `<think>`、`<thinking>` 标签均单独解析；加密的思考内容不展示。
+
+对话历史分别保存正文与思考内容，复制回答、后续对话及图片语义索引仅使用正文。界面默认折叠思考区域。没有返回可见思考文本的模型仍可展示生成状态。
+
 ### OpenAI Chat Completions
 
 ```json
