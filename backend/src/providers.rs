@@ -834,15 +834,13 @@ fn openai_default_reasoning(model: &str) -> bool {
 }
 
 fn official_openai_endpoint(model: &ModelConfig) -> bool {
-    matches!(
-        model.protocol.as_str(),
-        "openai_chat" | "openai_responses"
-    ) && reqwest::Url::parse(&model.endpoint).is_ok_and(|url| {
-        matches!(
-            url.host_str(),
-            Some("api.openai.com" | "us.api.openai.com" | "eu.api.openai.com")
-        )
-    })
+    matches!(model.protocol.as_str(), "openai_chat" | "openai_responses")
+        && reqwest::Url::parse(&model.endpoint).is_ok_and(|url| {
+            matches!(
+                url.host_str(),
+                Some("api.openai.com" | "us.api.openai.com" | "eu.api.openai.com")
+            )
+        })
 }
 
 fn validate_openai_effort(model: &str, effort: Option<&str>) -> Result<()> {
@@ -959,7 +957,10 @@ fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String,
             saved.get("reasoning_effort").and_then(Value::as_str)
         };
         validate_openai_effort(&model.model, effort)?;
-        if effort.map_or_else(|| openai_default_reasoning(&model.model), |value| value != "none") {
+        if effort.map_or_else(
+            || openai_default_reasoning(&model.model),
+            |value| value != "none",
+        ) {
             // Official reasoning models reject sampling parameters while reasoning.
             for field in ["temperature", "top_p", "top_logprobs"] {
                 saved.remove(field);
@@ -2796,7 +2797,12 @@ mod tests {
             "openai_responses",
             "https://api.openai.com/v1/responses".into(),
         );
-        for name in ["gpt-5.5", "gpt-5.6", "gpt-6.2-sol", "gpt-6.2-astra-2026-11-01"] {
+        for name in [
+            "gpt-5.5",
+            "gpt-5.6",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra-2026-11-01",
+        ] {
             config.model = name.into();
             let body = chat_parameters(&config, &json!({})).unwrap();
             assert_eq!(body["reasoning"], json!({"summary": "auto"}), "{name}");
