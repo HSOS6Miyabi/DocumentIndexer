@@ -75,6 +75,8 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const configurationLoaded = useRef(false);
+  const refreshRequest = useRef<{ controller: AbortController; full: boolean } | null>(null);
+  const historyRevision = useRef(0);
   const [connectionError, setConnectionError] = useState('');
   const [authOpen, setAuthOpen] = useState(false);
   const [authToken, setAuthToken] = useState(getToken);
@@ -94,51 +96,65 @@ export default function App() {
     localStorage.setItem('document-indexer-theme', theme);
   }, [theme]);
   const refreshHistory = useCallback(async () => {
+    const revision = ++historyRevision.current;
     try {
-      setConversations(await api<Conversation[]>('/conversations'));
+      const next = await api<Conversation[]>('/conversations');
+      if (historyRevision.current === revision) setConversations(next);
     } catch (error) {
-      notify(errorText(error), 'error');
+      if (historyRevision.current === revision) notify(errorText(error), 'error');
     }
   }, [notify]);
   const refresh = useCallback(async (full = false) => {
+    const needsConfig = full || !configurationLoaded.current || !!refreshRequest.current?.full;
+    refreshRequest.current?.controller.abort();
+    const request = { controller: new AbortController(), full: needsConfig };
+    refreshRequest.current = request;
+    const options = { signal: request.controller.signal };
+    const isCurrent = () => refreshRequest.current === request && !options.signal.aborted;
     try {
       const [nextStatus, nextRoots, nextJobs] = await Promise.all([
-        api<Status>('/status'),
-        api<SourceRoot[]>('/roots'),
-        api<IndexJob[]>('/jobs'),
+        api<Status>('/status', options),
+        api<SourceRoot[]>('/roots', options),
+        api<IndexJob[]>('/jobs', options),
       ]);
+      if (!isCurrent()) return;
       setStatus(nextStatus);
       setRoots(nextRoots);
       setJobs(nextJobs);
-      if (full || !configurationLoaded.current) {
+      if (needsConfig) {
+        const revision = ++historyRevision.current;
         const [nextConfig, nextConversations] = await Promise.all([
-          api<AppConfig>('/config'),
-          api<Conversation[]>('/conversations'),
+          api<AppConfig>('/config', options),
+          api<Conversation[]>('/conversations', options),
         ]);
+        if (!isCurrent()) return;
         setConfig(nextConfig);
-        setConversations(nextConversations);
+        if (historyRevision.current === revision) setConversations(nextConversations);
         configurationLoaded.current = true;
       }
       setConnectionError('');
     } catch (error) {
+      if (!isCurrent()) return;
       setConnectionError(errorText(error));
       if (error instanceof ApiError && error.status === 401) setAuthOpen(true);
     } finally {
-      setLoading(!configurationLoaded.current);
+      if (isCurrent()) {
+        refreshRequest.current = null;
+        setLoading(!configurationLoaded.current);
+      }
     }
   }, []);
   useEffect(() => {
     void refresh(true);
-    let active = false;
     const timer = setInterval(() => {
-      if (!active && document.visibilityState === 'visible') {
-        active = true;
-        void refresh().finally(() => {
-          active = false;
-        });
-      }
+      if (!refreshRequest.current && document.visibilityState === 'visible') void refresh();
     }, 3000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      refreshRequest.current?.controller.abort();
+      refreshRequest.current = null;
+      historyRevision.current++;
+    };
   }, [refresh]);
   useEffect(
     () => () => {

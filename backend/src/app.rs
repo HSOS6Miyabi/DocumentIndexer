@@ -580,6 +580,11 @@ async fn scan(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let engine = state.engine.clone();
+    let root_id = id.clone();
+    if !blocking(move || engine.root_exists(&root_id)).await? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "资料库不存在".into()));
+    }
     state.monitor.request_scan(&id)?;
     Ok(Json(json!({"accepted":true})))
 }
