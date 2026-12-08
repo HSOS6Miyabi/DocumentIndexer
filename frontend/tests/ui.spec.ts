@@ -328,6 +328,7 @@ test('reasoning is visible during streaming and stays separate on completion', a
   await page.reload();
   await page.getByLabel('对话模型').selectOption('responses');
   const effort = page.getByLabel('思考强度', { exact: true });
+  await expect(page.locator('.composer-effort')).toHaveCSS('white-space', 'nowrap');
   for (const [value, label] of [['none', '关闭'], ['low', '低'], ['high', '高'], ['xhigh', '极高']]) {
     await expect(effort.locator(`option[value="${value}"]`)).toHaveText(label);
   }

@@ -5920,6 +5920,8 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex: 0 0 auto;
+  white-space: nowrap;
   min-width: 0;
   color: var(--muted);
   font-size: 11px;
