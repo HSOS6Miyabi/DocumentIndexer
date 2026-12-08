@@ -42,6 +42,7 @@ import {
 } from './ui';
 import Markdown from './Markdown';
 import DirectoryScopeControl from './DirectoryScopeControl';
+import { configuredEffort, ReasoningDetails, ReasoningEffortSelect, reasoningOverride } from './Reasoning';
 function freshMessage(role: Message['role'], content: string): Message {
   return {
     id: newId(),
@@ -72,25 +73,7 @@ function overrideParameters(
           ? 'max_completion_tokens'
           : 'max_tokens'
     ] = Number(maxTokens);
-  if (effort) {
-    if (model?.protocol === 'openai_responses') {
-      parameters.reasoning_effort = null;
-      parameters.reasoning = {
-        ...((model.parameters.reasoning as Record<string, unknown>) || {}),
-        effort,
-      };
-    } else if (model?.protocol === 'anthropic') {
-      parameters.reasoning_effort = null;
-      parameters.thinking = { type: effort === 'none' ? 'disabled' : 'adaptive' };
-      const output = { ...((model.parameters.output_config as Record<string, unknown>) || {}) };
-      if (effort === 'none') delete output.effort;
-      else output.effort = effort;
-      parameters.output_config = Object.keys(output).length ? output : null;
-    } else if (model?.protocol === 'ollama') {
-      parameters.reasoning_effort = null;
-      parameters.think = effort === 'none' ? false : effort === 'enabled' ? true : effort;
-    } else parameters.reasoning_effort = effort;
-  }
+  Object.assign(parameters, reasoningOverride(model, effort));
   return parameters;
 }
 export default function ChatView({
@@ -265,10 +248,10 @@ export default function ChatView({
             const result = data as unknown as SearchResponse;
             update({ sources: result.results });
             setWarnings(result.warnings || []);
-            setStage('正在生成回答');
+            setStage((effort || configuredEffort(selectedModel)) === 'none' ? '正在生成回答' : '正在思考');
           } else if (event === 'delta') {
             update((item) => ({ content: item.content + String(data.content || '') }));
-            setStage('');
+            setStage('正在生成回答');
           } else if (event === 'reasoning') {
             update((item) => ({ reasoning: item.reasoning + String(data.content || '') }));
             setStage('正在思考');
@@ -277,7 +260,7 @@ export default function ChatView({
             if (data.message) {
               const message = data.message as unknown as Message;
               setMessages((items) =>
-                items.map((item) => (item.id === assistant.id ? message : item)),
+                items.map((item) => (item.id === assistant.id ? { ...message, id: item.id } : item)),
               );
             }
           } else if (event === 'error') throw new Error(String(data.error || '模型请求失败'));
@@ -412,19 +395,10 @@ export default function ChatView({
                   {message.role === 'assistant' && (
                     <div className="message-label">
                       DocumentIndexer
-                      {index === messages.length - 1 && sending && <span>{stage}</span>}
+                      {index === messages.length - 1 && sending && <span role="status">{stage}</span>}
                     </div>
                   )}
-                  {message.reasoning && (
-                    <details className="reasoning">
-                      <summary>
-                        <Sparkles size={14} />
-                        模型思考
-                        <ChevronDown size={14} />
-                      </summary>
-                      <p>{message.reasoning}</p>
-                    </details>
-                  )}
+                  {message.role === 'assistant' && <ReasoningDetails content={message.reasoning} />}
                   {message.content ? (
                     message.role === 'user' ? (
                       <div className="user-content">{message.content}</div>
@@ -512,20 +486,7 @@ export default function ChatView({
                 <X size={16} />
               </IconButton>
             </div>
-            <div className="form-grid four">
-              <Field label="思考强度">
-                <select value={effort} onChange={(e) => changeOverride('effort', e.target.value)}>
-                  <option value="">使用模型设置</option>
-                  {selectedModel?.protocol === 'ollama' && (
-                    <option value="enabled">开启（模型默认强度）</option>
-                  )}
-                  {['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((value) => (
-                    <option value={value} key={value}>
-                      {value}
-                    </option>
-                  ))}
-                </select>
-              </Field>
+            <div className="form-grid three">
               <Field label="温度">
                 <TextInput
                   type="number"
@@ -662,6 +623,16 @@ export default function ChatView({
               </button>
               <span className="tool-separator" />
               <ModeSelect compact value={mode} onChange={setMode} />
+              <label className="composer-effort">
+                <Sparkles size={14} aria-hidden="true" />
+                <span>思考</span>
+                <ReasoningEffortSelect
+                  model={selectedModel}
+                  value={effort}
+                  onChange={(value) => changeOverride('effort', value)}
+                  disabled={sending || !selectedModel}
+                />
+              </label>
               <IconButton
                 type="button"
                 label="调整生成参数"
