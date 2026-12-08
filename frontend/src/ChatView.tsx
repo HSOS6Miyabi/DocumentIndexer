@@ -232,6 +232,7 @@ export default function ChatView({
     const requestController = new AbortController();
     controller.current = requestController;
     let complete = false;
+    let streamError = '';
     const update = (change: Partial<Message> | ((message: Message) => Partial<Message>)) => {
       if (mounted.current)
         setMessages((items) =>
@@ -280,11 +281,15 @@ export default function ChatView({
                 items.map((item) => (item.id === assistant.id ? message : item)),
               );
             }
-          } else if (event === 'error') throw new Error(String(data.error || '模型请求失败'));
+          } else if (event === 'error') {
+            streamError = String(data.error || '模型请求失败');
+            setError(streamError);
+            setStage('正在保存对话');
+          }
         },
       );
       if (!complete && !requestController.signal.aborted)
-        throw new Error('模型连接已结束，回答未完成。');
+        throw new Error(streamError || '模型连接已结束，回答未完成。');
     } catch (error) {
       update({ interrupted: true });
       if (!requestController.signal.aborted && mounted.current) setError(errorText(error));
