@@ -320,6 +320,14 @@ impl Engine {
         self.mark_text_current()
     }
 
+    pub(crate) fn root_exists(&self, id: &str) -> Result<bool> {
+        Ok(lock(&self.db)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roots WHERE id=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn set_root_watch(&self, id: &str, watch: bool) -> Result<()> {
         let changed =
             lock(&self.db)?.execute("UPDATE roots SET watch=?2 WHERE id=?1", params![id, watch])?;
