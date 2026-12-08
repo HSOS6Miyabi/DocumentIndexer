@@ -41,6 +41,7 @@ pub struct AppState {
     pub embedding_error: Mutex<Option<String>>,
     pub embedding_lock: tokio::sync::Mutex<()>,
     pub(crate) office_preview_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) archive_slots: tokio::sync::Semaphore,
     pub(crate) layout_preview: crate::layout_preview::LayoutStore,
     pub(crate) downloads: crate::download::DownloadStore,
     embedding_rebuilds: AtomicUsize,
@@ -72,6 +73,7 @@ impl AppState {
             embedding_error: Mutex::new(None),
             embedding_lock: tokio::sync::Mutex::new(()),
             office_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            archive_slots: tokio::sync::Semaphore::new(2),
             layout_preview: crate::layout_preview::LayoutStore::new(),
             downloads: crate::download::DownloadStore::default(),
             embedding_rebuilds: AtomicUsize::new(0),
@@ -270,7 +272,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/recovery/{id}/download-ticket",
             post(crate::recovery::download_ticket),
         )
-        .route("/api/downloads/{id}", get(crate::download::redeem))
+        .route(
+            "/api/downloads/{id}",
+            get(crate::download::redeem)
+                .head(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
+        )
         .route(
             "/api/roots/{id}/download-ticket",
             post(crate::file_manager::download_ticket),

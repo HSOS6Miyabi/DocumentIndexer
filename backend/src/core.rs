@@ -344,16 +344,17 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn registered_root_path(&self, id: &str) -> Result<PathBuf> {
+        let root: Option<String> = lock(&self.db)?
+            .query_row("SELECT path FROM roots WHERE id=?1", [id], |row| row.get(0))
+            .optional()?;
+        Ok(PathBuf::from(root.context("资料库不存在")?))
+    }
+
     fn directory_path(&self, scope: &DirectoryScope) -> Result<PathBuf> {
         let relative = normalize_directory_path(&scope.path)?;
-        let root: Option<String> = lock(&self.db)?
-            .query_row(
-                "SELECT path FROM roots WHERE id=?1",
-                [&scope.root_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let path = resolve_directory_path(Path::new(&root.context("资料库不存在")?), &relative)?;
+        let root = self.registered_root_path(&scope.root_id)?;
+        let path = resolve_directory_path(&root, &relative)?;
         ensure!(
             !crate::file_manager::internal_path(&path),
             "不能访问程序临时目录"
@@ -521,11 +522,12 @@ impl Engine {
                     .map(|time| DateTime::<Utc>::from(time).to_rfc3339()),
             });
         }
-        entries.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
+        entries.sort_by_cached_key(|entry| {
+            (
+                entry.kind.clone(),
+                entry.name.to_lowercase(),
+                entry.name.clone(),
+            )
         });
         let total = entries.len();
         let next = offset.saturating_add(limit);
@@ -1909,6 +1911,55 @@ mod tests {
                 42
             );
         });
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn original_file_endpoints_do_not_wait_for_indexing() -> Result<()> {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("notes.txt"), "content")?;
+        let state =
+            crate::app::AppState::open(data.path(), None, vec!["localhost".into()], vec![])?;
+        let root = state
+            .engine
+            .add_root(folder.path().to_str().unwrap(), None, false)?;
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let engine = state.engine.clone();
+        let holder = std::thread::spawn(move || {
+            let _mutation = lock(&engine.mutation)?;
+            locked.send(()).unwrap();
+            Ok::<_, anyhow::Error>(
+                released
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok(),
+            )
+        });
+        ready.await?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for endpoint in ["text?path=notes.txt", "file?path=notes.txt"] {
+                let response = crate::app::router(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/roots/{}/{endpoint}", root.id))
+                            .header("host", "localhost")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+            }
+        })
+        .await;
+        let released_before_timeout = release.send(()).is_ok();
+        assert!(holder.join().unwrap()?);
+        assert!(released_before_timeout);
+        result.expect("original file endpoints blocked by index mutation");
         Ok(())
     }
 

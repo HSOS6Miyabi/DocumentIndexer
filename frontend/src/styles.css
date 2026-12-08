@@ -5918,10 +5918,10 @@ select {
   .explorer-toolbar { padding: 10px 0; }
   .explorer-scope-actions { padding: 12px 0; }
   .explorer-scope-actions > span { display: none; }
-  .file-manager > .file-actions:first-child { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .file-manager > .file-actions:first-child { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 6px; }
   .file-manager > .file-actions:first-child .button { padding: 7px 5px; gap: 4px; white-space: nowrap; }
-  .file-actions.selection-actions { flex-wrap: nowrap; gap: 6px; }
-  .file-actions.selection-actions .button { flex: 1 1 0; min-width: 0; padding: 7px 5px; gap: 4px; white-space: nowrap; }
+  .file-actions.selection-actions { flex-wrap: wrap; gap: 6px; }
+  .file-actions.selection-actions .button { flex: 1 1 86px; min-width: 86px; padding: 7px 5px; gap: 4px; white-space: nowrap; }
   .file-actions .button > svg { flex-shrink: 0; }
 }
 

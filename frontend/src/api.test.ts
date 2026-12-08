@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'vitest';
-import { createSseParser } from './api';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { createSseParser, saveDownload } from './api';
 
 describe('SSE event parser', () => {
   test('preserves frame boundaries and event names across reads', () => {
@@ -36,5 +36,67 @@ describe('SSE event parser', () => {
     parser.push(decoder.decode());
     parser.finish();
     expect(JSON.parse(events[0]).content).toBe('中文检索🌿');
+  });
+});
+
+describe('file downloads', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  test('cancelling the save picker does not start a download', async () => {
+    vi.stubGlobal('window', {
+      showSaveFilePicker: vi.fn().mockRejectedValue(new DOMException('Cancelled', 'AbortError')),
+    });
+    const fetchResponse = vi.fn();
+    const ticket = vi.fn();
+    await expect(saveDownload('notes.txt', fetchResponse, ticket)).resolves.toBe('cancelled');
+    expect(fetchResponse).not.toHaveBeenCalled();
+    expect(ticket).not.toHaveBeenCalled();
+  });
+
+  test('failure opening the chosen file cancels the response and does not download twice', async () => {
+    const failure = new DOMException('Access denied', 'SecurityError');
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ cancel });
+    vi.stubGlobal('window', {
+      showSaveFilePicker: vi.fn().mockResolvedValue({
+        createWritable: vi.fn().mockRejectedValue(failure),
+      }),
+    });
+    const fetchResponse = vi.fn().mockResolvedValue(new Response(body));
+    const ticket = vi.fn();
+    await expect(saveDownload('notes.txt', fetchResponse, ticket)).rejects.toBe(failure);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(ticket).not.toHaveBeenCalled();
+  });
+
+  test('an interrupted write is reported instead of treating it as picker cancellation', async () => {
+    const failure = new DOMException('Write aborted', 'AbortError');
+    vi.stubGlobal('window', {
+      showSaveFilePicker: vi.fn().mockResolvedValue({
+        createWritable: vi.fn().mockResolvedValue(new WritableStream<Uint8Array>({
+          write() { throw failure; },
+        })),
+      }),
+    });
+    const fetchResponse = vi.fn().mockResolvedValue(new Response('content'));
+    const ticket = vi.fn();
+    await expect(saveDownload('notes.txt', fetchResponse, ticket)).rejects.toBe(failure);
+    expect(ticket).not.toHaveBeenCalled();
+  });
+
+  test('streams a successful response into the selected file', async () => {
+    const chunks: Uint8Array[] = [];
+    vi.stubGlobal('window', {
+      showSaveFilePicker: vi.fn().mockResolvedValue({
+        createWritable: vi.fn().mockResolvedValue(new WritableStream<Uint8Array>({
+          write(chunk) { chunks.push(chunk); },
+        })),
+      }),
+    });
+    const fetchResponse = vi.fn().mockResolvedValue(new Response('中文'));
+    const ticket = vi.fn();
+    await expect(saveDownload('notes.txt', fetchResponse, ticket)).resolves.toBe('saved');
+    expect(chunks.map((chunk) => new TextDecoder().decode(chunk)).join('')).toBe('中文');
+    expect(ticket).not.toHaveBeenCalled();
   });
 });

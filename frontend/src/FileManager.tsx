@@ -402,14 +402,14 @@ export default function FileManager(props: Props) {
       const first = targets[0];
       const filename = archive ? 'files.zip' : first.name + (first.kind === 'directory' ? '.zip' : '');
       setMessage(first.kind === 'directory' || archive ? '正在准备 ZIP 下载…' : '正在准备下载…');
-      await saveDownload(filename, () => fetch('/api' + (archive ? endpoint(root.id, 'archive') : fileUrl(root.id, first.path)), {
+      const result = await saveDownload(filename, () => fetch('/api' + (archive ? endpoint(root.id, 'archive') : fileUrl(root.id, first.path)), {
         method: archive ? 'POST' : 'GET',
         headers: { ...authHeaders(), ...(archive ? { 'Content-Type': 'application/json' } : {}) },
         ...(archive ? { body: JSON.stringify({ paths: targets.map((entry) => entry.path) }) } : {}),
       }), () => api<{ id: string }>(endpoint(root.id, 'download-ticket'), {
         method: 'POST', body: JSON.stringify({ paths: targets.map((entry) => entry.path) }),
       }));
-      setMessage('下载请求已处理。');
+      setMessage(result === 'cancelled' ? '已取消下载。' : result === 'saved' ? '文件已保存。' : '已发起下载，请查看浏览器下载记录。');
     });
   }
   function setClipboard(move: boolean) {
