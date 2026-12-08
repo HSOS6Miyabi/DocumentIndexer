@@ -65,11 +65,10 @@ async fn persist_user_message(
     directory: Option<DirectoryScope>,
 ) -> ApiResult<ActiveChat> {
     blocking(move || {
-        guard.state.conversations.append_with_directory(
-            &guard.id,
-            &message,
-            directory.as_ref(),
-        )?;
+        guard
+            .state
+            .conversations
+            .append_with_directory(&guard.id, &message, directory.as_ref())?;
         Ok(guard)
     })
     .await
