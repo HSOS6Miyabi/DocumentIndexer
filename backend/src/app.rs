@@ -105,6 +105,7 @@ impl AppState {
         let mut changes = state.config.embedding_changes();
         tokio::spawn(async move {
             let mut retry_secs = 0;
+            let mut cursor = 0;
             loop {
                 state.embedding_running.store(false, Ordering::Relaxed);
                 tokio::select! {
@@ -112,6 +113,7 @@ impl AppState {
                     _ = state.shutdown.cancelled() => break,
                     change = changes.changed() => {
                         if change.is_err() { break; }
+                        cursor = 0;
                         *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
@@ -141,6 +143,7 @@ impl AppState {
                     biased;
                     _ = state.shutdown.cancelled() => break,
                     _ = changes.changed() => {
+                        cursor = 0;
                         *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         retry_secs = 0;
                         continue;
@@ -155,8 +158,9 @@ impl AppState {
                 let engine = state.engine.clone();
                 let ns = namespace.clone();
                 let pending =
-                    tokio::task::spawn_blocking(move || engine.pending_embeddings(&ns, 16)).await;
-                let pending = match pending {
+                    tokio::task::spawn_blocking(move || engine.pending_embeddings_after(&ns, cursor, 16))
+                        .await;
+                let batch = match pending {
                     Ok(Ok(pending)) => pending,
                     error => {
                         *state
@@ -172,12 +176,15 @@ impl AppState {
                     retry_secs = 0;
                     continue;
                 }
-                if pending.is_empty() {
+                if batch.rows.is_empty() {
+                    cursor = batch.cursor;
                     retry_secs = 2;
                     state.embedding_running.store(false, Ordering::Relaxed);
                     continue;
                 }
                 state.embedding_running.store(true, Ordering::Relaxed);
+                let next_cursor = batch.cursor;
+                let pending = batch.rows;
                 let texts = pending
                     .iter()
                     .map(|(_, text)| text.clone())
@@ -186,6 +193,7 @@ impl AppState {
                     biased;
                     _ = state.shutdown.cancelled() => break,
                     _ = changes.changed() => {
+                        cursor = 0;
                         *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         retry_secs = 0;
                         continue;
@@ -215,6 +223,7 @@ impl AppState {
                 state.embedding_running.store(false, Ordering::Relaxed);
                 match result {
                     Ok(()) => {
+                        cursor = next_cursor;
                         retry_secs = 0;
                         *state
                             .embedding_error

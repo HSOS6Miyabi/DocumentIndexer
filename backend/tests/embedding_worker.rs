@@ -242,6 +242,32 @@ async fn rebuilding_embeddings_interrupts_a_stalled_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebuilding_embeddings_after_completion_resets_the_batch_cursor() {
+    let app = Application::start().await;
+    app.wait_started().await;
+    app.models.release.notify_waiters();
+    let namespace = embedding_namespace(&app.config.models[0]);
+    app.wait_for(|| {
+        app.state.engine.embedding_count(&namespace).unwrap() == 1
+            && !app.state.embedding_running.load(Ordering::Relaxed)
+    })
+    .await;
+    app.client
+        .post(format!("{}/api/embeddings/rebuild", app.url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    app.wait_for(|| {
+        app.state.engine.embedding_count(&namespace).unwrap() == 1
+            && app.models.slow_calls.load(Ordering::SeqCst) == 2
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_the_embedding_model_cancels_work_and_clears_status() {
     let mut app = Application::start().await;
     app.wait_started().await;
