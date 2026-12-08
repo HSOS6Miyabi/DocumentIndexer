@@ -39,8 +39,9 @@ pub struct AppState {
     pub active_chats: Mutex<HashSet<String>>,
     pub embedding_running: AtomicBool,
     pub embedding_error: Mutex<Option<String>>,
-    pub embedding_lock: tokio::sync::Mutex<()>,
+    pub embedding_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) office_preview_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) archive_slots: tokio::sync::Semaphore,
     pub(crate) layout_preview: crate::layout_preview::LayoutStore,
     pub(crate) downloads: crate::download::DownloadStore,
     embedding_rebuilds: AtomicUsize,
@@ -70,8 +71,9 @@ impl AppState {
             active_chats: Mutex::new(HashSet::new()),
             embedding_running: AtomicBool::new(false),
             embedding_error: Mutex::new(None),
-            embedding_lock: tokio::sync::Mutex::new(()),
+            embedding_lock: Arc::new(tokio::sync::Mutex::new(())),
             office_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            archive_slots: tokio::sync::Semaphore::new(2),
             layout_preview: crate::layout_preview::LayoutStore::new(),
             downloads: crate::download::DownloadStore::default(),
             embedding_rebuilds: AtomicUsize::new(0),
@@ -285,7 +287,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/recovery/{id}/download-ticket",
             post(crate::recovery::download_ticket),
         )
-        .route("/api/downloads/{id}", get(crate::download::redeem))
+        .route(
+            "/api/downloads/{id}",
+            get(crate::download::redeem)
+                .head(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
+        )
         .route(
             "/api/roots/{id}/download-ticket",
             post(crate::file_manager::download_ticket),
@@ -745,11 +751,16 @@ async fn rebuild_embeddings(
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Embedding 模型不存在".into()))?;
     let namespace = embedding_namespace(model);
     state.embedding_rebuilds.fetch_add(1, Ordering::AcqRel);
-    let _rebuild = EmbeddingRebuildGuard(state.clone());
+    let rebuild = EmbeddingRebuildGuard(state.clone());
     state.config.restart_embeddings();
-    let _guard = state.embedding_lock.lock().await;
+    let guard = state.embedding_lock.clone().lock_owned().await;
     let engine = state.engine.clone();
-    blocking(move || engine.clear_embeddings(&namespace)).await?;
+    blocking(move || {
+        let _guard = guard;
+        let _rebuild = rebuild;
+        engine.clear_embeddings(&namespace)
+    })
+    .await?;
     Ok(Json(json!({"accepted":true})))
 }
 
@@ -880,4 +891,62 @@ async fn static_asset(method: Method, uri: axum::http::Uri) -> Response {
         },
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_rebuild_keeps_the_lock_until_database_cleanup_finishes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = AppState::open(directory.path(), None, vec![], vec![])?;
+        let mut config = state.config.get();
+        config.rag.embedding_model_id = Some("embedding".into());
+        config.models.push(ModelConfig {
+            id: "embedding".into(),
+            name: "Embedding".into(),
+            kind: "embedding".into(),
+            protocol: "openai_embeddings".into(),
+            endpoint: "http://localhost:1234/v1/embeddings".into(),
+            model: "test".into(),
+            ..Default::default()
+        });
+        let namespace = embedding_namespace(&config.models[0]);
+        state.config.save(config)?;
+        let database = rusqlite::Connection::open(
+            state.engine.data_directory().join("document-indexer.sqlite"),
+        )?;
+        database.execute(
+            "INSERT INTO vector_namespaces(namespace, dimensions) VALUES (?1, 2)",
+            [&namespace],
+        )?;
+        database.execute_batch("BEGIN IMMEDIATE")?;
+        let mut request = Box::pin(rebuild_embeddings(
+            State(state.clone()),
+            Json(RebuildRequest::default()),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("rebuild completed while the database was locked"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(request);
+        assert!(state.embedding_lock.try_lock().is_err());
+        assert_eq!(state.embedding_rebuilds.load(Ordering::Acquire), 1);
+        database.execute_batch("ROLLBACK")?;
+        let _guard = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.embedding_lock.lock(),
+        )
+        .await?;
+        assert_eq!(state.embedding_rebuilds.load(Ordering::Acquire), 0);
+        let exists: bool = database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vector_namespaces WHERE namespace=?1)",
+            [&namespace],
+            |row| row.get(0),
+        )?;
+        assert!(!exists);
+        Ok(())
+    }
 }

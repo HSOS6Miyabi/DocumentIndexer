@@ -311,3 +311,42 @@ test('external custom drag data cannot move a file without an active local drag'
   expect(state.operations).toHaveLength(0);
   await data.dispose();
 });
+
+test('file controls fit narrow screens and folder dates align with file metadata', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await setup(page);
+  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
+  await expect(page.getByRole('button', { name: '下载', exact: true })).toBeEnabled();
+  const geometry = await page.locator('.file-manager').evaluate((manager) => {
+    const outer = manager.getBoundingClientRect();
+    return Array.from(manager.querySelectorAll<HTMLElement>('.file-actions .button')).every((button) => {
+      const box = button.getBoundingClientRect();
+      const content = document.createRange();
+      content.selectNodeContents(button);
+      const text = content.getBoundingClientRect();
+      return box.left >= outer.left - 1 && box.right <= outer.right + 1 &&
+        text.left >= box.left - 1 && text.right <= box.right + 1;
+    });
+  });
+  expect(geometry).toBe(true);
+  const folderDetails = row(page, '项目').locator('.explorer-entry-details');
+  const fileDetails = row(page, '方案.txt').locator('.explorer-entry-details');
+  const folderDate = await folderDetails.locator('time').boundingBox();
+  const fileSize = await fileDetails.locator('span').boundingBox();
+  expect(folderDate).not.toBeNull();
+  expect(fileSize).not.toBeNull();
+  expect(Math.abs(folderDate!.x - fileSize!.x)).toBeLessThan(1);
+  await shot(page, info, 'narrow-file-controls');
+});
+
+test('cancelling the save dialog reports cancellation without creating a ticket', async ({ page }) => {
+  const state = await setup(page);
+  await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', {
+    configurable: true,
+    value: async () => { throw new DOMException('Cancelled', 'AbortError'); },
+  }));
+  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
+  await page.getByRole('button', { name: '下载', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '已取消下载。' })).toBeVisible();
+  expect(state.downloads).toHaveLength(0);
+});

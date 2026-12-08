@@ -345,7 +345,7 @@ export default function LibraryExplorer({
                       )}
                     </button>
                     <div className="explorer-entry-details">
-                      <span>{entry.kind === 'file' ? formatSize(entry.size) : ''}</span>
+                      {entry.kind === 'file' && <span>{formatSize(entry.size)}</span>}
                       {entry.modified_at && <time>{formatDate(entry.modified_at)}</time>}
                     </div>
                     <Button variant="ghost" className="file-entry-menu" disabled={managing || busy}

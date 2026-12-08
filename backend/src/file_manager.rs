@@ -197,12 +197,7 @@ fn contains_path(ancestor: &FsPath, path: &FsPath) -> Result<bool> {
 }
 
 pub(crate) fn root_path(engine: &Engine, id: &str) -> Result<PathBuf> {
-    let root = engine
-        .list_roots()?
-        .into_iter()
-        .find(|root| root.id == id)
-        .context("资料库不存在")?;
-    let path = PathBuf::from(root.path);
+    let path = engine.registered_root_path(id)?;
     let metadata = fs::symlink_metadata(&path).context("资料库无法访问")?;
     ensure!(
         ordinary(&metadata) && metadata.is_dir(),
@@ -943,10 +938,7 @@ pub(crate) async fn list_trash(
     Ok(Json(
         blocking(move || {
             state.engine.with_file_operation(|| {
-                ensure!(
-                    state.engine.list_roots()?.iter().any(|root| root.id == id),
-                    "资料库不存在"
-                );
+                ensure!(state.engine.root_exists(&id)?, "资料库不存在");
                 let mut entries = Vec::new();
                 for entry in fs::read_dir(trash_directory(&state.engine)?)? {
                     let entry = entry?;
@@ -972,7 +964,7 @@ pub(crate) async fn properties(
 ) -> ApiResult<Json<crate::file_properties::Properties>> {
     Ok(Json(
         blocking(move || {
-            state.engine.with_file_operation(|| {
+            state.engine.with_file_read(|| {
                 let path = selected_entry(&state.engine, &id, &request.path)?;
                 crate::file_properties::properties(&path)
             })
@@ -1015,10 +1007,7 @@ pub(crate) async fn operate(
     Ok(Json(
         blocking(move || {
             let mut report = state.engine.with_file_operation(|| {
-                ensure!(
-                    state.engine.list_roots()?.iter().any(|root| root.id == id),
-                    "资料库不存在"
-                );
+                ensure!(state.engine.root_exists(&id)?, "资料库不存在");
                 apply(&state.engine, &id, operation)
             })?;
             if let Err(error) = update_indexes(&state, &mut report) {
@@ -1102,7 +1091,7 @@ pub(crate) async fn read_text(
         blocking(move || {
             state
                 .engine
-                .with_file_operation(|| load_text(&selected(&state.engine, &id, &request.path)?))
+                .with_file_read(|| load_text(&selected(&state.engine, &id, &request.path)?))
         })
         .await?,
     ))
@@ -1575,7 +1564,7 @@ pub(crate) async fn download(
     Query(request): Query<FileRequest>,
 ) -> ApiResult<Response> {
     let (file, temporary, name, length) = blocking(move || {
-        state.engine.with_file_operation(|| {
+        state.engine.with_file_read(|| {
             let path = if request.path.is_empty() {
                 let root = directory(&state.engine, &id, "")?;
                 ensure!(
@@ -1591,16 +1580,20 @@ pub(crate) async fn download(
                 .and_then(|name| name.to_str())
                 .context("文件名称无效")?;
             let (file, temporary, name) = if path.is_dir() {
+                let Ok(_permit) = state.archive_slots.try_acquire() else {
+                    return Ok(None);
+                };
                 let (temporary, file) = zip_paths(&state.engine, std::slice::from_ref(&path))?;
                 (file, Some(temporary), format!("{name}.zip"))
             } else {
                 (File::open(&path)?, None, name.to_owned())
             };
             let length = file.metadata()?.len();
-            Ok((file, temporary, name, length))
+            Ok(Some((file, temporary, name, length)))
         })
     })
-    .await?;
+    .await?
+    .ok_or_else(archive_busy)?;
     Ok(download_response(file, temporary, &name, length))
 }
 
@@ -1615,7 +1608,10 @@ pub(crate) async fn archive(
     Json(request): Json<ArchiveRequest>,
 ) -> ApiResult<Response> {
     let (temporary, file, length) = blocking(move || {
-        state.engine.with_file_operation(|| {
+        let Ok(_permit) = state.archive_slots.try_acquire() else {
+            return Ok(None);
+        };
+        state.engine.with_file_read(|| {
             let paths = request
                 .paths
                 .iter()
@@ -1623,10 +1619,11 @@ pub(crate) async fn archive(
                 .collect::<Result<Vec<_>>>()?;
             let (temporary, file) = zip_paths(&state.engine, &paths)?;
             let length = file.metadata()?.len();
-            Ok((temporary, file, length))
+            Ok(Some((temporary, file, length)))
         })
     })
-    .await?;
+    .await?
+    .ok_or_else(archive_busy)?;
     Ok(download_response(
         file,
         Some(temporary),
@@ -1635,15 +1632,27 @@ pub(crate) async fn archive(
     ))
 }
 
+fn archive_busy() -> ApiError {
+    ApiError(
+        StatusCode::TOO_MANY_REQUESTS,
+        "正在准备其他压缩包，请稍后重试".into(),
+    )
+}
+
 pub(crate) async fn download_ticket(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(mut request): Json<ArchiveRequest>,
 ) -> ApiResult<Json<crate::download::Ticket>> {
-    let access = state.engine.with_file_read(|| {
-        root_path(&state.engine, &id)?;
-        state.engine.root_access_token(&id)
-    })?;
+    let engine = state.engine.clone();
+    let root_id = id.clone();
+    let access = blocking(move || {
+        engine.with_file_read(|| {
+            root_path(&engine, &root_id)?;
+            engine.root_access_token(&root_id)
+        })
+    })
+    .await?;
     let response = if request.paths.len() == 1 {
         download(
             State(state.clone()),
@@ -1764,6 +1773,114 @@ mod tests {
         let response = download_response(File::open(&path)?, None, "test.txt", 10);
         OpenOptions::new().write(true).open(&path)?.set_len(3)?;
         assert!(response.into_body().collect().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_capacity_does_not_limit_regular_downloads() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("notes.txt"), "content")?;
+        let state = AppState::open(
+            &directory.path().join("data"),
+            None,
+            vec!["localhost".into()],
+            vec![],
+        )?;
+        let root = state
+            .engine
+            .add_root(source.to_str().unwrap(), None, false)?;
+        let permit = state.archive_slots.acquire_many(2).await?;
+        let ordinary = download(
+            State(state.clone()),
+            Path(root.id.clone()),
+            Query(FileRequest {
+                path: "notes.txt".into(),
+                replace: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ordinary.status(), StatusCode::OK);
+        let folder = download(
+            State(state.clone()),
+            Path(root.id.clone()),
+            Query(FileRequest {
+                path: String::new(),
+                replace: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(folder.0, StatusCode::TOO_MANY_REQUESTS);
+        let batch = archive(
+            State(state.clone()),
+            Path(root.id.clone()),
+            Json(ArchiveRequest {
+                paths: vec!["notes.txt".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(batch.0, StatusCode::TOO_MANY_REQUESTS);
+        drop(permit);
+        let batch = archive(
+            State(state.clone()),
+            Path(root.id),
+            Json(ArchiveRequest {
+                paths: vec!["notes.txt".into()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.status(), StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_download_ticket_does_not_block_the_runtime() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("notes.txt"), "content")?;
+        let state = AppState::open(
+            &directory.path().join("data"),
+            None,
+            vec!["localhost".into()],
+            vec![],
+        )?;
+        let root = state
+            .engine
+            .add_root(source.to_str().unwrap(), None, false)?;
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let engine = state.engine.clone();
+        let holder = std::thread::spawn(move || {
+            engine.with_file_operation(|| {
+                locked.send(()).unwrap();
+                Ok(released
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok())
+            })
+        });
+        ready.await?;
+        let mut ticket = Box::pin(download_ticket(
+            State(state),
+            Path(root.id),
+            Json(ArchiveRequest {
+                paths: vec!["notes.txt".into()],
+            }),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut ticket => panic!("download completed while the file lock was held"),
+            () = tokio::task::yield_now() => {}
+        }
+        let released_before_timeout = release.send(()).is_ok();
+        assert!(holder.join().unwrap()?);
+        assert!(released_before_timeout);
+        assert!(ticket.await.is_ok());
         Ok(())
     }
 

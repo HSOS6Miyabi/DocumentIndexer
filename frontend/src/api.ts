@@ -134,16 +134,26 @@ export async function saveDownload(
 ) {
   const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
   if (picker) {
+    let target: Awaited<ReturnType<SavePicker>> | undefined;
     try {
-      const target = await picker.call(window, { suggestedName: name });
+      target = await picker.call(window, { suggestedName: name });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return 'cancelled' as const;
+      if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
+    }
+    if (target) {
       const response = await fetchResponse();
       await requireOk(response);
       if (!response.body) throw new Error('下载内容不可用');
-      await response.body.pipeTo(await target.createWritable());
-      return;
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
+      let writable: WritableStream<Uint8Array>;
+      try {
+        writable = await target.createWritable();
+      } catch (error) {
+        await response.body.cancel().catch(() => {});
+        throw error;
+      }
+      await response.body.pipeTo(writable);
+      return 'saved' as const;
     }
   }
   const { id } = await ticket();
@@ -155,4 +165,5 @@ export async function saveDownload(
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
+  return 'started' as const;
 }

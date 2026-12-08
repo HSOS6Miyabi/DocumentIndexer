@@ -1405,3 +1405,47 @@ async fn library_download_rejects_application_data() {
         .await;
     assert_eq!(status, 400);
 }
+
+#[tokio::test]
+async fn download_tickets_are_not_consumed_by_head_requests() {
+    let app = App::new();
+    fs::write(app.directory.path().join("source/notes.txt"), "内容").unwrap();
+    let (status, ticket) = app
+        .json(
+            "POST",
+            &app.source,
+            "download-ticket",
+            json!({"paths":["notes.txt"]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let uri = format!("/api/downloads/{}", ticket["id"].as_str().unwrap());
+    let head = router(app.state.clone())
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri(uri.as_str())
+                .header("host", "localhost")
+                .header("authorization", "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 405);
+    let get = || {
+        Request::builder()
+            .uri(uri.as_str())
+            .header("host", "localhost")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router(app.state.clone()).oneshot(get()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "内容".as_bytes()
+    );
+    let response = router(app.state.clone()).oneshot(get()).await.unwrap();
+    assert_eq!(response.status(), 410);
+}
