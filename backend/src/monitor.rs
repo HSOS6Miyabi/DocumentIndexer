@@ -313,7 +313,7 @@ fn handle_command(
     match command {
         Command::Wake => watches.next_refresh = Instant::now(),
         Command::Event(paths) if settings.indexing.watch_enabled => {
-            let delay = Duration::from_millis(settings.indexing.debounce_ms.clamp(50, 10_000));
+            let delay = Duration::from_millis(settings.indexing.debounce_ms.clamp(50, 30_000));
             for root in roots.iter().filter(|r| r.watch) {
                 let root_path = PathBuf::from(&root.path);
                 let relevant: Vec<PathBuf> = paths
@@ -374,7 +374,7 @@ fn enqueue(
     job.due = if job.force || job.paths.is_none() {
         now
     } else {
-        (now + delay).min(job.first + Duration::from_secs(3))
+        (now + delay).min(job.first + (delay * 2).max(Duration::from_secs(3)))
     };
 }
 
@@ -413,6 +413,33 @@ mod tests {
         while !condition() {
             assert!(Instant::now() < deadline, "监控更新未在限定时间内完成");
             thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    #[test]
+    fn event_merging_respects_configured_delay_and_bounds_continuous_events() {
+        for milliseconds in [100, 750, 3_000, 10_000, 30_000] {
+            let delay = Duration::from_millis(milliseconds);
+            let mut pending = HashMap::new();
+            enqueue(
+                &mut pending,
+                "library",
+                Some(vec![PathBuf::from("file.txt")]),
+                false,
+                delay,
+            );
+            assert_eq!(pending["library"].due - pending["library"].first, delay);
+            let limit = (delay * 2).max(Duration::from_secs(3));
+            let first = Instant::now() - limit + Duration::from_millis(1);
+            pending.get_mut("library").unwrap().first = first;
+            enqueue(
+                &mut pending,
+                "library",
+                Some(vec![PathBuf::from("another.txt")]),
+                false,
+                delay,
+            );
+            assert_eq!(pending["library"].due, first + limit);
         }
     }
 
