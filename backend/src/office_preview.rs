@@ -1,7 +1,8 @@
 use crate::{
     app::{ApiError, ApiResult, AppState, blocking},
     core::Engine,
-    file_manager::{ordinary, root_path, selected},
+    file_manager::{root_path, selected},
+    file_metadata::read_preview_file,
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -18,8 +19,7 @@ use office_oxide::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io::{self, Cursor, Read, Write},
+    io::{self, Cursor, Write},
     path::{Path as FsPath, PathBuf},
     sync::{Arc, atomic::Ordering},
 };
@@ -136,27 +136,6 @@ impl Write for LimitedBuffer {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-fn read_file(path: &FsPath) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(ordinary(&metadata) && metadata.is_file(), "请选择普通文件");
-    ensure!(
-        metadata.len() <= INPUT_LIMIT as u64,
-        "原始文件预览支持最大 64 MiB 的文件"
-    );
-    let file = File::open(path)?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(INPUT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    let after = fs::symlink_metadata(path)?;
-    ensure!(
-        bytes.len() <= INPUT_LIMIT
-            && after.len() == metadata.len()
-            && after.modified().ok() == metadata.modified().ok()
-            && ordinary(&after),
-        "文件在读取期间发生变化，请刷新预览"
-    );
-    Ok(bytes)
 }
 
 pub(crate) fn indexed_path(engine: &Engine, id: &str) -> Result<PathBuf> {
@@ -338,13 +317,8 @@ fn parse(
     Ok(preview)
 }
 
-async fn render(
-    state: Arc<AppState>,
-    root: Option<String>,
-    id: String,
-    request: PreviewRequest,
-) -> ApiResult<Response> {
-    let permit = tokio::time::timeout(
+async fn preview_permit(state: &AppState) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(
         std::time::Duration::from_secs(15),
         state.office_preview_slots.clone().acquire_owned(),
     )
@@ -360,7 +334,16 @@ async fn render(
             StatusCode::SERVICE_UNAVAILABLE,
             "Office 预览服务不可用".into(),
         )
-    })?;
+    })
+}
+
+async fn render(
+    state: Arc<AppState>,
+    root: Option<String>,
+    id: String,
+    request: PreviewRequest,
+) -> ApiResult<Response> {
+    let permit = preview_permit(&state).await?;
     let body = blocking(move || {
         let _permit = permit;
         let (bytes, title, extension, access) = state.engine.with_file_read(|| {
@@ -390,7 +373,7 @@ async fn render(
                 .context("文件名称无效")?
                 .to_owned();
             let access = state.engine.root_access_token(&root_id)?;
-            Ok((read_file(&path)?, title, extension, access))
+            Ok((read_preview_file(&path, INPUT_LIMIT as u64)?, title, extension, access))
         })?;
         let preview = parse(bytes, title, extension, &request)?;
         let mut buffer = LimitedBuffer(Vec::new());
@@ -433,7 +416,9 @@ async fn image_response(
     id: String,
     request: PreviewRequest,
 ) -> ApiResult<Response> {
+    let permit = preview_permit(&state).await?;
     let (bytes, mime) = blocking(move || {
+        let _permit = permit;
         state.engine.with_file_read(|| {
             let asset = if let Some(chunk) = &request.chunk {
                 ensure!(
@@ -463,7 +448,7 @@ async fn image_response(
                 .and_then(|value| value.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let bytes = read_file(&path)?;
+            let bytes = read_preview_file(&path, INPUT_LIMIT as u64)?;
             let bytes = if let Some(asset) = &asset {
                 crate::vision::embedded_image(&extension, &bytes, asset)?
             } else {

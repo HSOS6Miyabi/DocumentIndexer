@@ -1,7 +1,53 @@
-use anyhow::Result;
-#[cfg(target_os = "linux")]
-use anyhow::ensure;
-use std::{fs::File, io, path::Path};
+use anyhow::{Result, ensure};
+use std::{
+    fs::{self, File, Metadata},
+    io::{self, Read},
+    path::Path,
+};
+
+fn verify_preview_snapshot(path: &Path, file: &File, before: &Metadata, bytes_read: u64) -> Result<()> {
+    let after = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    ensure!(
+        crate::file_manager::ordinary(&current)
+            && current.is_file()
+            && bytes_read == before.len()
+            && after.len() == before.len()
+            && current.len() == before.len()
+            && after.modified()? == before.modified()?
+            && current.modified()? == before.modified()?
+            && same_file::Handle::from_file(file.try_clone()?)?
+                == same_file::Handle::from_path(path)?,
+        "文件在读取期间发生变化，请刷新预览"
+    );
+    Ok(())
+}
+
+pub(crate) fn read_preview_file(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let initial = fs::symlink_metadata(path)?;
+    ensure!(
+        crate::file_manager::ordinary(&initial) && initial.is_file(),
+        "请选择普通文件"
+    );
+    ensure!(
+        initial.len() <= max,
+        "原始文件预览支持最大 {} MiB 的文件",
+        max / (1024 * 1024)
+    );
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    ensure!(
+        crate::file_manager::ordinary(&before)
+            && before.is_file()
+            && before.len() == initial.len()
+            && before.modified()? == initial.modified()?,
+        "文件在读取期间发生变化，请刷新预览"
+    );
+    let mut bytes = Vec::with_capacity(before.len() as usize);
+    (&mut file).take(max + 1).read_to_end(&mut bytes)?;
+    verify_preview_snapshot(path, &file, &before, bytes.len() as u64)?;
+    Ok(bytes)
+}
 
 #[cfg(unix)]
 pub(crate) fn hard_link_count(file: &File) -> io::Result<u64> {
@@ -197,4 +243,29 @@ pub(crate) fn replace(path: &Path, temporary: &Path) -> Result<()> {
         );
     }
     Err(error.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_reads_reject_oversized_and_replaced_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("document");
+        fs::write(&path, b"original")?;
+        assert_eq!(read_preview_file(&path, 8)?, b"original");
+        assert!(read_preview_file(&path, 7).is_err());
+
+        let file = File::open(&path)?;
+        let before = file.metadata()?;
+        assert!(verify_preview_snapshot(&path, &file, &before, 7).is_err());
+        fs::rename(&path, directory.path().join("old"))?;
+        fs::write(&path, b"modified")?;
+        File::options().write(true).open(&path)?.set_times(
+            fs::FileTimes::new().set_modified(before.modified()?),
+        )?;
+        assert!(verify_preview_snapshot(&path, &file, &before, 8).is_err());
+        Ok(())
+    }
 }

@@ -1,6 +1,7 @@
 use crate::{
     app::{ApiError, ApiResult, AppState, blocking},
-    file_manager::{ordinary, selected},
+    file_manager::selected,
+    file_metadata::read_preview_file,
     office_preview::indexed_path,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
-    io::{Read, Write},
+    io::Write,
     path::{Path as FsPath, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -248,28 +249,6 @@ fn filter(extension: &str) -> Option<&'static str> {
     }
 }
 
-fn read_limited(path: &FsPath, max: u64) -> Result<Vec<u8>> {
-    let before = fs::symlink_metadata(path)?;
-    ensure!(ordinary(&before) && before.is_file(), "只能预览普通文件");
-    ensure!(
-        before.len() <= max,
-        "文件超过 {} MiB 预览大小限制",
-        max / (1024 * 1024)
-    );
-    let file = File::open(path)?;
-    let mut bytes = Vec::with_capacity(before.len() as usize);
-    file.take(max + 1).read_to_end(&mut bytes)?;
-    let after = fs::symlink_metadata(path)?;
-    ensure!(
-        bytes.len() as u64 <= max
-            && before.len() == after.len()
-            && before.modified().ok() == after.modified().ok()
-            && ordinary(&after),
-        "文件读取期间发生变化，请重新打开预览"
-    );
-    Ok(bytes)
-}
-
 fn is_pdf(bytes: &[u8]) -> bool {
     bytes
         .get(..bytes.len().min(1024))
@@ -485,7 +464,7 @@ fn convert(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let pdf = read_limited(&output, MAX_PDF).context("转换程序没有生成可读取的 PDF")?;
+    let pdf = read_preview_file(&output, MAX_PDF).context("转换程序没有生成可读取的 PDF")?;
     ensure!(is_pdf(&pdf), "转换结果不是有效的 PDF 文件");
     Ok(pdf)
 }
@@ -539,7 +518,7 @@ async fn prepare(
                 "服务器尚未启用 LibreOffice 版式预览"
             );
             let access = state.engine.root_access_token(&root_id)?;
-            Ok((root_id, extension, read_limited(&path, MAX_INPUT)?, access))
+            Ok((root_id, extension, read_preview_file(&path, MAX_INPUT)?, access))
         })?;
         let revision = blake3::hash(&bytes).to_hex().to_string();
         let cached = state.engine.with_file_read(|| {
