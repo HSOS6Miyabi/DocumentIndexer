@@ -938,10 +938,7 @@ pub(crate) async fn list_trash(
     Ok(Json(
         blocking(move || {
             state.engine.with_file_operation(|| {
-                ensure!(
-                    state.engine.root_exists(&id)?,
-                    "资料库不存在"
-                );
+                ensure!(state.engine.root_exists(&id)?, "资料库不存在");
                 let mut entries = Vec::new();
                 for entry in fs::read_dir(trash_directory(&state.engine)?)? {
                     let entry = entry?;
@@ -1010,10 +1007,7 @@ pub(crate) async fn operate(
     Ok(Json(
         blocking(move || {
             let mut report = state.engine.with_file_operation(|| {
-                ensure!(
-                    state.engine.root_exists(&id)?,
-                    "资料库不存在"
-                );
+                ensure!(state.engine.root_exists(&id)?, "资料库不存在");
                 apply(&state.engine, &id, operation)
             })?;
             if let Err(error) = update_indexes(&state, &mut report) {
