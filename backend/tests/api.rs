@@ -451,7 +451,10 @@ async fn hybrid_weight_endpoints_exclude_disabled_retrievers() {
     assert_eq!(results[0]["title"], "tomato.txt");
     assert!(results.iter().all(|hit| hit["lexical_score"].is_null()));
 
-    models.requests.fail_embeddings.store(true, Ordering::SeqCst);
+    models
+        .requests
+        .fail_embeddings
+        .store(true, Ordering::SeqCst);
     let fallback = app
         .post(
             "/api/search",
