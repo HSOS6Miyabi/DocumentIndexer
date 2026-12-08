@@ -919,6 +919,60 @@ test('Ollama model controls edit native thinking and generation options', async 
   });
 });
 
+test('official OpenAI reasoning protects saved and temporary sampling settings', async ({ page }) => {
+  const state = await setup(page);
+  state.config().models[0] = {
+    ...llm,
+    protocol: 'openai_responses',
+    endpoint: 'https://api.openai.com/v1/responses',
+    model: 'gpt-5.4',
+    parameters: { reasoning: { effort: 'none' }, temperature: 0.4, top_p: 0.8 },
+  };
+  await page.reload();
+  await page.getByRole('button', { name: '调整生成参数' }).click();
+  const temperature = page.getByRole('spinbutton', { name: '温度', exact: true });
+  const topP = page.getByRole('spinbutton', { name: 'Top P', exact: true });
+  const effort = page.getByLabel('思考强度', { exact: true });
+  await temperature.fill('0.3');
+  await topP.fill('0.7');
+  await effort.selectOption('high');
+  await expect(temperature).toBeDisabled();
+  await expect(topP).toBeDisabled();
+  await page.getByRole('button', { name: '关闭参数' }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('启用思考');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().parameters).toEqual({ reasoning_effort: 'high' });
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await effort.selectOption('none');
+  await page.getByRole('button', { name: '调整生成参数' }).click();
+  await expect(temperature).toBeEnabled();
+  await expect(temperature).toHaveValue('0.3');
+  await expect(topP).toHaveValue('0.7');
+  await page.getByRole('button', { name: '关闭参数' }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('关闭思考');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().parameters).toEqual({
+    reasoning_effort: 'none', temperature: 0.3, top_p: 0.7,
+  });
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  const dialog = page.getByRole('dialog');
+  const modelEffort = dialog.getByLabel('默认思考强度', { exact: true });
+  await dialog.getByRole('textbox', { name: '模型标识', exact: true }).fill('gpt-6.2-astra');
+  await expect(modelEffort.locator('option[value="none"]')).toBeDisabled();
+  await expect(modelEffort.locator('option[value="minimal"]')).toBeDisabled();
+  await modelEffort.selectOption('high');
+  await expect(dialog.getByRole('spinbutton', { name: '模型温度' })).toBeDisabled();
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.config().models[0].parameters).toEqual({
+    reasoning: { effort: 'high' }, temperature: 0.4, top_p: 0.8,
+  });
+  await navigate(page, '文件对话');
+  await expect(page.getByLabel('思考强度', { exact: true }).locator('option[value="none"]')).toBeDisabled();
+});
+
 test('temporary generation parameters are kept separately for each selected model', async ({
   page,
 }) => {

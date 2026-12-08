@@ -37,7 +37,9 @@ DeepSeek 官方接口（`api.deepseek.com`）将界面的极高强度转换为 `
 
 在模型编辑器中切换 Chat Completions 与 Responses 时，思考强度和输出长度会转换为目标协议的字段。采用标准接口路径的地址会同步切换路径；其他地址可以手动修改。临时生成参数按模型及接口配置分别保留。
 
-设置 Responses 的非关闭思考强度时，后端默认请求 `reasoning.summary: "auto"`。高级接口配置中可显式设置 `summary` 为 `concise`、`detailed` 或 `null`；`null` 不请求摘要。OpenAI 官方接口只提供公开的思考摘要。兼容服务返回的 `reasoning_content`、`reasoning`、`thinking`、`reasoning_details` 及正文流中的 `<think>`、`<thinking>` 标签均单独解析；加密的思考内容不展示。
+设置 Responses 的非关闭思考强度时，后端默认请求 `reasoning.summary: "auto"`。OpenAI 官方 GPT-5.5、GPT-5.6 与 GPT-6 系列已知推理模型采用默认思考强度时，也请求思考摘要。高级接口配置中可显式设置 `summary` 为 `concise`、`detailed` 或 `null`；`null` 不请求摘要。OpenAI 官方接口只提供公开的思考摘要。兼容服务返回的 `reasoning_content`、`reasoning`、`thinking`、`reasoning_details` 及正文流中的 `<think>`、`<thinking>` 标签均单独解析；加密的思考内容不展示。
+
+使用 OpenAI 官方接口时，启用思考的请求会省略不兼容的 `temperature`、`top_p` 和 `top_logprobs`，以及相应的概率输出设置。模型设置和本次对话中仍保留原采样参数，选择支持关闭思考的模型并关闭思考后即可使用。GPT-6 Astra、GPT-6.1 Sol、GPT-6.2 Astra 和 GPT-6.2 Sol 的思考强度选项会标明不支持的取值。其他兼容接口保留服务商自己的参数处理规则。
 
 对话历史分别保存正文与思考内容，复制回答、后续对话及图片语义索引仅使用正文。界面默认折叠思考区域。没有返回可见思考文本的模型仍可展示生成状态。
 
@@ -190,6 +192,7 @@ Cohere 和 Jina 协议使用 `query`、`documents`、`model` 和 `top_n`，从�
 ## 官方接口资料
 
 - [OpenAI Reasoning](https://developers.openai.com/api/docs/guides/reasoning)
+- [OpenAI API deployment checklist](https://developers.openai.com/api/docs/guides/deployment-checklist)
 - [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)
 - [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)
 - [DeepSeek Chat Completions](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)

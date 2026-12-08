@@ -72,6 +72,7 @@ for (const name of [...officeFixtures, 'sample.pdf', 'image-only.pdf']) await co
 
 const terms = ['中文', '全文', '向量', '混合', '监听', '目录', '模型', '资料'];
 const embed = (text) => [1, ...terms.map((term) => (text.includes(term) ? 1 : 0))];
+const reasoningRequests = [];
 const provider = createServer(async (request, response) => {
   let raw = '';
   for await (const chunk of request) raw += chunk;
@@ -96,6 +97,46 @@ const provider = createServer(async (request, response) => {
     assert.equal(body.stream, false);
     response.setHeader('Content-Type', 'application/json');
     response.end(JSON.stringify({ choices: [{ message: { content: '图片展示了示例图形和可辨认的文字。' }, finish_reason: 'stop' }] }));
+  } else if (request.url === '/reasoning-chat' || request.url === '/reasoning-responses') {
+    const responses = request.url === '/reasoning-responses';
+    const effort = responses ? body.reasoning?.effort : body.reasoning_effort;
+    const reasoning = effort === 'none' ? '' : '检索范围已核对。';
+    const content = '正式检索回答。';
+    reasoningRequests.push({ path: request.url, body });
+    if (!body.stream) {
+      response.setHeader('Content-Type', 'application/json');
+      const output = responses
+        ? { status: 'completed', output: [
+            ...(reasoning ? [{ type: 'reasoning', summary: [{ type: 'summary_text', text: reasoning }] }] : []),
+            { type: 'message', content: [{ type: 'output_text', text: content }] },
+          ] }
+        : { choices: [{ message: { content, reasoning_content: reasoning }, finish_reason: 'stop' }] };
+      response.end(JSON.stringify(output));
+    } else {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      const frame = (value) => 'data: ' + JSON.stringify(value) + '\n\n';
+      const events = responses
+        ? [
+            ...(reasoning ? [frame({ type: 'response.reasoning_summary_text.delta', delta: reasoning.slice(0, 3) })] : []),
+            frame({ type: 'response.output_text.delta', delta: content.slice(0, 3) }),
+            frame({ type: 'response.completed', response: { status: 'completed', output: [
+              ...(reasoning ? [{ type: 'reasoning', summary: [{ type: 'summary_text', text: reasoning }] }] : []),
+              { type: 'message', content: [{ type: 'output_text', text: content }] },
+            ] } }),
+          ]
+        : [
+            ...(reasoning ? ['<thi', 'nk>' + reasoning + '</th', 'ink>'].map((part) =>
+              frame({ choices: [{ delta: { content: part } }] })) : []),
+            frame({ choices: [{ delta: { content } }] }),
+            'data: [DONE]\n\n',
+          ];
+      const timer = setInterval(() => {
+        const event = events.shift();
+        if (event) response.write(event);
+        else { clearInterval(timer); response.end(); }
+      }, 45);
+      response.on('close', () => clearInterval(timer));
+    }
   } else if (request.url === '/chat') {
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     const slow = body.messages.at(-1).content.includes('慢速');
@@ -274,6 +315,8 @@ try {
     model('embedding', '本地嵌入测试', 'embedding', 'openai_embeddings', '/embeddings'),
     model('reranker', '本地重排测试', 'reranker', 'cohere', '/rerank'),
     model('vision', '本地视觉测试', 'llm', 'openai_chat', '/vision'),
+    model('reasoning-chat', '本地思考对话测试', 'llm', 'openai_chat', '/reasoning-chat'),
+    model('reasoning-responses', '本地 Responses 测试', 'llm', 'openai_responses', '/reasoning-responses'),
   ];
   config.default_llm_id = 'chat';
   config.rag.embedding_model_id = 'embedding';
@@ -593,6 +636,54 @@ try {
   await mobile.screenshot({ animations: 'disabled', path: join(screenshots, 'recovery-narrow.png') });
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   await mobile.close();
+
+  const reasoningConversations = [];
+  await page.getByRole('navigation').getByRole('button', { name: '文件对话', exact: true }).click();
+  for (const modelId of ['reasoning-chat', 'reasoning-responses']) {
+    for (const effort of ['none', 'low', 'high', 'xhigh']) {
+      await page.getByRole('button', { name: /^新建对话/ }).click();
+      await page.getByLabel('对话模型').selectOption(modelId);
+      await page.getByLabel('思考强度', { exact: true }).selectOption(effort);
+      const question = '思考强度验证 ' + modelId + ' ' + effort;
+      await page.getByRole('textbox', { name: '向资料库提问' }).fill(question);
+      await page.getByRole('button', { name: '发送问题' }).click();
+      await expect(page.locator('.message-assistant .markdown')).toHaveText('正式检索回答。');
+      await expect(page.getByRole('button', { name: '停止生成' })).toHaveCount(0);
+      const reasoning = page.locator('.message-assistant details.reasoning');
+      if (effort === 'none') {
+        await expect(reasoning).toHaveCount(0);
+      } else {
+        await expect(reasoning).toBeVisible();
+        await expect(reasoning.locator('p')).not.toBeVisible();
+        await reasoning.locator('summary').click();
+        await expect(reasoning.locator('p')).toHaveText('检索范围已核对。');
+        if (effort === 'high') await page.screenshot({
+          animations: 'disabled', path: join(screenshots, modelId + '-expanded.png'),
+        });
+      }
+      const request = reasoningRequests.at(-1);
+      assert.equal(request.path, '/' + modelId);
+      assert.equal(modelId === 'reasoning-responses' ? request.body.reasoning.effort : request.body.reasoning_effort, effort);
+      if (modelId === 'reasoning-responses' && effort !== 'none') assert.equal(request.body.reasoning.summary, 'auto');
+      const conversation = await eventually(async () => {
+        const item = (await api('/conversations')).find((item) => item.title === question);
+        if (!item) return undefined;
+        const conversation = await api('/conversations/' + item.id);
+        return conversation.messages.at(-1)?.role === 'assistant' ? conversation : undefined;
+      });
+      assert.equal(conversation.messages.at(-1).content, '正式检索回答。');
+      assert.equal(conversation.messages.at(-1).reasoning, effort === 'none' ? '' : '检索范围已核对。');
+      assert.equal(conversation.messages.at(-1).interrupted, false);
+      reasoningConversations.push(conversation);
+    }
+    const result = await api('/providers/test', { id: modelId, parameters: { reasoning_effort: 'high' } });
+    assert.equal(result.details.details.content, '正式检索回答。');
+    assert.equal(result.details.details.reasoning, '检索范围已核对。');
+    const vision = await api('/providers/test', { id: modelId, vision: true, parameters: { reasoning_effort: 'high' } });
+    assert.equal(vision.description, '正式检索回答。');
+    assert.equal(vision.reasoning, '检索范围已核对。');
+  }
+
   assert.deepEqual(pageErrors, []);
   const beforeRestart = await eventually(async () => {
     const status = await api('/status');
@@ -609,6 +700,10 @@ try {
     );
   });
   assert.equal((await api('/config')).default_llm_id, 'chat');
+  for (const conversation of reasoningConversations) {
+    const restored = await api('/conversations/' + conversation.id);
+    assert.deepEqual(restored.messages, conversation.messages);
+  }
   assert.deepEqual(
     (await api('/conversations')).map((conversation) => conversation.id),
     savedConversations.map((conversation) => conversation.id),
@@ -783,6 +878,7 @@ try {
           'vector search',
           'hybrid search',
           'RAG streaming and citations',
+          'Chat Completions and Responses reasoning efforts, separated output, connection and vision tests',
           'upstream cancellation and saved partial reply',
           'native file change',
           'dark theme',

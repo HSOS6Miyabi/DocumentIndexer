@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { ChevronDown, KeyRound, SlidersHorizontal } from 'lucide-react';
 import type { ModelConfig, ModelKind } from './types';
 import { Button, Field, Modal, Switch, TextInput } from './ui';
-import { configuredEffort, ReasoningEffortSelect } from './Reasoning';
+import { configuredEffort, openAiSamplingRestricted, ReasoningEffortSelect, unsupportedOpenAiEffort } from './Reasoning';
 export const protocolOptions: Record<
   ModelKind,
   { value: string; label: string; endpoint: string }[]
@@ -251,6 +251,8 @@ export default function ModelEditor({
       if (Object.values(parsedHeaders).some((value) => typeof value !== 'string'))
         throw new Error('请求头的值需要是字符串。');
       const parsedParameters = objectValue(parameters, '模型参数');
+      if (unsupportedOpenAiEffort(model, configuredEffort({ ...model, parameters: parsedParameters })))
+        throw new Error('当前模型不支持所选思考强度，请选择低、高或极高。');
       const parsedTemplate = template.trim() ? objectValue(template, '请求模板') : null;
       if (
         model.protocol === 'custom' &&
@@ -280,6 +282,7 @@ export default function ModelEditor({
       : model.protocol === 'openai_responses'
         ? 'max_output_tokens'
         : 'max_tokens';
+  const samplingRestricted = openAiSamplingRestricted(model, effort());
   return (
     <Modal
       wide
@@ -419,6 +422,7 @@ export default function ModelEditor({
                     step="0.1"
                     placeholder="不发送"
                     value={parameter('temperature')}
+                    disabled={samplingRestricted}
                     onChange={(e) => changeParameter('temperature', e.target.value)}
                   />
                 </Field>
@@ -430,12 +434,15 @@ export default function ModelEditor({
                     step="0.05"
                     placeholder="不发送"
                     value={parameter('top_p')}
+                    disabled={samplingRestricted}
                     onChange={(e) => changeParameter('top_p', e.target.value)}
                   />
                 </Field>
               </div>
               <p className="field-hint">
-                使用模型支持的思考强度和输出长度。Responses 接口会在设置思考强度后请求思考摘要；可在高级接口配置中调整。
+                {samplingRestricted
+                  ? '当前 OpenAI 模型启用思考时不接受温度和 Top P；原设置仍会保存。'
+                  : '使用模型支持的思考强度和输出长度。Responses 接口会在启用思考时请求思考摘要；可在高级接口配置中调整。'}
               </p>
             </div>
           )}

@@ -42,7 +42,7 @@ import {
 } from './ui';
 import Markdown from './Markdown';
 import DirectoryScopeControl from './DirectoryScopeControl';
-import { configuredEffort, ReasoningDetails, ReasoningEffortSelect, reasoningOverride } from './Reasoning';
+import { configuredEffort, openAiSamplingRestricted, ReasoningDetails, ReasoningEffortSelect, reasoningOverride, unsupportedOpenAiEffort } from './Reasoning';
 function freshMessage(role: Message['role'], content: string): Message {
   return {
     id: newId(),
@@ -63,8 +63,10 @@ function overrideParameters(
   maxTokens: string,
 ) {
   const parameters: Record<string, unknown> = {};
-  if (temperature) parameters.temperature = Number(temperature);
-  if (topP) parameters.top_p = Number(topP);
+  if (!openAiSamplingRestricted(model, effort || configuredEffort(model))) {
+    if (temperature) parameters.temperature = Number(temperature);
+    if (topP) parameters.top_p = Number(topP);
+  }
   if (maxTokens)
     parameters[
       model?.protocol === 'openai_responses'
@@ -126,6 +128,8 @@ export default function ChatView({
   const selectedModel = llms.find((model) => model.id === modelId);
   const modelOverrideKey = JSON.stringify([modelId, selectedModel?.protocol, selectedModel?.endpoint, selectedModel?.model]);
   const { effort, temperature, topP, maxTokens } = modelOverrides[modelOverrideKey] || defaultOverrides;
+  const effectiveEffort = effort || configuredEffort(selectedModel);
+  const samplingRestricted = openAiSamplingRestricted(selectedModel, effectiveEffort);
   function changeOverride(key: keyof typeof defaultOverrides, value: string) {
     setModelOverrides((current) => ({
       ...current,
@@ -188,14 +192,19 @@ export default function ChatView({
       setParamsOpen(false);
       return;
     }
+    if (unsupportedOpenAiEffort(selectedModel, effectiveEffort)) {
+      notify('当前模型不支持所选思考强度，请选择低、高或极高。', 'error');
+      return;
+    }
     if (
+      !samplingRestricted &&
       temperature &&
       (!Number.isFinite(Number(temperature)) || Number(temperature) < 0 || Number(temperature) > 2)
     ) {
       notify('温度应为 0 至 2 之间的数字。', 'error');
       return;
     }
-    if (topP && (!Number.isFinite(Number(topP)) || Number(topP) < 0 || Number(topP) > 1)) {
+    if (!samplingRestricted && topP && (!Number.isFinite(Number(topP)) || Number(topP) < 0 || Number(topP) > 1)) {
       notify('Top P 应为 0 至 1 之间的数字。', 'error');
       return;
     }
@@ -511,6 +520,7 @@ export default function ChatView({
                   step="0.1"
                   placeholder="模型默认"
                   value={temperature}
+                  disabled={samplingRestricted || sending}
                   onChange={(e) => changeOverride('temperature', e.target.value)}
                 />
               </Field>
@@ -522,6 +532,7 @@ export default function ChatView({
                   step="0.05"
                   placeholder="模型默认"
                   value={topP}
+                  disabled={samplingRestricted || sending}
                   onChange={(e) => changeOverride('topP', e.target.value)}
                 />
               </Field>
@@ -536,7 +547,9 @@ export default function ChatView({
               </Field>
             </div>
             <p className="field-hint">
-              留空时使用已保存的模型设置。临时参数按模型分别保留，思考强度以模型支持的取值为准。
+              {samplingRestricted
+                ? '当前 OpenAI 模型启用思考时不接受温度和 Top P；原设置会保留，关闭思考后可继续使用。'
+                : '留空时使用已保存的模型设置。临时参数按模型分别保留，思考强度以模型支持的取值为准。'}
             </p>
           </div>
         )}

@@ -175,6 +175,9 @@ impl ProviderClient {
         body.remove("tool_choice");
         body.insert("model".into(), json!(model.model));
         body.insert("stream".into(), json!(false));
+        if matches!(model.protocol.as_str(), "openai_chat" | "openai_responses") {
+            body.remove("stream_options");
+        }
         let response = self.post(model, &Value::Object(body)).await?;
         let value = read_json(response).await?;
         let decoded = nonstream_events(model, &value)?;
@@ -786,6 +789,75 @@ fn native_parameters(protocol: &str, body: &mut Map<String, Value>) -> Result<()
     Ok(())
 }
 
+fn openai_model_family(model: &str, family: &str) -> bool {
+    model == family
+        || model
+            .strip_prefix(family)
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            .is_some_and(|suffix| suffix.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
+fn openai_default_summary(model: &str) -> bool {
+    [
+        "gpt-5.5",
+        "gpt-5.6",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+    ]
+    .iter()
+    .any(|family| openai_model_family(model, family))
+}
+
+fn openai_default_reasoning(model: &str) -> bool {
+    openai_default_summary(model)
+        || [
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "gpt-5-pro",
+            "o1",
+            "o1-mini",
+            "o1-preview",
+            "o1-pro",
+            "o3",
+            "o3-mini",
+            "o3-pro",
+            "o4-mini",
+        ]
+        .iter()
+        .any(|family| openai_model_family(model, family))
+}
+
+fn official_openai_endpoint(model: &ModelConfig) -> bool {
+    matches!(
+        model.protocol.as_str(),
+        "openai_chat" | "openai_responses"
+    ) && reqwest::Url::parse(&model.endpoint).is_ok_and(|url| {
+        matches!(
+            url.host_str(),
+            Some("api.openai.com" | "us.api.openai.com" | "eu.api.openai.com")
+        )
+    })
+}
+
+fn validate_openai_effort(model: &str, effort: Option<&str>) -> Result<()> {
+    if let Some(effort) = effort {
+        let unsupported = ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"]
+            .iter()
+            .any(|family| openai_model_family(model, family));
+        ensure!(
+            !unsupported || !matches!(effort, "none" | "minimal"),
+            "当前 OpenAI 模型不支持所选思考强度，请选择低、高或极高"
+        );
+    }
+    Ok(())
+}
+
 fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String, Value>> {
     let mut saved = model
         .parameters
@@ -798,6 +870,14 @@ fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String,
         .clone();
     native_parameters(&model.protocol, &mut saved)?;
     native_parameters(&model.protocol, &mut current)?;
+    let official_openai = official_openai_endpoint(model);
+    let default_summary = official_openai
+        && model.protocol == "openai_responses"
+        && openai_default_summary(&model.model)
+        && current
+            .get("reasoning")
+            .or_else(|| saved.get("reasoning"))
+            .is_none_or(|value| !value.is_null());
     // A temporary effort selection must also update a saved native thinking switch.
     // A switch supplied explicitly in this request takes precedence.
     if model.protocol == "openai_chat"
@@ -845,13 +925,16 @@ fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String,
             saved.insert(key, value);
         }
     }
+    if default_summary {
+        saved.entry("reasoning").or_insert_with(|| json!({}));
+    }
     if model.protocol == "openai_responses"
         && let Some(reasoning) = saved.get_mut("reasoning").and_then(Value::as_object_mut)
     {
         if reasoning.get("effort").and_then(Value::as_str) == Some("none") {
             reasoning.remove("summary");
             reasoning.remove("generate_summary");
-        } else if reasoning.get("effort").and_then(Value::as_str).is_some()
+        } else if (default_summary || reasoning.get("effort").and_then(Value::as_str).is_some())
             && !reasoning.contains_key("summary")
             && !reasoning.contains_key("generate_summary")
         {
@@ -863,6 +946,29 @@ fn chat_parameters(model: &ModelConfig, overrides: &Value) -> Result<Map<String,
             object.retain(|_, value| !value.is_null());
             if object.is_empty() {
                 saved.remove(name);
+            }
+        }
+    }
+    if official_openai {
+        let effort = if model.protocol == "openai_responses" {
+            saved
+                .get("reasoning")
+                .and_then(|reasoning| reasoning.get("effort"))
+                .and_then(Value::as_str)
+        } else {
+            saved.get("reasoning_effort").and_then(Value::as_str)
+        };
+        validate_openai_effort(&model.model, effort)?;
+        if effort.map_or_else(|| openai_default_reasoning(&model.model), |value| value != "none") {
+            // Official reasoning models reject sampling parameters while reasoning.
+            for field in ["temperature", "top_p", "top_logprobs"] {
+                saved.remove(field);
+            }
+            if model.protocol == "openai_chat" {
+                saved.remove("logprobs");
+                move_parameter(&mut saved, "max_tokens", "max_completion_tokens");
+            } else if let Some(include) = saved.get_mut("include").and_then(Value::as_array_mut) {
+                include.retain(|item| item.as_str() != Some("message.output_text.logprobs"));
             }
         }
     }
@@ -2639,6 +2745,74 @@ mod tests {
         config.parameters = json!({});
         let body = chat_parameters(&config, &json!({"reasoning_effort": "low"})).unwrap();
         assert!(!body.contains_key("thinking"));
+    }
+
+    #[test]
+    fn official_openai_reasoning_omits_incompatible_sampling_parameters() {
+        for protocol in ["openai_chat", "openai_responses"] {
+            let mut config = model("llm", protocol, "https://api.openai.com/v1/chat".into());
+            config.model = "gpt-5.4".into();
+            config.parameters = json!({
+                "temperature": 0.2,
+                "top_p": 0.8,
+                "max_tokens": 4096,
+                "top_logprobs": 2,
+                "logprobs": true,
+                "include": ["message.output_text.logprobs", "reasoning.encrypted_content"]
+            });
+            let body = chat_parameters(&config, &json!({"reasoning_effort": "high"})).unwrap();
+            for field in ["temperature", "top_p", "top_logprobs"] {
+                assert!(!body.contains_key(field), "{protocol}: {field}");
+            }
+            if protocol == "openai_chat" {
+                assert!(!body.contains_key("logprobs"));
+                assert!(!body.contains_key("max_tokens"));
+                assert_eq!(body["max_completion_tokens"], 4096);
+            } else {
+                assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+                assert_eq!(body["max_output_tokens"], 4096);
+            }
+            let body = chat_parameters(&config, &json!({"reasoning_effort": "none"})).unwrap();
+            assert_eq!(body["temperature"], 0.2);
+            assert_eq!(body["top_p"], 0.8);
+
+            config.model = "gpt-6.2-astra".into();
+            let body = chat_parameters(&config, &json!({})).unwrap();
+            assert!(!body.contains_key("temperature"));
+            assert!(chat_parameters(&config, &json!({"reasoning_effort": "none"})).is_err());
+            assert!(chat_parameters(&config, &json!({"reasoning_effort": "minimal"})).is_err());
+
+            config.endpoint = "https://api.openai.com.example.com/v1/chat".into();
+            let body = chat_parameters(&config, &json!({"reasoning_effort": "high"})).unwrap();
+            assert_eq!(body["temperature"], 0.2);
+            assert_eq!(body["top_p"], 0.8);
+        }
+    }
+
+    #[test]
+    fn official_responses_default_reasoning_requests_summary_without_forcing_effort() {
+        let mut config = model(
+            "llm",
+            "openai_responses",
+            "https://api.openai.com/v1/responses".into(),
+        );
+        for name in ["gpt-5.5", "gpt-5.6", "gpt-6.2-sol", "gpt-6.2-astra-2026-11-01"] {
+            config.model = name.into();
+            let body = chat_parameters(&config, &json!({})).unwrap();
+            assert_eq!(body["reasoning"], json!({"summary": "auto"}), "{name}");
+        }
+        config.model = "gpt-6.2-sol".into();
+        let body = chat_parameters(&config, &json!({"reasoning": null})).unwrap();
+        assert!(!body.contains_key("reasoning"));
+        let body = chat_parameters(&config, &json!({"reasoning": {"summary": null}})).unwrap();
+        assert!(!body.contains_key("reasoning"));
+        config.model = "gpt-5.4".into();
+        let body = chat_parameters(&config, &json!({})).unwrap();
+        assert!(!body.contains_key("reasoning"));
+        config.model = "gpt-5-chat-latest".into();
+        config.parameters = json!({"temperature": 0.2});
+        let body = chat_parameters(&config, &json!({})).unwrap();
+        assert_eq!(body["temperature"], 0.2);
     }
 
     #[test]

@@ -35,6 +35,47 @@ export function reasoningOverride(model: ModelConfig | undefined, effort: string
   return { reasoning_effort: effort };
 }
 
+function officialOpenAI(model: ModelConfig | undefined): boolean {
+  if (!model || !['openai_chat', 'openai_responses'].includes(model.protocol)) return false;
+  try {
+    return ['api.openai.com', 'us.api.openai.com', 'eu.api.openai.com'].includes(
+      new URL(model.endpoint).hostname,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function matchesFamily(model: string, family: string): boolean {
+  return model === family || (model.startsWith(family + '-') && /^\d/.test(model.slice(family.length + 1)));
+}
+
+const defaultReasoningFamilies = [
+  'gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5-pro', 'gpt-5.5', 'gpt-5.6',
+  'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.1-terra',
+  'gpt-6.2-astra', 'gpt-6.2-sol', 'o1', 'o1-mini', 'o1-preview', 'o1-pro',
+  'o3', 'o3-mini', 'o3-pro', 'o4-mini',
+];
+
+export function openAiSamplingRestricted(
+  model: ModelConfig | undefined,
+  effectiveEffort = configuredEffort(model),
+): boolean {
+  if (!model || !officialOpenAI(model)) return false;
+  return effectiveEffort
+    ? effectiveEffort !== 'none'
+    : defaultReasoningFamilies.some((family) => matchesFamily(model.model, family));
+}
+
+export function unsupportedOpenAiEffort(model: ModelConfig | undefined, effort: string): boolean {
+  return !!model
+    && officialOpenAI(model)
+    && (effort === 'none' || effort === 'minimal')
+    && ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6.2-sol'].some(
+      (family) => matchesFamily(model.model, family),
+    );
+}
+
 const primaryOptions = [
   ['none', '关闭'],
   ['low', '低'],
@@ -67,6 +108,7 @@ export function ReasoningEffortSelect({
   const known = options.some(([key]) => key === value) || (ollama && value === 'enabled');
   const saved = configuredEffort(model);
   const effectiveLabel = options.find(([key]) => key === saved)?.[1];
+  const unavailable = (key: string) => (ollama && key === 'xhigh') || unsupportedOpenAiEffort(model, key);
   return (
     <select
       aria-label={ariaLabel}
@@ -78,14 +120,16 @@ export function ReasoningEffortSelect({
         {defaultLabel}{defaultLabel === '使用模型设置' && effectiveLabel ? '：' + effectiveLabel : ''}
       </option>
       {primaryOptions.map(([key, label]) => (
-        <option key={key} value={key} disabled={ollama && key === 'xhigh' && value !== key}>
-          {label}{ollama && key === 'xhigh' ? '（接口不支持）' : ''}
+        <option key={key} value={key} disabled={unavailable(key)}>
+          {label}{unavailable(key) ? '（模型不支持）' : ''}
         </option>
       ))}
       <optgroup label="其他模型支持的强度">
         {ollama && <option value="enabled">开启（模型默认强度）</option>}
         {extraOptions.filter(([key]) => !ollama || key === 'medium' || key === value).map(([key, label]) => (
-          <option key={key} value={key}>{label}</option>
+          <option key={key} value={key} disabled={unavailable(key)}>
+            {label}{unavailable(key) ? '（模型不支持）' : ''}
+          </option>
         ))}
         {value && !known && <option value={value}>{value}</option>}
       </optgroup>
