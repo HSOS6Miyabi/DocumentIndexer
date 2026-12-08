@@ -57,6 +57,7 @@ export async function collectDropItems(
   sources: DropSource[],
   options: { stopped: () => boolean; progress: (count: number) => void },
 ): Promise<UploadItem[]> {
+  if (sources.length > MAX_ENTRIES) throw new Error('一次上传最多包含 100000 个文件和文件夹。');
   const output: UploadItem[] = [];
   const pending = sources.map((source) => ({ source, parent: '' }));
   let visited = 0;
@@ -118,26 +119,27 @@ export async function uploadBatch(
   if (items.length > MAX_ENTRIES) throw new Error('一次上传最多包含 100000 个文件和文件夹。');
   for (const item of items) validateRelativePath(item.path);
   const report: FileOperationReport = { items: [], index_errors: [] };
-  const directories = new Map<string, Promise<void>>();
+  const directories = new Map<string, Promise<boolean>>();
   const remaining: UploadItem[] = [];
   const active = new Set<string>();
   let next = 0;
   let completed = 0;
   let deferred = false;
   const progress = () => options.progress({ completed, total: items.length, active: [...active] });
-  function ensureDirectory(relative: string): Promise<void> {
-    if (!relative) return Promise.resolve();
+  function ensureDirectory(relative: string): Promise<boolean> {
+    if (!relative) return Promise.resolve(true);
     const existing = directories.get(relative);
     if (existing) return existing;
     const task = (async () => {
       const parts = relative.split('/');
       const name = parts.pop()!;
       const parent = parts.join('/');
-      await ensureDirectory(parent);
+      if (!(await ensureDirectory(parent)) || options.stopped()) return false;
       const result = await adapter.createDirectory(joinPath(destination, parent), name);
       report.index_errors.push(...result.index_errors);
       const failure = result.items.find((item) => item.error);
       if (failure || !result.items.length) throw new Error(failure?.error || '创建目录失败：' + relative);
+      return true;
     })();
     directories.set(relative, task);
     return task;
@@ -149,17 +151,17 @@ export async function uploadBatch(
       progress();
       let attempted = true;
       try {
+        const directory = item.kind === 'directory' ? item.path : item.path.split('/').slice(0, -1).join('/');
+        const ready = await ensureDirectory(directory);
+        if (!ready || (item.kind === 'file' && options.stopped())) {
+          deferred = true;
+          attempted = false;
+          remaining.push(item);
+          continue;
+        }
         if (item.kind === 'directory') {
-          await ensureDirectory(item.path);
           report.items.push({ path: joinPath(destination, item.path), error: null });
         } else {
-          await ensureDirectory(item.path.split('/').slice(0, -1).join('/'));
-          if (options.stopped()) {
-            deferred = true;
-            attempted = false;
-            remaining.push(item);
-            continue;
-          }
           const result = await adapter.upload(item.file, joinPath(destination, item.path));
           if (!result.items.length) throw new Error('服务器没有返回上传结果');
           report.items.push(...result.items);
@@ -180,7 +182,7 @@ export async function uploadBatch(
   const count = Math.max(1, Math.min(4, options.concurrency ?? 3, items.length));
   await Promise.all(Array.from({ length: count }, worker));
   const stopped = deferred || next < items.length;
-  remaining.push(...items.slice(next));
+  for (; next < items.length; next++) remaining.push(items[next]);
   report.index_errors = [...new Set(report.index_errors)];
   return { report, remaining, stopped };
 }

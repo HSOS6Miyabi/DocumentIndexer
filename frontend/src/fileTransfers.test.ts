@@ -100,6 +100,33 @@ describe('directory uploads', () => {
     expect(result.report.items).toEqual([]);
     expect(progress).toHaveBeenLastCalledWith({ completed: 0, total: 3, active: [] });
   });
+  it('stops nested directory creation and preserves deferred directories and files', async () => {
+    let stopped = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const createDirectory = vi.fn(async (_parent: string, name: string) => {
+      entered();
+      await gate;
+      return report(name);
+    });
+    const upload = vi.fn();
+    const items: UploadItem[] = [
+      { kind: 'file', path: 'outer/inner/a.txt', file: new File(['x'], 'a.txt') },
+      { kind: 'directory', path: 'outer/inner' },
+    ];
+    const pending = uploadBatch(items, '', { createDirectory, upload }, { stopped: () => stopped, progress: vi.fn() });
+    await started;
+    stopped = true;
+    release();
+    const result = await pending;
+    expect(createDirectory.mock.calls).toEqual([['', 'outer']]);
+    expect(upload).not.toHaveBeenCalled();
+    expect(result.stopped).toBe(true);
+    expect(result.remaining).toHaveLength(2);
+    expect(result.report.items).toEqual([]);
+  });
   it('discards a directory enumeration cancelled during the final read', async () => {
     let stopped = false;
     const source = { name: '资料', isDirectory: true, createReader: () => ({
