@@ -122,7 +122,7 @@ pub fn redact(mut config: AppConfig) -> AppConfig {
     config
 }
 
-fn sensitive_header(name: &str) -> bool {
+pub(crate) fn sensitive_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["authorization", "cookie", "key", "token", "secret"]
         .iter()

@@ -827,7 +827,7 @@ impl Engine {
                                 && !excluded(entry, root_path, &exclusions)
                     })
             });
-        for entry in entries {
+        'files: for entry in entries {
             ensure!(!self.shutdown.is_cancelled(), "服务正在停止");
             let entry = match entry {
                 Ok(entry) => entry,
@@ -1014,6 +1014,7 @@ impl Engine {
             let mut chunk_spec = chunk_spec;
             let visual_offset;
             let mut visual_chunks = Vec::new();
+            let mut chunk_budget = extract::ChunkBudget::default();
             let content = match extracted {
                 Ok(output) => {
                     for warning in output.warnings {
@@ -1070,11 +1071,19 @@ impl Engine {
                     }
                     visual_offset = output.visual_offset;
                     for (label, description) in output.visuals {
-                        for text in extract::chunk_text(
+                        let chunks = match chunk_budget.split(
                             &description,
                             config.rag.chunk_size,
                             config.rag.chunk_overlap,
                         ) {
+                            Ok(chunks) => chunks,
+                            Err(error) => {
+                                invalidated.insert(id);
+                                push_error(job, format!("{}: {error:#}", path.display()));
+                                continue 'files;
+                            }
+                        };
+                        for text in chunks {
                             visual_chunks.push((text, Some(label.clone())));
                         }
                     }
@@ -1098,14 +1107,22 @@ impl Engine {
                     continue;
                 }
             };
-            let chunks = extract::chunk_text(
+            let chunks = match chunk_budget.split(
                 &content[..visual_offset.unwrap_or(content.len())],
                 config.rag.chunk_size,
                 config.rag.chunk_overlap,
-            )
-            .into_iter()
-            .map(|text| (text, None))
-            .chain(visual_chunks);
+            ) {
+                Ok(chunks) => chunks,
+                Err(error) => {
+                    invalidated.insert(id);
+                    push_error(job, format!("{}: {error:#}", path.display()));
+                    continue;
+                }
+            };
+            let chunks = chunks
+                .into_iter()
+                .map(|text| (text, None))
+                .chain(visual_chunks);
             let title = path
                 .file_name()
                 .and_then(|x| x.to_str())
@@ -1887,6 +1904,30 @@ mod tests {
             query: query.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn excessive_chunk_overlap_does_not_prevent_indexing_other_documents() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        fs::write(folder.path().join("large.txt"), "a".repeat(100_200))?;
+        fs::write(folder.path().join("small.txt"), "IndependentDocumentMarker")?;
+        let mut config = AppConfig::default();
+        config.rag.chunk_size = 100;
+        config.rag.chunk_overlap = 99;
+        let job = engine.scan(&root.id, &config)?;
+        assert_eq!(job.indexed, 1);
+        assert!(job.errors.iter().any(|error| error.contains("100000")));
+        assert_eq!(engine.status()?.documents, 1);
+        assert_eq!(
+            engine
+                .keyword_search(&request("IndependentDocumentMarker"), 10)?
+                .len(),
+            1
+        );
+        Ok(())
     }
 
     #[test]

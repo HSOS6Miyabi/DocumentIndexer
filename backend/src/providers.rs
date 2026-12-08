@@ -495,7 +495,7 @@ pub fn embedding_namespace(model: &ModelConfig) -> String {
             url.to_string()
         })
         .unwrap_or_else(|_| model.endpoint.clone());
-    let identity = json!({
+    let mut identity = json!({
         "version": 1,
         "model": model.model,
         "endpoint": endpoint,
@@ -504,6 +504,15 @@ pub fn embedding_namespace(model: &ModelConfig) -> String {
         "request_template": model.request_template.as_ref().map(without_credentials),
         "response_path": model.response_path,
     });
+    let headers: BTreeMap<_, _> = model
+        .headers
+        .iter()
+        .filter(|(name, _)| !crate::config::sensitive_header(name))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect();
+    if !headers.is_empty() {
+        identity["headers"] = json!(headers);
+    }
     blake3::hash(canonical_json(&identity).as_bytes())
         .to_hex()
         .to_string()
@@ -2329,6 +2338,25 @@ mod tests {
         assert_eq!(namespace, embedding_namespace(&config));
         config.model = "other-model".into();
         assert_ne!(namespace, embedding_namespace(&config));
+    }
+
+    #[test]
+    fn namespace_includes_noncredential_headers_case_insensitively() {
+        let mut config = model(
+            "embedding",
+            "openai_embeddings",
+            "http://localhost/embeddings".into(),
+        );
+        let initial = embedding_namespace(&config);
+        config.headers.insert("X-Deployment".into(), "a".into());
+        let deployment = embedding_namespace(&config);
+        assert_ne!(initial, deployment);
+        config.headers.clear();
+        config.headers.insert("x-deployment".into(), "a".into());
+        config.headers.insert("X-Api-Key".into(), "secret".into());
+        assert_eq!(deployment, embedding_namespace(&config));
+        config.headers.insert("x-deployment".into(), "b".into());
+        assert_ne!(deployment, embedding_namespace(&config));
     }
 
     #[test]
