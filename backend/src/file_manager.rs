@@ -197,12 +197,7 @@ fn contains_path(ancestor: &FsPath, path: &FsPath) -> Result<bool> {
 }
 
 pub(crate) fn root_path(engine: &Engine, id: &str) -> Result<PathBuf> {
-    let root = engine
-        .list_roots()?
-        .into_iter()
-        .find(|root| root.id == id)
-        .context("资料库不存在")?;
-    let path = PathBuf::from(root.path);
+    let path = engine.registered_root_path(id)?;
     let metadata = fs::symlink_metadata(&path).context("资料库无法访问")?;
     ensure!(
         ordinary(&metadata) && metadata.is_dir(),
@@ -944,7 +939,7 @@ pub(crate) async fn list_trash(
         blocking(move || {
             state.engine.with_file_operation(|| {
                 ensure!(
-                    state.engine.list_roots()?.iter().any(|root| root.id == id),
+                    state.engine.root_exists(&id)?,
                     "资料库不存在"
                 );
                 let mut entries = Vec::new();
@@ -972,7 +967,7 @@ pub(crate) async fn properties(
 ) -> ApiResult<Json<crate::file_properties::Properties>> {
     Ok(Json(
         blocking(move || {
-            state.engine.with_file_operation(|| {
+            state.engine.with_file_read(|| {
                 let path = selected_entry(&state.engine, &id, &request.path)?;
                 crate::file_properties::properties(&path)
             })
@@ -1016,7 +1011,7 @@ pub(crate) async fn operate(
         blocking(move || {
             let mut report = state.engine.with_file_operation(|| {
                 ensure!(
-                    state.engine.list_roots()?.iter().any(|root| root.id == id),
+                    state.engine.root_exists(&id)?,
                     "资料库不存在"
                 );
                 apply(&state.engine, &id, operation)
@@ -1102,7 +1097,7 @@ pub(crate) async fn read_text(
         blocking(move || {
             state
                 .engine
-                .with_file_operation(|| load_text(&selected(&state.engine, &id, &request.path)?))
+                .with_file_read(|| load_text(&selected(&state.engine, &id, &request.path)?))
         })
         .await?,
     ))
@@ -1575,7 +1570,7 @@ pub(crate) async fn download(
     Query(request): Query<FileRequest>,
 ) -> ApiResult<Response> {
     let (file, temporary, name, length) = blocking(move || {
-        state.engine.with_file_operation(|| {
+        state.engine.with_file_read(|| {
             let path = if request.path.is_empty() {
                 let root = directory(&state.engine, &id, "")?;
                 ensure!(
@@ -1615,7 +1610,7 @@ pub(crate) async fn archive(
     Json(request): Json<ArchiveRequest>,
 ) -> ApiResult<Response> {
     let (temporary, file, length) = blocking(move || {
-        state.engine.with_file_operation(|| {
+        state.engine.with_file_read(|| {
             let paths = request
                 .paths
                 .iter()
@@ -1640,10 +1635,15 @@ pub(crate) async fn download_ticket(
     Path(id): Path<String>,
     Json(mut request): Json<ArchiveRequest>,
 ) -> ApiResult<Json<crate::download::Ticket>> {
-    let access = state.engine.with_file_read(|| {
-        root_path(&state.engine, &id)?;
-        state.engine.root_access_token(&id)
-    })?;
+    let engine = state.engine.clone();
+    let root_id = id.clone();
+    let access = blocking(move || {
+        engine.with_file_read(|| {
+            root_path(&engine, &root_id)?;
+            engine.root_access_token(&root_id)
+        })
+    })
+    .await?;
     let response = if request.paths.len() == 1 {
         download(
             State(state.clone()),
