@@ -1380,11 +1380,15 @@ impl DecodedEvents {
             events.retain(|event| match event {
                 ProviderEvent::Text(_) => {
                     final_output.content.is_empty()
-                        || !final_output.content.starts_with(&generation.received.content)
+                        || !final_output
+                            .content
+                            .starts_with(&generation.received.content)
                 }
                 ProviderEvent::Reasoning(_) => {
                     final_output.reasoning.is_empty()
-                        || !final_output.reasoning.starts_with(&generation.received.reasoning)
+                        || !final_output
+                            .reasoning
+                            .starts_with(&generation.received.reasoning)
                 }
             });
             if generation.emit(tx, std::mem::take(&mut events)).await {
@@ -2499,11 +2503,15 @@ mod tests {
             ),
             (
                 vec![ProviderEvent::Text("<think>思考".into())],
-                vec![ProviderEvent::Text("<think>思考摘要</think>正式回答".into())],
+                vec![ProviderEvent::Text(
+                    "<think>思考摘要</think>正式回答".into(),
+                )],
             ),
             (
                 vec![ProviderEvent::Text("<thi".into())],
-                vec![ProviderEvent::Text("<think>思考摘要</think>正式回答".into())],
+                vec![ProviderEvent::Text(
+                    "<think>思考摘要</think>正式回答".into(),
+                )],
             ),
         ];
         for (deltas, snapshot) in cases {
