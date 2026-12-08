@@ -956,7 +956,7 @@ fn parse_embeddings(value: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
         );
         let values = values.as_array().context("嵌入结果必须是数值数组")?;
         ensure!(
-            !values.is_empty() && values.len() <= 65536,
+            !values.is_empty() && values.len() <= crate::core::MAX_VECTOR_DIMENSIONS,
             "嵌入向量维度不正确"
         );
         let expected = *dimension.get_or_insert(values.len());
@@ -969,7 +969,7 @@ fn parse_embeddings(value: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
                 Ok(n)
             })
             .collect::<Result<Vec<_>>>()?;
-        ensure!(vector.iter().any(|v| *v != 0.0), "嵌入服务返回零向量");
+        crate::core::validate_vector(&vector, expected)?;
         vectors[index] = Some(vector);
     }
     vectors
@@ -1464,6 +1464,15 @@ mod tests {
         );
         assert!(parse_embeddings(&json!([[1.0], [1.0, 2.0]]), 2).is_err());
         assert!(parse_embeddings(&json!([[0.0, 0.0]]), 1).is_err());
+        assert!(parse_embeddings(&json!([[1e-30, 1e-30]]), 1).is_err());
+        assert!(
+            parse_embeddings(&json!([vec![1.0; crate::core::MAX_VECTOR_DIMENSIONS + 1]]), 1)
+                .is_err()
+        );
+        assert!(
+            parse_embeddings(&json!([vec![1.0; crate::core::MAX_VECTOR_DIMENSIONS]]), 1)
+                .is_ok()
+        );
         assert!(parse_embeddings(&json!([[1e100]]), 1).is_err());
         assert!(parse_embeddings(&json!([[1.0]]), 2).is_err());
         assert!(parse_reranking(&json!([{ "index": 2, "relevance_score": 1.0 }]), 2).is_err());
