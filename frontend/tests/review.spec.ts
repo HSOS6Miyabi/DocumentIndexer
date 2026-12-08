@@ -91,7 +91,7 @@ test('a superseded authentication refresh cannot reopen the connection dialog', 
   });
   await expect(page.locator('html')).toHaveAttribute('data-stale-refresh', 'pending', { timeout: 10000 });
   await page.getByRole('button', { name: '连接认证', exact: true }).click();
-  await page.getByRole('textbox', { name: '服务访问令牌' }).fill('updated-token');
+  await page.getByLabel('服务访问令牌').fill('updated-token');
   await page.getByRole('button', { name: '保存并连接', exact: true }).click();
   await expect(page.locator('html')).toHaveAttribute('data-current-refresh', 'requested');
   await page.evaluate(async () => {
