@@ -960,8 +960,8 @@ test('official OpenAI reasoning protects saved and temporary sampling settings',
   const dialog = page.getByRole('dialog');
   const modelEffort = dialog.getByLabel('默认思考强度', { exact: true });
   await dialog.getByRole('textbox', { name: '模型标识', exact: true }).fill('gpt-6.2-astra');
-  await expect(modelEffort.locator('option[value="none"]')).toBeDisabled();
-  await expect(modelEffort.locator('option[value="minimal"]')).toBeDisabled();
+  await expect(modelEffort.locator('option[value="none"]')).toHaveJSProperty('disabled', true);
+  await expect(modelEffort.locator('option[value="minimal"]')).toHaveJSProperty('disabled', true);
   await modelEffort.selectOption('high');
   await expect(dialog.getByRole('spinbutton', { name: '模型温度' })).toBeDisabled();
   await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
@@ -970,7 +970,7 @@ test('official OpenAI reasoning protects saved and temporary sampling settings',
     reasoning: { effort: 'high' }, temperature: 0.4, top_p: 0.8,
   });
   await navigate(page, '文件对话');
-  await expect(page.getByLabel('思考强度', { exact: true }).locator('option[value="none"]')).toBeDisabled();
+  await expect(page.getByLabel('思考强度', { exact: true }).locator('option[value="none"]')).toHaveJSProperty('disabled', true);
 });
 
 test('temporary generation parameters are kept separately for each selected model', async ({
