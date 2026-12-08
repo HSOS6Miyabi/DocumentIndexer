@@ -334,6 +334,7 @@ GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，并使�
 | `docs/architecture.md` | 架构与技术选型 |
 | `docs/providers.md` | 模型参数与自定义接口示例 |
 | `docs/api.md` | HTTP 接口与流式事件 |
+| `docs/verification.md` | 功能测试范围、测试命令与界面检查 |
 
 
 ### 多模态语义索引（MRAG）

@@ -106,6 +106,7 @@ impl AppState {
         tokio::spawn(async move {
             let mut retry_secs = 0;
             let mut cursor = 0;
+            let mut revision = *changes.borrow_and_update();
             loop {
                 state.embedding_running.store(false, Ordering::Relaxed);
                 tokio::select! {
@@ -118,7 +119,11 @@ impl AppState {
                     }
                     _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
                 }
-                changes.borrow_and_update();
+                let current_revision = *changes.borrow_and_update();
+                if current_revision != revision {
+                    cursor = 0;
+                    revision = current_revision;
+                }
                 if state.embedding_rebuilds.load(Ordering::Acquire) > 0 {
                     retry_secs = 2;
                     continue;
@@ -157,9 +162,10 @@ impl AppState {
                 let namespace = embedding_namespace(&model);
                 let engine = state.engine.clone();
                 let ns = namespace.clone();
-                let pending =
-                    tokio::task::spawn_blocking(move || engine.pending_embeddings_after(&ns, cursor, 16))
-                        .await;
+                let pending = tokio::task::spawn_blocking(move || {
+                    engine.pending_embeddings_after(&ns, cursor, 16)
+                })
+                .await;
                 let batch = match pending {
                     Ok(Ok(pending)) => pending,
                     error => {

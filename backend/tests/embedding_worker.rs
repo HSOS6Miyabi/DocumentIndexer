@@ -245,7 +245,7 @@ async fn rebuilding_embeddings_interrupts_a_stalled_request() {
 async fn rebuilding_embeddings_after_completion_resets_the_batch_cursor() {
     let app = Application::start().await;
     app.wait_started().await;
-    app.models.release.notify_waiters();
+    app.models.release.notify_one();
     let namespace = embedding_namespace(&app.config.models[0]);
     app.wait_for(|| {
         app.state.engine.embedding_count(&namespace).unwrap() == 1
