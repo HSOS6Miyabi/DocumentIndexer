@@ -915,7 +915,10 @@ mod tests {
         let namespace = embedding_namespace(&config.models[0]);
         state.config.save(config)?;
         let database = rusqlite::Connection::open(
-            state.engine.data_directory().join("document-indexer.sqlite"),
+            state
+                .engine
+                .data_directory()
+                .join("document-indexer.sqlite"),
         )?;
         database.execute(
             "INSERT INTO vector_namespaces(namespace, dimensions) VALUES (?1, 2)",
@@ -935,11 +938,8 @@ mod tests {
         assert!(state.embedding_lock.try_lock().is_err());
         assert_eq!(state.embedding_rebuilds.load(Ordering::Acquire), 1);
         database.execute_batch("ROLLBACK")?;
-        let _guard = tokio::time::timeout(
-            Duration::from_secs(5),
-            state.embedding_lock.lock(),
-        )
-        .await?;
+        let _guard =
+            tokio::time::timeout(Duration::from_secs(5), state.embedding_lock.lock()).await?;
         assert_eq!(state.embedding_rebuilds.load(Ordering::Acquire), 0);
         let exists: bool = database.query_row(
             "SELECT EXISTS(SELECT 1 FROM vector_namespaces WHERE namespace=?1)",
