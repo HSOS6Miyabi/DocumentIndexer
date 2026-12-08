@@ -68,13 +68,13 @@ impl TextIndex {
         let text = schema.add_text_field("text", options);
         let schema = schema.build();
         let index = if directory.join("meta.json").exists() {
-            let index = Index::open_in_dir(directory)?;
+            let index = Index::open_in_dir(directory).context("无法打开全文索引")?;
             if index.schema() != schema {
                 bail!("全文索引格式不兼容");
             }
             index
         } else {
-            Index::create_in_dir(directory, schema)?
+            Index::create_in_dir(directory, schema).context("无法创建全文索引")?
         };
         index.tokenizers().register(
             "chinese",
@@ -82,8 +82,15 @@ impl TextIndex {
                 .filter(LowerCaser)
                 .build(),
         );
-        let reader = index.reader()?;
-        let writer = index.writer_with_num_threads(2, 32_000_000)?;
+        // All index updates publish a new reader snapshot synchronously in commit().
+        let reader: IndexReader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .context("无法创建全文索引读取器")?;
+        let writer = index
+            .writer_with_num_threads(2, 32_000_000)
+            .context("无法创建全文索引写入器")?;
         Ok(Self {
             index,
             reader,
@@ -113,8 +120,8 @@ impl TextIndex {
     }
 
     fn commit(&mut self) -> Result<()> {
-        self.writer.commit()?;
-        self.reader.reload()?;
+        self.writer.commit().context("无法提交全文索引")?;
+        self.reader.reload().context("无法刷新全文索引读取器")?;
         Ok(())
     }
 }
@@ -2147,6 +2154,28 @@ mod tests {
         let hits = engine.vector_search(&request("向量"), "large", &[1.0, 1.0], 1)?;
         assert_eq!(hits.len(), 1);
         assert!(hits[0].score > 0.999);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_root_registration_publishes_committed_search_results() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("document.txt"), "索引重复注册测试")?;
+        {
+            let engine = Engine::open(data.path())?;
+            for _ in 0..12 {
+                let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+                engine.scan(&root.id, &AppConfig::default())?;
+                assert_eq!(engine.keyword_search(&request("注册"), 10)?.len(), 1);
+                engine.remove_root(&root.id)?;
+                assert!(engine.keyword_search(&request("注册"), 10)?.is_empty());
+            }
+            let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+            engine.scan(&root.id, &AppConfig::default())?;
+        }
+        let engine = Engine::open(data.path())?;
+        assert_eq!(engine.keyword_search(&request("注册"), 10)?.len(), 1);
         Ok(())
     }
 
