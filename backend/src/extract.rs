@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use calamine::Reader;
 use quick_xml::{Reader as XmlReader, events::Event};
 use std::{
@@ -7,6 +7,8 @@ use std::{
 };
 
 pub const MAX_EXTRACTED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DOCUMENT_CHUNKS: usize = 100_000;
+const MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 
 pub fn supported_extension(extension: &str) -> bool {
     matches!(
@@ -414,10 +416,31 @@ fn decode_entities(text: &str) -> String {
     result
 }
 
-pub fn chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
+#[derive(Default)]
+pub(crate) struct ChunkBudget {
+    count: usize,
+    bytes: usize,
+}
+
+impl ChunkBudget {
+    pub(crate) fn split(&mut self, text: &str, size: usize, overlap: usize) -> Result<Vec<String>> {
+        chunk_text_with_budget(text, size, overlap, self)
+    }
+}
+
+pub fn chunk_text(text: &str, size: usize, overlap: usize) -> Result<Vec<String>> {
+    ChunkBudget::default().split(text, size, overlap)
+}
+
+fn chunk_text_with_budget(
+    text: &str,
+    size: usize,
+    overlap: usize,
+    budget: &mut ChunkBudget,
+) -> Result<Vec<String>> {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let size = size.clamp(32, 32_000);
     let overlap = overlap.min(size.saturating_sub(1));
@@ -436,16 +459,27 @@ pub fn chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
                 end = boundary + 1;
             }
         }
+        ensure!(
+            budget.count < MAX_DOCUMENT_CHUNKS,
+            "单份文档分段数量超过 100000，请增大分段长度或减少重叠长度"
+        );
         let chunk: String = chars[start..end].iter().collect();
-        if !chunk.trim().is_empty() {
-            chunks.push(chunk.trim().to_owned());
+        ensure!(
+            budget.bytes.saturating_add(chunk.len()) <= MAX_CHUNK_BYTES,
+            "单份文档分段文本超过 128 MiB，请减少重叠长度"
+        );
+        budget.count += 1;
+        budget.bytes += chunk.len();
+        let trimmed = chunk.trim();
+        if !trimmed.is_empty() {
+            chunks.push(trimmed.to_owned());
         }
         if end == chars.len() {
             break;
         }
         start = end.saturating_sub(overlap).max(start + 1);
     }
-    chunks
+    Ok(chunks)
 }
 
 #[cfg(test)]
@@ -455,11 +489,33 @@ mod tests {
     #[test]
     fn unicode_chunks_cover_content() {
         let text = "中文分词与全文索引。🦀Rust programming language。".repeat(80);
-        let chunks = chunk_text(&text, 64, 12);
+        let chunks = chunk_text(&text, 64, 12).unwrap();
         assert!(chunks.len() > 10);
         assert!(chunks.iter().all(|s| s.chars().count() <= 64));
         assert!(chunks.last().unwrap().ends_with("language。"));
-        assert_eq!(chunk_text("", 100, 10), Vec::<String>::new());
+        assert!(chunk_text("", 100, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunk_budget_limits_count_and_total_bytes_across_fragments() {
+        let mut budget = ChunkBudget {
+            count: MAX_DOCUMENT_CHUNKS - 1,
+            bytes: 0,
+        };
+        assert_eq!(budget.split("中文", 100, 99).unwrap(), vec!["中文"]);
+        assert!(budget.split("另一段", 100, 99).is_err());
+        let mut budget = ChunkBudget {
+            count: 0,
+            bytes: MAX_CHUNK_BYTES - 3,
+        };
+        assert_eq!(budget.split("汉", 100, 99).unwrap(), vec!["汉"]);
+        assert!(budget.split("字", 100, 99).is_err());
+        let mut budget = ChunkBudget {
+            count: MAX_DOCUMENT_CHUNKS - 1,
+            bytes: 0,
+        };
+        assert!(budget.split("   ", 100, 99).unwrap().is_empty());
+        assert!(budget.split("   ", 100, 99).is_err());
     }
 
     #[test]

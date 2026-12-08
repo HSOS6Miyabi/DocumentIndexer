@@ -13,7 +13,7 @@ import {
 import { CopyButton, PageHeader } from './ui';
 export default function McpView() {
   const [transport, setTransport] = useState<'http' | 'stdio'>('http');
-  const origin = window.location.port === '5173' ? 'http://127.0.0.1:9140' : window.location.origin;
+  const origin = import.meta.env.DEV ? 'http://127.0.0.1:9140' : window.location.origin;
   const http = JSON.stringify(
     { mcpServers: { 'document-indexer': { url: `${origin}/mcp` } } },
     null,

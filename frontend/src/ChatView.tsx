@@ -28,7 +28,7 @@ import type {
   Status,
 } from './types';
 import { initialRetrievalMode, modeLabels, requiresEmbedding } from './types';
-import { errorText, streamChat } from './api';
+import { ApiError, errorText, streamChat } from './api';
 import type { Notify } from './App';
 import {
   CopyButton,
@@ -289,7 +289,12 @@ export default function ChatView({
           throw new Error('模型连接已结束，回答未完成。');
       }
     } catch (error) {
-      update({ interrupted: true });
+      if (error instanceof ApiError && !requestController.signal.aborted && mounted.current) {
+        setMessages((items) => items.filter((item) => item.id !== user.id && item.id !== assistant.id));
+        setDraft((current) => current ? `${question}\n\n${current}` : question);
+      } else {
+        update({ interrupted: true });
+      }
       if (!requestController.signal.aborted && mounted.current) setError(errorText(error));
     } finally {
       if (mounted.current) {

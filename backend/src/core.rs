@@ -139,6 +139,11 @@ impl Drop for IndexingGuard<'_> {
     }
 }
 
+pub(crate) struct EmbeddingBatch {
+    pub(crate) cursor: i64,
+    pub(crate) rows: Vec<(String, String)>,
+}
+
 pub struct Engine {
     data_dir: PathBuf,
     db: Mutex<Connection>,
@@ -829,7 +834,7 @@ impl Engine {
                                 && !excluded(entry, root_path, &exclusions)
                     })
             });
-        for entry in entries {
+        'files: for entry in entries {
             ensure!(!self.shutdown.is_cancelled(), "服务正在停止");
             let entry = match entry {
                 Ok(entry) => entry,
@@ -1016,6 +1021,7 @@ impl Engine {
             let mut chunk_spec = chunk_spec;
             let visual_offset;
             let mut visual_chunks = Vec::new();
+            let mut chunk_budget = extract::ChunkBudget::default();
             let content = match extracted {
                 Ok(output) => {
                     for warning in output.warnings {
@@ -1072,11 +1078,19 @@ impl Engine {
                     }
                     visual_offset = output.visual_offset;
                     for (label, description) in output.visuals {
-                        for text in extract::chunk_text(
+                        let chunks = match chunk_budget.split(
                             &description,
                             config.rag.chunk_size,
                             config.rag.chunk_overlap,
                         ) {
+                            Ok(chunks) => chunks,
+                            Err(error) => {
+                                invalidated.insert(id);
+                                push_error(job, format!("{}: {error:#}", path.display()));
+                                continue 'files;
+                            }
+                        };
+                        for text in chunks {
                             visual_chunks.push((text, Some(label.clone())));
                         }
                     }
@@ -1100,14 +1114,22 @@ impl Engine {
                     continue;
                 }
             };
-            let chunks = extract::chunk_text(
+            let chunks = match chunk_budget.split(
                 &content[..visual_offset.unwrap_or(content.len())],
                 config.rag.chunk_size,
                 config.rag.chunk_overlap,
-            )
-            .into_iter()
-            .map(|text| (text, None))
-            .chain(visual_chunks);
+            ) {
+                Ok(chunks) => chunks,
+                Err(error) => {
+                    invalidated.insert(id);
+                    push_error(job, format!("{}: {error:#}", path.display()));
+                    continue;
+                }
+            };
+            let chunks = chunks
+                .into_iter()
+                .map(|text| (text, None))
+                .chain(visual_chunks);
             let title = path
                 .file_name()
                 .and_then(|x| x.to_str())
@@ -1388,13 +1410,33 @@ impl Engine {
         namespace: &str,
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
+        Ok(self.pending_embeddings_after(namespace, 0, limit)?.rows)
+    }
+
+    pub(crate) fn pending_embeddings_after(
+        &self,
+        namespace: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<EmbeddingBatch> {
         let db = lock(&self.db)?;
-        let mut stmt = db.prepare("SELECT c.id,c.text FROM chunks c LEFT JOIN embeddings e ON e.chunk_id=c.id AND e.namespace=?1 WHERE e.chunk_id IS NULL ORDER BY c.pk LIMIT ?2")?;
-        Ok(stmt
-            .query_map(params![namespace, limit.clamp(1, 1000) as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        let limit = limit.clamp(1, 1000);
+        let mut stmt = db.prepare("SELECT c.pk,c.id,c.text FROM chunks c LEFT JOIN embeddings e ON e.chunk_id=c.id AND e.namespace=?1 WHERE c.pk>?2 AND e.chunk_id IS NULL ORDER BY c.pk LIMIT ?3")?;
+        let mut cursor = after;
+        let mut rows = Vec::new();
+        for row in stmt.query_map(params![namespace, after, limit as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?))
+        })? {
+            let (pk, id, text) = row?;
+            cursor = pk;
+            rows.push((id, text));
+        }
+        if rows.len() < limit {
+            let high_water: i64 =
+                db.query_row("SELECT COALESCE(MAX(pk),0) FROM chunks", [], |r| r.get(0))?;
+            cursor = cursor.max(high_water);
+        }
+        Ok(EmbeddingBatch { cursor, rows })
     }
 
     pub fn embedding_count(&self, namespace: &str) -> Result<usize> {
@@ -1889,6 +1931,59 @@ mod tests {
             query: query.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn embedding_batches_advance_past_completed_chunks_and_include_new_documents() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let config = AppConfig::default();
+        fs::write(folder.path().join("first.txt"), "first document")?;
+        fs::write(folder.path().join("second.txt"), "second document")?;
+        engine.scan(&root.id, &config)?;
+        let first = engine.pending_embeddings_after("cursor", 0, 1)?;
+        assert_eq!(first.rows.len(), 1);
+        let second = engine.pending_embeddings_after("cursor", first.cursor, 1)?;
+        assert_eq!(second.rows.len(), 1);
+        assert!(second.cursor > first.cursor);
+        assert_ne!(first.rows[0].0, second.rows[0].0);
+        let idle = engine.pending_embeddings_after("cursor", second.cursor, 1)?;
+        assert!(idle.rows.is_empty());
+        assert_eq!(idle.cursor, second.cursor);
+        let new_file = folder.path().join("third.txt");
+        fs::write(&new_file, "third document")?;
+        engine.scan_paths(&root.id, &[new_file], &config)?;
+        let third = engine.pending_embeddings_after("cursor", idle.cursor, 1)?;
+        assert_eq!(third.rows.len(), 1);
+        assert_eq!(third.rows[0].1, "third document");
+        assert!(third.cursor > idle.cursor);
+        Ok(())
+    }
+
+    #[test]
+    fn excessive_chunk_overlap_does_not_prevent_indexing_other_documents() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        fs::write(folder.path().join("large.txt"), "a".repeat(100_200))?;
+        fs::write(folder.path().join("small.txt"), "IndependentDocumentMarker")?;
+        let mut config = AppConfig::default();
+        config.rag.chunk_size = 100;
+        config.rag.chunk_overlap = 99;
+        let job = engine.scan(&root.id, &config)?;
+        assert_eq!(job.indexed, 1);
+        assert!(job.errors.iter().any(|error| error.contains("100000")));
+        assert_eq!(engine.status()?.documents, 1);
+        assert_eq!(
+            engine
+                .keyword_search(&request("IndependentDocumentMarker"), 10)?
+                .len(),
+            1
+        );
+        Ok(())
     }
 
     #[test]

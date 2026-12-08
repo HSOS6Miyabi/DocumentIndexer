@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Released version to verify (leave empty for the checked-out version)
+        description: Released version to verify (leave empty for the checked-out commit's successful CI build)
         required: false
         type: string
   workflow_run:
@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: real-mrag-${{ github.event.workflow_run.head_sha || github.sha }}-${{ inputs.release_tag }}
@@ -59,20 +60,12 @@ jobs:
         working-directory: frontend
       - run: npx playwright install --with-deps chromium
         working-directory: frontend
-      - name: Download and verify released executable
+      - name: Prepare and verify executable
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [[ -z "$RELEASE_TAG" ]]; then
-            RELEASE_TAG=v$(python -c 'import tomllib; print(tomllib.load(open("backend/Cargo.toml", "rb"))["package"]["version"])')
-          fi
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          mkdir -p release-check
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir release-check --pattern '*linux-x64.tar.gz' --pattern 'SHA256SUMS.txt'
-          cd release-check
-          grep 'linux-x64.tar.gz$' SHA256SUMS.txt | sha256sum --check --strict
-          tar -xzf document-indexer-*-linux-x64.tar.gz
-          [[ "$(./document-indexer --version)" == "document-indexer ${RELEASE_TAG#v}" ]]
+          BUILD_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: bash scripts/prepare_verification_binary.sh
+
       - name: Verify real-model retrieval and browser previews
         run: |
           python scripts/verify_real_mrag.py --binary release-check/document-indexer --output real-mrag-results --ui-script frontend/scripts/check-real-mrag.mjs

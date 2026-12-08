@@ -62,7 +62,7 @@ export default function LibraryView({
     setError('');
     try {
       await post<SourceRoot>('/roots', {
-        path: path.trim(),
+        path,
         name: name.trim() || undefined,
         watch,
       });

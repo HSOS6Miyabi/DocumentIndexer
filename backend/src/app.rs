@@ -39,7 +39,7 @@ pub struct AppState {
     pub active_chats: Mutex<HashSet<String>>,
     pub embedding_running: AtomicBool,
     pub embedding_error: Mutex<Option<String>>,
-    pub embedding_lock: tokio::sync::Mutex<()>,
+    pub embedding_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) office_preview_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) archive_slots: tokio::sync::Semaphore,
     pub(crate) layout_preview: crate::layout_preview::LayoutStore,
@@ -71,7 +71,7 @@ impl AppState {
             active_chats: Mutex::new(HashSet::new()),
             embedding_running: AtomicBool::new(false),
             embedding_error: Mutex::new(None),
-            embedding_lock: tokio::sync::Mutex::new(()),
+            embedding_lock: Arc::new(tokio::sync::Mutex::new(())),
             office_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             archive_slots: tokio::sync::Semaphore::new(2),
             layout_preview: crate::layout_preview::LayoutStore::new(),
@@ -107,6 +107,8 @@ impl AppState {
         let mut changes = state.config.embedding_changes();
         tokio::spawn(async move {
             let mut retry_secs = 0;
+            let mut cursor = 0;
+            let mut revision = *changes.borrow_and_update();
             loop {
                 state.embedding_running.store(false, Ordering::Relaxed);
                 tokio::select! {
@@ -114,11 +116,16 @@ impl AppState {
                     _ = state.shutdown.cancelled() => break,
                     change = changes.changed() => {
                         if change.is_err() { break; }
+                        cursor = 0;
                         *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
                 }
-                changes.borrow_and_update();
+                let current_revision = *changes.borrow_and_update();
+                if current_revision != revision {
+                    cursor = 0;
+                    revision = current_revision;
+                }
                 if state.embedding_rebuilds.load(Ordering::Acquire) > 0 {
                     retry_secs = 2;
                     continue;
@@ -143,6 +150,7 @@ impl AppState {
                     biased;
                     _ = state.shutdown.cancelled() => break,
                     _ = changes.changed() => {
+                        cursor = 0;
                         *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         retry_secs = 0;
                         continue;
@@ -156,16 +164,18 @@ impl AppState {
                 let namespace = embedding_namespace(&model);
                 let engine = state.engine.clone();
                 let ns = namespace.clone();
-                let pending =
-                    tokio::task::spawn_blocking(move || engine.pending_embeddings(&ns, 16)).await;
-                let pending = match pending {
-                    Ok(Ok(pending)) => pending,
-                    error => {
+                let pending = tokio::task::spawn_blocking(move || {
+                    engine.pending_embeddings_after(&ns, cursor, 16)
+                })
+                .await;
+                let batch = match pending.unwrap_or_else(|error| Err(error.into())) {
+                    Ok(pending) => pending,
+                    Err(error) => {
                         *state
                             .embedding_error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) =
-                            Some(format!("读取待处理分段失败：{error:?}"));
+                            Some(format!("读取待处理分段失败：{error:#}"));
                         retry_secs = 30;
                         continue;
                     }
@@ -174,12 +184,15 @@ impl AppState {
                     retry_secs = 0;
                     continue;
                 }
-                if pending.is_empty() {
+                if batch.rows.is_empty() {
+                    cursor = batch.cursor;
                     retry_secs = 2;
                     state.embedding_running.store(false, Ordering::Relaxed);
                     continue;
                 }
                 state.embedding_running.store(true, Ordering::Relaxed);
+                let next_cursor = batch.cursor;
+                let pending = batch.rows;
                 let texts = pending
                     .iter()
                     .map(|(_, text)| text.clone())
@@ -188,6 +201,7 @@ impl AppState {
                     biased;
                     _ = state.shutdown.cancelled() => break,
                     _ = changes.changed() => {
+                        cursor = 0;
                         *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         retry_secs = 0;
                         continue;
@@ -217,6 +231,7 @@ impl AppState {
                 state.embedding_running.store(false, Ordering::Relaxed);
                 match result {
                     Ok(()) => {
+                        cursor = next_cursor;
                         retry_secs = 0;
                         *state
                             .embedding_error
@@ -736,11 +751,16 @@ async fn rebuild_embeddings(
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Embedding 模型不存在".into()))?;
     let namespace = embedding_namespace(model);
     state.embedding_rebuilds.fetch_add(1, Ordering::AcqRel);
-    let _rebuild = EmbeddingRebuildGuard(state.clone());
+    let rebuild = EmbeddingRebuildGuard(state.clone());
     state.config.restart_embeddings();
-    let _guard = state.embedding_lock.lock().await;
+    let guard = state.embedding_lock.clone().lock_owned().await;
     let engine = state.engine.clone();
-    blocking(move || engine.clear_embeddings(&namespace)).await?;
+    blocking(move || {
+        let _guard = guard;
+        let _rebuild = rebuild;
+        engine.clear_embeddings(&namespace)
+    })
+    .await?;
     Ok(Json(json!({"accepted":true})))
 }
 
@@ -780,21 +800,13 @@ async fn delete_conversation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let deleted = blocking(move || {
-        let active = state.active_chats.lock().unwrap_or_else(|e| e.into_inner());
-        if active.contains(&id) {
-            return Ok(false);
-        }
-        state.conversations.delete(&id)?;
-        Ok(true)
+    let guard = crate::chat::reserve_chat(&state, &id)
+        .ok_or_else(|| ApiError(StatusCode::CONFLICT, "请先停止生成，再删除对话".into()))?;
+    blocking(move || {
+        let _guard = guard;
+        state.conversations.delete(&id)
     })
     .await?;
-    if !deleted {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "请先停止生成，再删除对话".into(),
-        ));
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 async fn rename_conversation(
@@ -879,4 +891,62 @@ async fn static_asset(method: Method, uri: axum::http::Uri) -> Response {
         },
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_rebuild_keeps_the_lock_until_database_cleanup_finishes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = AppState::open(directory.path(), None, vec![], vec![])?;
+        let mut config = state.config.get();
+        config.rag.embedding_model_id = Some("embedding".into());
+        config.models.push(ModelConfig {
+            id: "embedding".into(),
+            name: "Embedding".into(),
+            kind: "embedding".into(),
+            protocol: "openai_embeddings".into(),
+            endpoint: "http://localhost:1234/v1/embeddings".into(),
+            model: "test".into(),
+            ..Default::default()
+        });
+        let namespace = embedding_namespace(&config.models[0]);
+        state.config.save(config)?;
+        let database = rusqlite::Connection::open(
+            state
+                .engine
+                .data_directory()
+                .join("document-indexer.sqlite"),
+        )?;
+        database.execute(
+            "INSERT INTO vector_namespaces(namespace, dimensions) VALUES (?1, 2)",
+            [&namespace],
+        )?;
+        database.execute_batch("BEGIN IMMEDIATE")?;
+        let mut request = Box::pin(rebuild_embeddings(
+            State(state.clone()),
+            Json(RebuildRequest::default()),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("rebuild completed while the database was locked"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(request);
+        assert!(state.embedding_lock.try_lock().is_err());
+        assert_eq!(state.embedding_rebuilds.load(Ordering::Acquire), 1);
+        database.execute_batch("ROLLBACK")?;
+        let _guard =
+            tokio::time::timeout(Duration::from_secs(5), state.embedding_lock.lock()).await?;
+        assert_eq!(state.embedding_rebuilds.load(Ordering::Acquire), 0);
+        let exists: bool = database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vector_namespaces WHERE namespace=?1)",
+            [&namespace],
+            |row| row.get(0),
+        )?;
+        assert!(!exists);
+        Ok(())
+    }
 }

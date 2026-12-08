@@ -542,6 +542,25 @@ test('directory browser, watcher controls and removal complete a library lifecyc
   await expect(page.getByRole('heading', { name: '从一个文件夹开始' })).toBeVisible();
 });
 
+test('directory selection requires browsing the edited path and preserves spaces', async ({ page }) => {
+  const state = await setup(page, false);
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '添加文件夹', exact: true }).click();
+  await page.getByRole('button', { name: '浏览服务器目录' }).click();
+  const select = page.getByRole('button', { name: '选择当前文件夹' });
+  await expect(select).toBeEnabled();
+  const location = page.getByRole('textbox', { name: '浏览目录路径' });
+  await location.fill('/documents/research ');
+  await expect(select).toBeDisabled();
+  await page.getByRole('button', { name: '前往', exact: true }).click();
+  await expect(select).toBeEnabled();
+  await expect(location).toHaveValue('/documents/research ');
+  await select.click();
+  await expect(page.getByRole('textbox', { name: '文件夹路径' })).toHaveValue('/documents/research ');
+  await page.getByRole('button', { name: '添加并建立索引' }).click();
+  await expect.poll(() => state.created[0]?.path).toBe('/documents/research ');
+});
+
 test('dark theme, MCP configuration and indexing settings fit smaller screens', async ({
   page,
 }, info) => {
@@ -585,6 +604,8 @@ test('model service failures are visible and do not insert a fabricated answer',
   await expect(page.getByRole('alert')).toContainText('模型服务暂时不可用');
   await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
   await expect(page.locator('.message-assistant .markdown')).toHaveCount(0);
+  await expect(page.locator('.message-user')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: '向资料库提问' })).toHaveValue('查找项目计划');
 });
 
 test('failed generation waits for the saved response before enabling another request', async ({ page }) => {
@@ -1777,8 +1798,12 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await expect(viewer.getByRole('table', { name: '工作表单元格' })).toBeVisible();
   await viewer.getByRole('button', { name: 'B1', exact: true }).click();
   await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('=SUM(A1:A2)');
+  await viewer.getByRole('textbox', { name: '跳转到单元格' }).fill('ZZ99999');
+  await viewer.getByRole('button', { name: '跳转', exact: true }).click();
+  await expect(viewer.getByRole('alert')).toContainText('单元格超出数据范围');
   await viewer.getByRole('navigation', { name: '工作表列表' }).getByRole('button', { name: '汇总表' }).click();
   await expect(viewer.getByRole('button', { name: 'A1', exact: true })).toHaveText('汇总金额');
+  await expect(viewer.getByRole('alert')).toHaveCount(0);
   await viewer.getByRole('textbox', { name: '跳转到单元格' }).fill('Z120');
   await viewer.getByRole('button', { name: '跳转', exact: true }).click();
   await expect(viewer.getByRole('button', { name: 'Z120', exact: true })).toBeVisible();

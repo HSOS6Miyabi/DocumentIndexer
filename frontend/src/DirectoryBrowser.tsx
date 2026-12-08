@@ -27,10 +27,11 @@ export default function DirectoryBrowser({
     setBusy(true);
     setError('');
     api<DirectoryListing>(
-      `/browse${requestedPath.trim() ? `?path=${encodeURIComponent(requestedPath.trim())}` : ''}`,
+      `/browse${requestedPath ? `?path=${encodeURIComponent(requestedPath)}` : ''}`,
       { signal: controller.signal },
     )
       .then((data) => {
+        if (controller.signal.aborted) return;
         setListing(data);
         setPath(data.path);
       })
@@ -49,6 +50,7 @@ export default function DirectoryBrowser({
           className="browser-location"
           onSubmit={(e) => {
             e.preventDefault();
+            if (busy) return;
             setRequestedPath(path);
             setRefreshKey((value) => value + 1);
           }}
@@ -56,6 +58,7 @@ export default function DirectoryBrowser({
           <TextInput
             aria-label="浏览目录路径"
             value={path}
+            disabled={busy}
             onChange={(e) => setPath(e.target.value)}
             placeholder="输入目录路径"
           />
@@ -107,9 +110,9 @@ export default function DirectoryBrowser({
           取消
         </Button>
         <Button
-          disabled={busy || !listing || !!error}
+          disabled={busy || !listing || path !== listing.path || !!error}
           onClick={() => {
-            if (listing) onSelect(listing.path);
+            if (!busy && !error && listing && path === listing.path) onSelect(listing.path);
           }}
         >
           选择当前文件夹

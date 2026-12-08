@@ -38,34 +38,40 @@ fn deserialize_directory<'de, D: serde::Deserializer<'de>>(
 }
 
 type EventSender = mpsc::Sender<std::result::Result<Event, Infallible>>;
-struct ActiveChat {
+const HISTORY_LIMIT: usize = 20;
+
+pub(crate) struct ActiveChat {
     state: Arc<AppState>,
     id: String,
-    finished: bool,
 }
 impl ActiveChat {
-    fn finish(mut self, answer: &Message) -> anyhow::Result<()> {
-        let mut active = self
-            .state
-            .active_chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let result = self.state.conversations.append(&self.id, answer);
-        active.remove(&self.id);
-        self.finished = true;
-        result
+    fn finish(self, answer: &Message) -> anyhow::Result<()> {
+        self.state.conversations.append(&self.id, answer)
     }
 }
 impl Drop for ActiveChat {
     fn drop(&mut self) {
-        if !self.finished {
-            self.state
-                .active_chats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.id);
-        }
+        self.state
+            .active_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
+}
+
+async fn persist_user_message(
+    guard: ActiveChat,
+    message: Message,
+    directory: Option<DirectoryScope>,
+) -> ApiResult<ActiveChat> {
+    blocking(move || {
+        guard
+            .state
+            .conversations
+            .append_with_directory(&guard.id, &message, directory.as_ref())?;
+        Ok(guard)
+    })
+    .await
 }
 
 pub async fn chat(
@@ -121,7 +127,7 @@ pub async fn chat(
         let conversation = blocking(move || {
             state_for_store
                 .conversations
-                .get(&id)?
+                .get_recent(&id, HISTORY_LIMIT)?
                 .ok_or_else(|| anyhow::anyhow!("对话不存在"))
         })
         .await?;
@@ -146,17 +152,7 @@ pub async fn chat(
         let engine = state.engine.clone();
         blocking(move || engine.validate_directory_scope(&directory)).await?;
     }
-    let state_for_store = state.clone();
-    let id = conversation.id.clone();
-    let saved_directory = directory.clone();
-    blocking(move || {
-        state_for_store.conversations.append_with_directory(
-            &id,
-            &user_message,
-            saved_directory.as_ref(),
-        )
-    })
-    .await?;
+    let guard = persist_user_message(guard, user_message, directory.clone()).await?;
     let (sender, receiver) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut answer = Message {
@@ -209,7 +205,7 @@ pub async fn chat(
                     }];
                     let mut history_budget = config.rag.max_context_chars;
                     let mut history = Vec::new();
-                    for message in conversation.messages.iter().rev().take(20) {
+                    for message in conversation.messages.iter().rev() {
                         if message.content.is_empty() {
                             continue;
                         }
@@ -292,18 +288,23 @@ pub async fn chat(
     ))
 }
 
-fn register_chat(state: &Arc<AppState>, id: &str) -> ApiResult<ActiveChat> {
+pub(crate) fn reserve_chat(state: &Arc<AppState>, id: &str) -> Option<ActiveChat> {
     let mut active = state.active_chats.lock().unwrap_or_else(|e| e.into_inner());
     if !active.insert(id.into()) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "该对话正在生成回答，请先停止当前生成".into(),
-        ));
+        return None;
     }
-    Ok(ActiveChat {
+    Some(ActiveChat {
         state: state.clone(),
         id: id.into(),
-        finished: false,
+    })
+}
+
+fn register_chat(state: &Arc<AppState>, id: &str) -> ApiResult<ActiveChat> {
+    reserve_chat(state, id).ok_or_else(|| {
+        ApiError(
+            StatusCode::CONFLICT,
+            "该对话正在生成回答，请先停止当前生成".into(),
+        )
     })
 }
 
@@ -376,6 +377,51 @@ fn retrieval_query(message: &str, history: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_request_keeps_conversation_reserved_until_message_is_saved()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = AppState::open(directory.path(), None, vec![], vec![])?;
+        let conversation = state.conversations.create("Question")?;
+        let id = conversation.id;
+        let guard = register_chat(&state, &id).unwrap();
+        let mut database =
+            rusqlite::Connection::open(directory.path().join("conversations.sqlite"))?;
+        let transaction =
+            database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let message = Message {
+            id: "message".into(),
+            role: "user".into(),
+            content: "Question".into(),
+            reasoning: String::new(),
+            sources: vec![],
+            created_at: chrono::Utc::now().to_rfc3339(),
+            interrupted: false,
+        };
+        let mut request = Box::pin(persist_user_message(guard, message, None));
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("message saved while database was locked"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(request);
+        assert!(reserve_chat(&state, &id).is_none());
+        transaction.rollback()?;
+        let _guard = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(guard) = reserve_chat(&state, &id) {
+                    break guard;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let saved = state.conversations.get(&id)?.unwrap();
+        assert_eq!(saved.messages.len(), 1);
+        assert_eq!(saved.messages[0].id, "message");
+        Ok(())
+    }
 
     #[test]
     fn follow_up_queries_keep_the_document_topic() {
