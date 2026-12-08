@@ -68,6 +68,40 @@ test('search starts with the saved retrieval mode and remains usable without emb
   await expect(page.getByRole('button', { name: '经典搜索', exact: true })).toHaveAttribute('aria-pressed', 'true');
 });
 
+test('a superseded authentication refresh cannot reopen the connection dialog', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = async (input, options) => {
+      if (String(input) !== '/api/status') return original(input, options);
+      const authorization = new Headers(options?.headers).get('Authorization');
+      if (authorization === 'Bearer updated-token') {
+        document.documentElement.dataset.currentRefresh = 'requested';
+        return original(input, options);
+      }
+      document.documentElement.dataset.staleRefresh = 'pending';
+      return new Promise<Response>((resolve) => {
+        window.addEventListener('release-stale-refresh', () => {
+          resolve(new Response(JSON.stringify({ error: '旧令牌已失效' }), {
+            status: 401, headers: { 'Content-Type': 'application/json' },
+          }));
+        }, { once: true });
+      });
+    };
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-stale-refresh', 'pending', { timeout: 10000 });
+  await page.getByRole('button', { name: '连接认证', exact: true }).click();
+  await page.getByRole('textbox', { name: '服务访问令牌' }).fill('updated-token');
+  await page.getByRole('button', { name: '保存并连接', exact: true }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-current-refresh', 'requested');
+  await page.evaluate(async () => {
+    window.dispatchEvent(new Event('release-stale-refresh'));
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(page.locator('.connection-banner')).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: '连接认证' })).toHaveCount(0);
+});
+
 for (const filter of ['root', 'mode', 'extension', 'count'] as const) {
   test(`changing the ${filter} filter cancels an earlier search`, async ({ page }) => {
     await setup(page);
