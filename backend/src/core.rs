@@ -1781,8 +1781,10 @@ fn matches_filters(hit: &SearchHit, request: &SearchRequest) -> bool {
             }))
 }
 
+pub(crate) const MAX_VECTOR_DIMENSIONS: usize = 32_768;
+
 pub fn validate_vector(vector: &[f32], dimensions: usize) -> Result<()> {
-    if dimensions == 0 || dimensions > 32_768 || vector.len() != dimensions {
+    if dimensions == 0 || dimensions > MAX_VECTOR_DIMENSIONS || vector.len() != dimensions {
         bail!("嵌入向量维度无效或不一致");
     }
     if vector.iter().any(|v| !v.is_finite()) {
