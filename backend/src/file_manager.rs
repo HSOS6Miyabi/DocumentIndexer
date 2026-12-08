@@ -248,8 +248,16 @@ pub(crate) fn selected(engine: &Engine, id: &str, path: &str) -> Result<PathBuf>
     Ok(path)
 }
 
+fn split_entry_path(path: &str) -> Result<(&str, &str)> {
+    ensure!(
+        !path.is_empty() && !path.starts_with('/'),
+        "请使用资料库内的相对文件路径"
+    );
+    Ok(path.rsplit_once('/').unwrap_or(("", path)))
+}
+
 fn selected_entry(engine: &Engine, id: &str, path: &str) -> Result<PathBuf> {
-    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let (parent, name) = split_entry_path(path)?;
     let entry = destination(&directory(engine, id, parent)?, name)?;
     let metadata = fs::symlink_metadata(&entry)?;
     if metadata.file_type().is_symlink() {
@@ -1363,7 +1371,7 @@ pub(crate) async fn upload(
     Query(request): Query<FileRequest>,
     body: Request,
 ) -> ApiResult<Json<Report>> {
-    let (parent, name) = request.path.rsplit_once('/').unwrap_or(("", &request.path));
+    let (parent, name) = split_entry_path(&request.path)?;
     let parent = parent.to_owned();
     let name = name.to_owned();
     let engine = state.engine.clone();
