@@ -304,6 +304,13 @@ async fn mock_chat(
     Json(body): Json<Value>,
 ) -> axum::response::Response {
     requests.chats.lock().unwrap().push(body.clone());
+    if body["model"] == "responses-model" {
+        return (
+            [("content-type", "text/event-stream")],
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"核对检索范围\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"正式检索回答\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"核对检索范围\"}]},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"正式检索回答\"}]}]}}\n\n",
+        )
+            .into_response();
+    }
     if body["model"] == "limited-model" {
         return (
             [("content-type", "text/event-stream")],
@@ -370,6 +377,90 @@ fn sse_events(text: &str) -> Vec<(String, Value)> {
             Some((name, serde_json::from_str(&data).unwrap()))
         })
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hybrid_weight_endpoints_exclude_disabled_retrievers() {
+    let models = MockModels::start().await;
+    let app = Application::start().await;
+    app.configure(&models).await;
+    app.add_root(
+        "library",
+        &[
+            ("tomato.txt", "番茄栽培研究"),
+            ("database.txt", "数据库文档检索"),
+            ("apple.txt", "苹果种植记录"),
+        ],
+    )
+    .await;
+    app.wait_embeddings(3).await;
+
+    let mut config = app.get("/api/config").await;
+    config["rag"]["vector_weight"] = json!(0.0);
+    json_response(
+        app.client
+            .put(format!("{}/api/config", app.url))
+            .json(&config)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let embedding_calls = models.requests.embeddings.load(Ordering::SeqCst);
+    let lexical = app
+        .post(
+            "/api/search",
+            json!({"query":"番茄","mode":"hybrid","top_k":8}),
+        )
+        .await;
+    let results = lexical["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{lexical}");
+    assert_eq!(results[0]["title"], "tomato.txt");
+    assert!(results[0]["vector_score"].is_null());
+    let absent = app
+        .post(
+            "/api/search",
+            json!({"query":"zqxvunknown","mode":"hybrid","top_k":8}),
+        )
+        .await;
+    assert!(absent["results"].as_array().unwrap().is_empty());
+    assert!(lexical["warnings"].as_array().unwrap().is_empty());
+    assert_eq!(
+        models.requests.embeddings.load(Ordering::SeqCst),
+        embedding_calls
+    );
+
+    config["rag"]["vector_weight"] = json!(1.0);
+    json_response(
+        app.client
+            .put(format!("{}/api/config", app.url))
+            .json(&config)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let semantic = app
+        .post(
+            "/api/search",
+            json!({"query":"番茄","mode":"hybrid","top_k":8}),
+        )
+        .await;
+    let results = semantic["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["title"], "tomato.txt");
+    assert!(results.iter().all(|hit| hit["lexical_score"].is_null()));
+
+    models.requests.fail_embeddings.store(true, Ordering::SeqCst);
+    let fallback = app
+        .post(
+            "/api/search",
+            json!({"query":"番茄","mode":"hybrid","top_k":8}),
+        )
+        .await;
+    assert_eq!(fallback["results"].as_array().unwrap().len(), 1);
+    assert_eq!(fallback["results"][0]["title"], "tomato.txt");
+    assert!(!fallback["warnings"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -528,6 +619,80 @@ async fn folders_chinese_search_three_modes_filters_and_file_changes() {
         .await;
     assert!(response["results"].as_array().unwrap().is_empty());
     assert_eq!(app.get("/api/status").await["documents"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn responses_reasoning_is_separate_in_events_history_and_followup() {
+    let models = MockModels::start().await;
+    let app = Application::start().await;
+    app.configure(&models).await;
+    let mut config = app.get("/api/config").await;
+    config["models"].as_array_mut().unwrap().push(json!({
+        "id":"llm-responses",
+        "name":"Responses",
+        "kind":"llm",
+        "protocol":"openai_responses",
+        "endpoint":format!("{}/chat", models.url),
+        "model":"responses-model",
+        "parameters":{"reasoning":{"effort":"low"}}
+    }));
+    json_response(
+        app.client
+            .put(format!("{}/api/config", app.url))
+            .json(&config)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let response = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"message":"检索","mode":"keyword","model_id":"llm-responses","parameters":{"reasoning_effort":"xhigh"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().all(|(event, _)| event != "error"));
+    let id = events.iter().find(|(event, _)| event == "start").unwrap().1["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reasoning: String = events
+        .iter()
+        .filter(|(event, _)| event == "reasoning")
+        .filter_map(|(_, value)| value["content"].as_str())
+        .collect();
+    let content: String = events
+        .iter()
+        .filter(|(event, _)| event == "delta")
+        .filter_map(|(_, value)| value["content"].as_str())
+        .collect();
+    assert_eq!(reasoning, "核对检索范围");
+    assert_eq!(content, "正式检索回答");
+    let history = app.get(&format!("/api/conversations/{id}")).await;
+    assert_eq!(history["messages"][1]["reasoning"], reasoning);
+    assert_eq!(history["messages"][1]["content"], content);
+    let response = app
+        .client
+        .post(format!("{}/api/chat", app.url))
+        .json(&json!({"conversation_id":id,"message":"继续检索","mode":"keyword","model_id":"llm-responses","parameters":{"reasoning_effort":"none"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = sse_events(&response.text().await.unwrap());
+    assert!(events.iter().any(|(event, _)| event == "done"));
+    assert!(events.iter().all(|(event, _)| event != "error"));
+    let calls = models.requests.chats.lock().unwrap();
+    assert_eq!(
+        calls[0]["reasoning"],
+        json!({"effort":"xhigh","summary":"auto"})
+    );
+    assert_eq!(calls[1]["reasoning"], json!({"effort":"none"}));
+    assert_eq!(calls[1]["input"][2]["content"], "正式检索回答");
+    assert!(!calls[1]["input"].to_string().contains("核对检索范围"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
