@@ -35,7 +35,7 @@ async fn describe(State(model): State<Arc<Model>>, Json(body): Json<Value>) -> J
         Json(json!({"error":{"message":"unavailable"}}))
     } else {
         Json(
-            json!({"choices":[{"message":{"content":"雪山旁边的蓝色湖泊和森林。"},"finish_reason":"stop"}]}),
+            json!({"choices":[{"message":{"content":"<think>图像分析标记</think>雪山旁边的蓝色湖泊和森林。"},"finish_reason":"stop"}]}),
         )
     }
 }
@@ -106,6 +106,11 @@ async fn image_semantics_are_indexed_and_removed_with_configuration() {
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
 
     let chunks = engine.pending_embeddings("vision-test", 100).unwrap();
+    assert!(
+        chunks
+            .iter()
+            .all(|(_, text)| !text.contains("图像分析标记") && !text.contains("<think>"))
+    );
     engine
         .save_embeddings(
             "vision-test",

@@ -44,7 +44,7 @@ const hit = {
   vector_score: 0.8,
   rerank_score: null,
 };
-async function setup(page: Page, populated = true) {
+async function setup(page: Page, populated = true, reasoning = '') {
   let config: AppConfig = structuredClone(emptyConfig);
   if (populated) {
     config.models = [
@@ -177,7 +177,7 @@ async function setup(page: Page, populated = true) {
         id: `assistant${++messageNumber}`,
         role: 'assistant' as const,
         content: '可以通过**混合检索**查找资料。[1]',
-        reasoning: '',
+        reasoning,
         sources: [hit],
         created_at: '2026-11-27T10:00:00Z',
         interrupted: false,
@@ -188,6 +188,7 @@ async function setup(page: Page, populated = true) {
           id: `user${messageNumber}`,
           role: 'user',
           content: body.message,
+          reasoning: '',
           sources: [],
         },
         message,
@@ -196,6 +197,7 @@ async function setup(page: Page, populated = true) {
       const events = [
         ['start', { conversation_id: conversation.id }],
         ['sources', { results: [hit], mode: body.mode, took_ms: 8, warnings: [] }],
+        ...(reasoning ? [['reasoning', { content: reasoning }]] : []),
         ['delta', { content: message.content }],
         ['done', { message }],
       ];
@@ -285,9 +287,9 @@ test('all three retrieval modes send filters and open source content', async ({ 
 });
 
 test('streamed conversation renders markdown and clickable citations', async ({ page }, info) => {
-  const state = await setup(page);
+  const state = await setup(page, true, '先检查索引，再核对来源。');
   await page.getByRole('button', { name: '调整生成参数' }).click();
-  await page.getByLabel('思考强度').selectOption('high');
+  await page.getByLabel('思考强度', { exact: true }).selectOption('high');
   await page.getByRole('button', { name: '关闭参数' }).click();
   await page.getByRole('textbox', { name: '向资料库提问' }).fill('中文资料如何检索？');
   await page.getByRole('button', { name: '发送问题' }).click();
@@ -297,6 +299,14 @@ test('streamed conversation renders markdown and clickable citations', async ({ 
     mode: 'hybrid',
     parameters: { reasoning_effort: 'high' },
   });
+  const reasoning = page.locator('.message-assistant details.reasoning');
+  await expect(reasoning).toBeVisible();
+  await expect(reasoning).not.toHaveAttribute('open', '');
+  await expect(reasoning.locator('p')).not.toBeVisible();
+  await expect(page.locator('.message-assistant .markdown')).not.toContainText('先检查索引');
+  await reasoning.locator('summary').click();
+  await expect(reasoning.locator('p')).toHaveText('先检查索引，再核对来源。');
+  await reasoning.locator('summary').click();
   await expect(page.getByRole('button', { name: '查看来源 1' })).toBeVisible();
   await page.getByRole('button', { name: '查看来源 1' }).click();
   await expect(page.getByRole('complementary', { name: '来源预览' })).toBeVisible();
@@ -305,6 +315,180 @@ test('streamed conversation renders markdown and clickable citations', async ({ 
   await navigate(page, '模型与设置');
   await navigate(page, '文件对话');
   await expect(page.getByText('可以通过', { exact: false })).toBeVisible();
+});
+
+test('reasoning is visible during streaming and stays separate on completion', async ({ page }, info) => {
+  const state = await setup(page);
+  state.config().models.push({
+    ...llm,
+    id: 'responses',
+    name: 'Responses 测试模型',
+    protocol: 'openai_responses',
+  });
+  await page.reload();
+  await page.getByLabel('对话模型').selectOption('responses');
+  const effort = page.getByLabel('思考强度', { exact: true });
+  await expect(page.locator('.composer-effort')).toHaveCSS('white-space', 'nowrap');
+  for (const [value, label] of [['none', '关闭'], ['low', '低'], ['high', '高'], ['xhigh', '极高']]) {
+    await expect(effort.locator(`option[value="${value}"]`)).toHaveText(label);
+  }
+  await effort.selectOption('xhigh');
+  await page.evaluate(() => {
+    const original = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.endsWith('/api/chat')) return original(input, init);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const encoder = new TextEncoder();
+          const testWindow = window as Window & {
+            reasoningTest?: {
+              body: unknown;
+              emit: (event: string, data: unknown) => void;
+              finish: () => void;
+            };
+          };
+          testWindow.reasoningTest = {
+            body: JSON.parse(String(init?.body)),
+            emit: (event, data) => controller.enqueue(encoder.encode(
+              `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+            )),
+            finish: () => controller.close(),
+          };
+        },
+      });
+      return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }));
+    };
+  });
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('比较两种检索方式');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  const emit = (event: string, data: unknown) => page.evaluate(
+    ({ event, data }) => (window as any).reasoningTest.emit(event, data),
+    { event, data },
+  );
+  await expect.poll(() => page.evaluate(() => (window as any).reasoningTest?.body?.parameters))
+    .toEqual({ reasoning_effort: 'xhigh' });
+  await emit('start', { conversation_id: 'reasoning-test' });
+  await emit('sources', { results: [], mode: 'keyword', took_ms: 1, warnings: [] });
+  await expect(page.getByRole('status').filter({ hasText: '正在思考' })).toBeVisible();
+  await emit('reasoning', { content: '只在思考区域展示的摘要' });
+  const panel = page.locator('.message-assistant details.reasoning');
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('p')).not.toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('reasoning-collapsed.png') });
+  await panel.locator('summary').click();
+  await expect(panel.locator('p')).toHaveText('只在思考区域展示的摘要');
+  await emit('delta', { content: '正式回答' });
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('正式回答');
+  await expect(page.locator('.message-assistant .markdown')).not.toContainText('摘要');
+  await emit('done', { message: {
+    id: 'saved-answer', role: 'assistant', content: '正式回答',
+    reasoning: '只在思考区域展示的摘要', sources: [],
+    created_at: '2026-11-27T10:00:00Z', interrupted: false,
+  } });
+  await page.evaluate(() => (window as any).reasoningTest.finish());
+  await expect(page.getByRole('button', { name: '复制回答' })).toBeVisible();
+  await expect(panel).toHaveAttribute('open', '');
+  await expect(panel.locator('p')).toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('reasoning-expanded.png') });
+  await noOverflow(page);
+});
+
+test('connection test exposes thinking status, effort and separate response', async ({ page }, info) => {
+  await setup(page);
+  await navigate(page, '模型与设置');
+  const card = page.locator('.model-card').filter({ has: page.getByRole('heading', { name: '测试对话模型', exact: true }) });
+  await card.getByLabel('测试思考强度 测试对话模型', { exact: true }).selectOption('high');
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/providers/test', async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ id: 'llm1', parameters: { reasoning_effort: 'high' } });
+    await pending;
+    return route.fulfill({ json: { ok: true, details: { details: { reasoning: '核对连接', content: '连接成功。' } } } });
+  });
+  await card.getByRole('button', { name: '测试连接', exact: true }).click();
+  await expect(card.getByRole('status')).toHaveText('正在思考');
+  await expect(card.getByRole('button', { name: '编辑模型 测试对话模型' })).toBeDisabled();
+  await expect(card.getByRole('button', { name: '删除模型 测试对话模型' })).toBeDisabled();
+  release();
+  await expect(card.getByRole('region', { name: '模型测试回答' })).toHaveText('连接成功。');
+  const panel = card.locator('details.reasoning');
+  await expect(panel.locator('p')).not.toBeVisible();
+  await panel.locator('summary').click();
+  await expect(panel.locator('p')).toHaveText('核对连接');
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('model-reasoning-test.png') });
+  await noOverflow(page);
+  await card.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(card.getByRole('region', { name: '模型测试回答' })).toHaveCount(0);
+  await expect(card.locator('details.reasoning')).toHaveCount(0);
+  await expect(card.getByLabel('测试思考强度 测试对话模型', { exact: true })).toHaveValue('');
+});
+
+test('switching OpenAI protocols converts native generation fields and endpoint paths', async ({ page }) => {
+  const state = await setup(page);
+  state.config().models[0] = {
+    ...llm,
+    protocol: 'openai_responses',
+    endpoint: 'https://example.com/v1/responses?tenant=demo',
+    parameters: {
+      reasoning: { effort: 'high', summary: 'auto' },
+      max_output_tokens: 4096,
+      temperature: 0.2,
+    },
+  };
+  await page.reload();
+  await page.getByLabel('思考强度', { exact: true }).selectOption('xhigh');
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('接口协议').selectOption('openai_chat');
+  await expect(dialog.getByRole('textbox', { name: '接口地址' })).toHaveValue('https://example.com/v1/chat/completions?tenant=demo');
+  await expect(dialog.getByLabel('默认思考强度', { exact: true })).toHaveValue('high');
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.config().models[0].parameters).toEqual({
+    reasoning_effort: 'high',
+    max_completion_tokens: 4096,
+    temperature: 0.2,
+  });
+
+  await navigate(page, '文件对话');
+  await expect(page.getByLabel('思考强度', { exact: true })).toHaveValue('');
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  await dialog.getByLabel('接口协议').selectOption('openai_responses');
+  await expect(dialog.getByRole('textbox', { name: '接口地址' })).toHaveValue('https://example.com/v1/responses?tenant=demo');
+  await expect(dialog.getByLabel('默认思考强度', { exact: true })).toHaveValue('high');
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.config().models[0].parameters).toEqual({
+    reasoning: { effort: 'high' },
+    max_output_tokens: 4096,
+    temperature: 0.2,
+  });
+});
+
+test('Chat Completions default effort synchronizes a configured native thinking switch', async ({ page }) => {
+  const state = await setup(page);
+  state.config().models[0] = {
+    ...llm,
+    parameters: { reasoning_effort: 'high', thinking: { type: 'disabled' } },
+  };
+  await page.reload();
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  const dialog = page.getByRole('dialog');
+  const effort = dialog.getByLabel('默认思考强度', { exact: true });
+  await expect(effort).toHaveValue('none');
+  await effort.selectOption('high');
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.config().models[0].parameters).toMatchObject({
+    reasoning_effort: 'high',
+    thinking: { type: 'enabled' },
+  });
 });
 
 test('model setup preserves secrets and configures defaults', async ({ page }) => {
@@ -318,7 +502,7 @@ test('model setup preserves secrets and configures defaults', async ({ page }) =
     .fill('http://127.0.0.1:11434/v1/chat/completions');
   await page.getByRole('textbox', { name: '模型标识' }).fill('qwen3');
   await page.getByLabel('API Key', { exact: true }).fill('test-secret-not-for-storage');
-  await page.getByLabel('思考强度').selectOption('medium');
+  await page.getByRole('dialog').getByLabel('默认思考强度', { exact: true }).selectOption('medium');
   await page.getByRole('button', { name: '保存模型', exact: true }).click();
   await expect(page.getByRole('heading', { name: '本地模型', exact: true })).toBeVisible();
   expect(state.config().default_llm_id).toBeTruthy();
@@ -403,6 +587,57 @@ test('model service failures are visible and do not insert a fabricated answer',
   await expect(page.locator('.message-assistant .markdown')).toHaveCount(0);
 });
 
+test('failed generation waits for the saved response before enabling another request', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => {
+    const original = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.endsWith('/api/chat')) return original(input, init);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const encoder = new TextEncoder();
+          const emit = (event: string, data: unknown) => controller.enqueue(encoder.encode(
+            `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+          ));
+          emit('start', { conversation_id: 'interrupted-test' });
+          emit('sources', { results: [], mode: 'keyword', took_ms: 1, warnings: [] });
+          emit('reasoning', { content: '已收到的思考内容' });
+          emit('delta', { content: '已生成部分正文' });
+          emit('error', { error: '模型输出达到长度限制' });
+          (window as Window & { finishInterrupted?: () => void }).finishInterrupted = () => {
+            emit('done', { message: {
+              id: 'saved-interrupted-answer',
+              role: 'assistant',
+              content: '已保存的完整部分正文',
+              reasoning: '已保存的思考内容',
+              sources: [],
+              created_at: '2026-11-27T10:00:00Z',
+              interrupted: true,
+            } });
+            controller.close();
+          };
+        },
+      });
+      return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }));
+    };
+  });
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('总结检索结果');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect(page.getByRole('alert')).toContainText('模型输出达到长度限制');
+  await expect(page.getByRole('button', { name: '停止生成' })).toBeVisible();
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('已生成部分正文');
+  const panel = page.locator('.message-assistant details.reasoning');
+  await panel.locator('summary').click();
+  await expect(panel.locator('p')).toHaveText('已收到的思考内容');
+  await page.evaluate(() => (window as Window & { finishInterrupted: () => void }).finishInterrupted());
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await expect(page.locator('.message-assistant .markdown')).toHaveText('已保存的完整部分正文');
+  await expect(panel).toHaveAttribute('open', '');
+  await expect(panel.locator('p')).toHaveText('已保存的思考内容');
+  await expect(page.getByText('已停止生成')).toBeVisible();
+});
+
 test('Chinese composition does not submit prematurely and partial streaming can be stopped', async ({
   page,
 }) => {
@@ -448,7 +683,7 @@ test('Anthropic thinking can be disabled without sending an effort value', async
   await page.getByRole('textbox', { name: '模型显示名称' }).fill('Claude 模型');
   await page.getByLabel('接口协议').selectOption('anthropic');
   await page.getByRole('textbox', { name: '模型标识' }).fill('claude-model');
-  await page.getByLabel('思考强度').selectOption('none');
+  await page.getByRole('dialog').getByLabel('默认思考强度', { exact: true }).selectOption('none');
   await page.getByRole('button', { name: '保存模型', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Claude 模型', exact: true })).toBeVisible();
   expect(state.config().models[0].parameters).toMatchObject({ thinking: { type: 'disabled' } });
@@ -670,10 +905,10 @@ test('Ollama model controls edit native thinking and generation options', async 
   await page.reload();
   await navigate(page, '模型与设置');
   await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
-  await expect(page.getByLabel('思考强度')).toHaveValue('none');
+  await expect(page.getByRole('dialog').getByLabel('默认思考强度', { exact: true })).toHaveValue('none');
   await expect(page.getByRole('spinbutton', { name: '模型温度' })).toHaveValue('0.3');
   await expect(page.getByRole('spinbutton', { name: '最大输出长度' })).toHaveValue('2048');
-  await page.getByLabel('思考强度').selectOption('low');
+  await page.getByRole('dialog').getByLabel('默认思考强度', { exact: true }).selectOption('low');
   await page.getByRole('spinbutton', { name: '模型温度' }).fill('0.6');
   await page.getByRole('spinbutton', { name: '最大输出长度' }).fill('3072');
   await page.getByRole('button', { name: '保存模型', exact: true }).click();
@@ -682,6 +917,60 @@ test('Ollama model controls edit native thinking and generation options', async 
     think: 'low',
     options: { temperature: 0.6, top_p: 0.8, num_predict: 3072, num_ctx: 8192 },
   });
+});
+
+test('official OpenAI reasoning protects saved and temporary sampling settings', async ({ page }) => {
+  const state = await setup(page);
+  state.config().models[0] = {
+    ...llm,
+    protocol: 'openai_responses',
+    endpoint: 'https://api.openai.com/v1/responses',
+    model: 'gpt-5.4',
+    parameters: { reasoning: { effort: 'none' }, temperature: 0.4, top_p: 0.8 },
+  };
+  await page.reload();
+  await page.getByRole('button', { name: '调整生成参数' }).click();
+  const temperature = page.getByRole('spinbutton', { name: '温度', exact: true });
+  const topP = page.getByRole('spinbutton', { name: 'Top P', exact: true });
+  const effort = page.getByLabel('思考强度', { exact: true });
+  await temperature.fill('0.3');
+  await topP.fill('0.7');
+  await effort.selectOption('high');
+  await expect(temperature).toBeDisabled();
+  await expect(topP).toBeDisabled();
+  await page.getByRole('button', { name: '关闭参数' }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('启用思考');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().parameters).toEqual({ reasoning_effort: 'high' });
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await effort.selectOption('none');
+  await page.getByRole('button', { name: '调整生成参数' }).click();
+  await expect(temperature).toBeEnabled();
+  await expect(temperature).toHaveValue('0.3');
+  await expect(topP).toHaveValue('0.7');
+  await page.getByRole('button', { name: '关闭参数' }).click();
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('关闭思考');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().parameters).toEqual({
+    reasoning_effort: 'none', temperature: 0.3, top_p: 0.7,
+  });
+  await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  const dialog = page.getByRole('dialog');
+  const modelEffort = dialog.getByLabel('默认思考强度', { exact: true });
+  await dialog.getByRole('textbox', { name: '模型标识', exact: true }).fill('gpt-6.2-astra');
+  await expect(modelEffort.locator('option[value="none"]')).toHaveJSProperty('disabled', true);
+  await expect(modelEffort.locator('option[value="minimal"]')).toHaveJSProperty('disabled', true);
+  await modelEffort.selectOption('high');
+  await expect(dialog.getByRole('spinbutton', { name: '模型温度' })).toBeDisabled();
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.config().models[0].parameters).toEqual({
+    reasoning: { effort: 'high' }, temperature: 0.4, top_p: 0.8,
+  });
+  await navigate(page, '文件对话');
+  await expect(page.getByLabel('思考强度', { exact: true }).locator('option[value="none"]')).toHaveJSProperty('disabled', true);
 });
 
 test('temporary generation parameters are kept separately for each selected model', async ({
@@ -697,11 +986,11 @@ test('temporary generation parameters are kept separately for each selected mode
   });
   await page.reload();
   await page.getByRole('button', { name: '调整生成参数' }).click();
-  await page.getByLabel('思考强度').selectOption('high');
+  await page.getByLabel('思考强度', { exact: true }).selectOption('high');
   await page.getByRole('spinbutton', { name: '温度', exact: true }).fill('0.2');
   await page.getByRole('spinbutton', { name: '输出长度' }).fill('1000');
   await page.getByLabel('对话模型').selectOption('llm2');
-  await expect(page.getByLabel('思考强度')).toHaveValue('');
+  await expect(page.getByLabel('思考强度', { exact: true })).toHaveValue('');
   await expect(page.getByRole('spinbutton', { name: '温度', exact: true })).toHaveValue('');
   await page.getByRole('button', { name: '关闭参数' }).click();
   await page.getByRole('textbox', { name: '向资料库提问' }).fill('使用第二个模型');
@@ -711,7 +1000,7 @@ test('temporary generation parameters are kept separately for each selected mode
   await expect(page.getByRole('button', { name: '发送问题' })).toBeVisible();
   await page.getByLabel('对话模型').selectOption('llm1');
   await page.getByRole('button', { name: '调整生成参数' }).click();
-  await expect(page.getByLabel('思考强度')).toHaveValue('high');
+  await expect(page.getByLabel('思考强度', { exact: true })).toHaveValue('high');
   await expect(page.getByRole('spinbutton', { name: '输出长度' })).toHaveValue('1000');
   await page.getByRole('button', { name: '关闭参数' }).click();
   await page.getByRole('textbox', { name: '向资料库提问' }).fill('返回第一个模型');
@@ -727,10 +1016,12 @@ test('temporary generation parameters are kept separately for each selected mode
 test('saved history reopens after a reload and follow-up questions keep the conversation id', async ({
   page,
 }) => {
-  const state = await setup(page);
+  const state = await setup(page, true, '历史思考内容');
   await page.getByRole('textbox', { name: '向资料库提问' }).fill('需要保留的研究对话');
   await page.getByRole('button', { name: '发送问题' }).click();
   await expect(page.getByRole('button', { name: '复制回答' })).toBeVisible();
+  await page.locator('.message-assistant details.reasoning summary').click();
+  await expect(page.locator('.message-assistant details.reasoning p')).toBeVisible();
   await page.reload();
   if (await page.getByRole('button', { name: '打开导航' }).isVisible())
     await page.getByRole('button', { name: '打开导航' }).click();
@@ -739,6 +1030,8 @@ test('saved history reopens after a reload and follow-up questions keep the conv
     .getByRole('button', { name: '需要保留的研究对话', exact: true })
     .click();
   await expect(page.locator('.message-user')).toContainText('需要保留的研究对话');
+  await expect(page.locator('.message-assistant details.reasoning p')).not.toBeVisible();
+  await expect(page.locator('.message-assistant .markdown')).not.toContainText('历史思考内容');
   await expect(page.getByRole('button', { name: '查看来源 1' })).toBeVisible();
   await page.getByRole('textbox', { name: '向资料库提问' }).fill('继续说明技术细节');
   await page.getByRole('button', { name: '发送问题' }).click();
@@ -1700,12 +1993,23 @@ test('vision settings persist model and per-document limit', async ({ page }) =>
   await navigate(page, '模型与设置');
   await page.getByRole('tab', { name: '索引与监听' }).click();
   await page.getByRole('combobox', { name: '视觉模型', exact: true }).selectOption('llm1');
-  await page.route('**/api/providers/test', (route) => {
-    expect(route.request().postDataJSON()).toEqual({ id: 'llm1', vision: true });
-    return route.fulfill({ json: { ok: true, description: '浅蓝色背景中央有红色矩形。' } });
+  await page.getByLabel('视觉模型测试思考强度', { exact: true }).selectOption('low');
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/providers/test', async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ id: 'llm1', vision: true, parameters: { reasoning_effort: 'low' } });
+    await pending;
+    return route.fulfill({ json: { ok: true, description: '浅蓝色背景中央有红色矩形。', reasoning: '检查图片颜色和形状。' } });
   });
   await page.getByRole('button', { name: '测试视觉模型', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '正在思考' })).toBeVisible();
+  release();
   await expect(page.getByText('浅蓝色背景中央有红色矩形。', { exact: true })).toBeVisible();
+  const reasoning = page.locator('details.reasoning');
+  await expect(reasoning.locator('p')).not.toBeVisible();
+  await reasoning.locator('summary').click();
+  await expect(reasoning.locator('p')).toHaveText('检查图片颜色和形状。');
+  await expect(page.getByRole('region', { name: '视觉模型测试结果' })).not.toContainText('检查图片');
   await page.getByRole('spinbutton', { name: /每份文档分析数量上限/ }).fill('12');
   await page.getByRole('button', { name: '保存设置', exact: true }).click();
   await expect.poll(() => state.config().indexing.vision).toEqual({ model_id: 'llm1', max_images: 12 });

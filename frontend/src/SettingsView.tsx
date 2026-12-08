@@ -23,6 +23,7 @@ import RecoveryPanel from './RecoveryPanel';
 import type { Notify } from './App';
 import { Button, Field, IconButton, Modal, PageHeader, Switch, TextInput } from './ui';
 import ModelEditor, { kindLabels, newModel, protocolOptions } from './ModelEditor';
+import { configuredEffort, ReasoningDetails, ReasoningEffortSelect, reasoningOverride } from './Reasoning';
 const kindMeta = {
   llm: { icon: Sparkles, description: '理解你的问题，结合检索内容生成回答。' },
   embedding: { icon: Layers3, description: '将文档和问题转换为向量，用于语义检索。' },
@@ -43,8 +44,13 @@ export default function SettingsView({
   const [deleting, setDeleting] = useState<ModelConfig | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<string[]>([]);
+  const [testEfforts, setTestEfforts] = useState<Record<string, string>>({});
+  const [testResults, setTestResults] = useState<Record<string, { content?: string; reasoning?: string }>>({});
   const [visionTesting, setVisionTesting] = useState(false);
+  const [visionEffort, setVisionEffort] = useState('');
   const [visionResult, setVisionResult] = useState('');
+  const [visionReasoning, setVisionReasoning] = useState('');
+  const visionModel = draft.models.find((model) => model.id === draft.indexing.vision?.model_id);
   const [rebuilding, setRebuilding] = useState(false);
   const [error, setError] = useState('');
   const [confirmRebuild, setConfirmRebuild] = useState(false);
@@ -87,6 +93,23 @@ export default function SettingsView({
       setSaving(false);
     }
   }
+  function clearModelTest(id: string) {
+    setTestResults((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    setTestEfforts((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    if (draft.indexing.vision?.model_id === id) {
+      setVisionResult('');
+      setVisionReasoning('');
+      setVisionEffort('');
+    }
+  }
   async function saveModel(model: ModelConfig) {
     const models = draft.models.some((item) => item.id === model.id)
       ? draft.models.map((item) => (item.id === model.id ? model : item))
@@ -98,6 +121,7 @@ export default function SettingsView({
     if (model.kind === 'reranker' && !next.rag.reranker_model_id)
       next.rag = { ...next.rag, reranker_model_id: model.id };
     await save(next, true);
+    clearModelTest(model.id);
     setEditing(null);
     notify('模型配置已保存');
   }
@@ -125,6 +149,7 @@ export default function SettingsView({
     };
     try {
       await save(next, true);
+      clearModelTest(id);
       setDeleting(null);
       notify('模型已删除');
     } catch {
@@ -133,8 +158,18 @@ export default function SettingsView({
   }
   async function testModel(id: string) {
     setTesting((ids) => [...ids, id]);
+    setTestResults((results) => ({ ...results, [id]: {} }));
+    const model = draft.models.find((item) => item.id === id);
+    const effort = testEfforts[id] || '';
+    const parameters = model?.kind === 'llm' ? reasoningOverride(model, effort) : {};
     try {
-      const result = await post<{ ok: boolean; message: string }>('/providers/test', { id });
+      const result = await post<{
+        ok: boolean;
+        message: string;
+        details?: { details?: { content?: string; reasoning?: string } };
+      }>('/providers/test', { id, ...(effort && model?.kind === 'llm' ? { parameters } : {}) });
+      if (result.ok && result.details?.details)
+        setTestResults((results) => ({ ...results, [id]: result.details!.details! }));
       notify(
         result.message || (result.ok ? '连接测试成功' : '连接测试失败'),
         result.ok ? 'success' : 'error',
@@ -150,9 +185,15 @@ export default function SettingsView({
     if (!id || visionTesting) return;
     setVisionTesting(true);
     setVisionResult('');
+    setVisionReasoning('');
     try {
-      const result = await post<{ ok: boolean; description: string }>('/providers/test', { id, vision: true });
+      const parameters = reasoningOverride(visionModel, visionEffort);
+      const result = await post<{ ok: boolean; description: string; reasoning?: string }>(
+        '/providers/test',
+        { id, vision: true, ...(visionEffort ? { parameters } : {}) },
+      );
       setVisionResult(result.description);
+      setVisionReasoning(result.reasoning || '');
       notify('视觉模型连接成功');
     } catch (error) {
       notify(errorText(error), 'error');
@@ -278,6 +319,18 @@ export default function SettingsView({
                           <p className="model-endpoint" title={model.endpoint}>
                             {model.endpoint}
                           </p>
+                          {kind === 'llm' && (
+                            <label className="test-effort">
+                              <span>测试思考强度</span>
+                              <ReasoningEffortSelect
+                                model={model}
+                                value={testEfforts[model.id] || ''}
+                                onChange={(value) => setTestEfforts((current) => ({ ...current, [model.id]: value }))}
+                                ariaLabel={`测试思考强度 ${model.name}`}
+                                disabled={testing.includes(model.id)}
+                              />
+                            </label>
+                          )}
                           <div className="model-card-bottom">
                             <button
                               className="text-button"
@@ -288,23 +341,41 @@ export default function SettingsView({
                                 size={13}
                                 className={testing.includes(model.id) ? 'pulse' : ''}
                               />
-                              {testing.includes(model.id) ? '正在测试…' : '测试连接'}
+                              {testing.includes(model.id) ? (
+                                <span role="status">
+                                  {kind === 'llm' && (testEfforts[model.id] || configuredEffort(model)) !== 'none'
+                                    ? '正在思考'
+                                    : '正在测试…'}
+                                </span>
+                              ) : '测试连接'}
                             </button>
                             <div>
                               <IconButton
                                 label={`编辑模型 ${model.name}`}
+                                disabled={testing.includes(model.id) || (visionTesting && visionModel?.id === model.id)}
                                 onClick={() => setEditing(model)}
                               >
                                 <Edit3 size={15} />
                               </IconButton>
                               <IconButton
                                 label={`删除模型 ${model.name}`}
+                                disabled={testing.includes(model.id) || (visionTesting && visionModel?.id === model.id)}
                                 onClick={() => setDeleting(model)}
                               >
                                 <Trash2 size={15} />
                               </IconButton>
                             </div>
                           </div>
+                          {kind === 'llm' && testResults[model.id] && (
+                            <>
+                              <ReasoningDetails content={testResults[model.id].reasoning || ''} />
+                              {testResults[model.id].content && (
+                                <div className="model-test-answer" role="region" aria-label="模型测试回答">
+                                  {testResults[model.id].content}
+                                </div>
+                              )}
+                            </>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -562,7 +633,7 @@ export default function SettingsView({
                     aria-label="视觉模型"
                     value={draft.indexing.vision?.model_id ?? ''}
                     disabled={visionTesting}
-                    onChange={(e) => { setVisionResult(''); indexing('vision', { max_images: draft.indexing.vision?.max_images ?? 20, model_id: e.target.value || null }); }}
+                    onChange={(e) => { setVisionResult(''); setVisionReasoning(''); setVisionEffort(''); indexing('vision', { max_images: draft.indexing.vision?.max_images ?? 20, model_id: e.target.value || null }); }}
                   >
                     <option value="">关闭视觉分析</option>
                     {draft.models.filter((model) => model.kind === 'llm' && (['openai_chat', 'openai_responses', 'anthropic', 'ollama'].includes(model.protocol) || (model.protocol === 'custom' && JSON.stringify(model.request_template).includes('"{{messages}}"')))).map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
@@ -584,10 +655,27 @@ export default function SettingsView({
                   <strong>视觉模型测试</strong>
                   <p>使用内置测试图片确认模型能接收图片并生成描述，不会发送资料库中的文件。</p>
                 </div>
-                <Button variant="secondary" disabled={!draft.indexing.vision?.model_id || visionTesting || saving} onClick={testVision}>
-                  {visionTesting ? '正在测试…' : '测试视觉模型'}
-                </Button>
+                <div className="vision-test-actions">
+                  <label className="test-effort">
+                    <span>思考强度</span>
+                    <ReasoningEffortSelect
+                      model={visionModel}
+                      value={visionEffort}
+                      onChange={setVisionEffort}
+                      ariaLabel="视觉模型测试思考强度"
+                      disabled={!visionModel || visionTesting}
+                    />
+                  </label>
+                  <Button variant="secondary" disabled={!draft.indexing.vision?.model_id || visionTesting || saving} onClick={testVision}>
+                    {visionTesting ? (
+                      <span role="status">
+                        {(visionEffort || configuredEffort(visionModel)) === 'none' ? '正在测试…' : '正在思考'}
+                      </span>
+                    ) : '测试视觉模型'}
+                  </Button>
+                </div>
               </div>
+              <ReasoningDetails content={visionReasoning} />
               {visionResult && <div className="vision-test-result" role="region" aria-label="视觉模型测试结果" aria-live="polite" tabIndex={0}>{visionResult}</div>}
               <p>启用后，图片将发送到所选模型的接口。使用本地视觉模型可在服务器本地分析。PDF 需要安装 Poppler；保存后重新检查资料库。</p>
             </section>
