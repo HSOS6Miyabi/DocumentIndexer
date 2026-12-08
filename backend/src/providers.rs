@@ -1055,33 +1055,32 @@ fn text_events(value: &Value, reasoning: bool, out: &mut Vec<ProviderEvent>) {
         });
     } else if let Some(items) = value.as_array() {
         for item in items {
-            if item.is_string() {
-                text_events(item, reasoning, out);
-                continue;
-            }
-            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(kind, "reasoning.encrypted" | "redacted_thinking") {
-                continue;
-            }
-            let is_reasoning = reasoning
-                || matches!(
-                    kind,
-                    "reasoning"
-                        | "thinking"
-                        | "reasoning_content"
-                        | "reasoning_text"
-                        | "reasoning_summary_text"
-                        | "summary_text"
-                        | "reasoning.text"
-                        | "reasoning.summary"
-                );
-            if let Some(text) = item
-                .get("text")
-                .or_else(|| item.get("content"))
-                .or_else(|| item.get("summary"))
-                .or_else(|| item.get("thinking"))
-            {
+            text_events(item, reasoning, out);
+        }
+    } else if let Some(item) = value.as_object() {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "reasoning.encrypted" | "redacted_thinking") {
+            return;
+        }
+        let is_reasoning = reasoning
+            || matches!(
+                kind,
+                "reasoning"
+                    | "thinking"
+                    | "reasoning_content"
+                    | "reasoning_text"
+                    | "reasoning_summary_text"
+                    | "summary_text"
+                    | "reasoning.text"
+                    | "reasoning.summary"
+            );
+        for key in ["text", "content", "summary", "thinking", "refusal"] {
+            if let Some(text) = item.get(key) {
+                let before = out.len();
                 text_events(text, is_reasoning, out);
+                if out.len() > before {
+                    break;
+                }
             }
         }
     }
@@ -1101,10 +1100,18 @@ fn chat_message_events(message: &Value, out: &mut Vec<ProviderEvent>) {
             break;
         }
     }
+    let before = out.len();
     text_events(&message["content"], false, out);
+    if !out[before..]
+        .iter()
+        .any(|event| matches!(event, ProviderEvent::Text(_)))
+    {
+        text_events(&message["refusal"], false, out);
+    }
 }
 
 fn responses_events(value: &Value, out: &mut Vec<ProviderEvent>) {
+    let before = out.len();
     if let Some(items) = value.get("output").and_then(Value::as_array) {
         for item in items {
             match item.get("type").and_then(Value::as_str) {
@@ -1119,33 +1126,53 @@ fn responses_events(value: &Value, out: &mut Vec<ProviderEvent>) {
                 _ => {}
             }
         }
-    } else {
+    }
+    if !out[before..]
+        .iter()
+        .any(|event| matches!(event, ProviderEvent::Text(_)))
+    {
         text_events(&value["output_text"], false, out);
     }
 }
 
-// Some compatible providers encode reasoning with literal tags in content deltas.
-// Keep a possible tag suffix between chunks, including when the stream splits a tag.
-#[derive(Default)]
+#[derive(Clone, Copy)]
+enum MarkdownCode {
+    Span(usize),
+    Fence(u8, usize),
+}
+
+// Some providers delimit reasoning inside content. Recognize complete tags
+// across chunks, while preserving literal tags in Markdown code and escaped text.
 struct InlineReasoning {
     pending: String,
-    inside: bool,
+    tags: Vec<usize>,
+    code: Option<MarkdownCode>,
+    line_indent: Option<u8>,
+    escaped: bool,
+}
+
+impl Default for InlineReasoning {
+    fn default() -> Self {
+        Self {
+            pending: String::new(),
+            tags: Vec::new(),
+            code: None,
+            line_indent: Some(0),
+            escaped: false,
+        }
+    }
 }
 
 impl InlineReasoning {
-    const TAGS: [(&'static str, bool); 4] = [
-        ("<think>", true),
-        ("</think>", false),
-        ("<thinking>", true),
-        ("</thinking>", false),
-    ];
+    const TAGS: [(&'static str, &'static str); 2] =
+        [("<think>", "</think>"), ("<thinking>", "</thinking>")];
 
     fn emit(&self, text: &str, out: &mut Vec<ProviderEvent>) {
         if !text.is_empty() {
-            out.push(if self.inside {
-                ProviderEvent::Reasoning(text.to_owned())
-            } else {
+            out.push(if self.tags.is_empty() {
                 ProviderEvent::Text(text.to_owned())
+            } else {
+                ProviderEvent::Reasoning(text.to_owned())
             });
         }
     }
@@ -1156,62 +1183,177 @@ impl InlineReasoning {
             return;
         };
         self.pending.push_str(&text);
-        loop {
-            let next = Self::TAGS
-                .iter()
-                .filter_map(|(tag, opening)| {
-                    self.pending
-                        .find(*tag)
-                        .map(|pos| (pos, tag.len(), *opening))
-                })
-                .min_by_key(|(pos, _, _)| *pos);
-            if let Some((pos, len, opening)) = next {
-                self.emit(&self.pending[..pos], out);
-                self.pending.drain(..pos + len);
-                self.inside = opening;
-                continue;
+        self.consume(false, out);
+    }
+
+    fn consume(&mut self, final_chunk: bool, out: &mut Vec<ProviderEvent>) {
+        let text = std::mem::take(&mut self.pending);
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            if byte == b'<' && self.code.is_none() && !self.escaped {
+                let tail = &text[pos..];
+                let mut matched = None;
+                let mut partial = false;
+                for (index, (open, close)) in Self::TAGS.iter().enumerate() {
+                    for (tag, opening) in [(*open, true), (*close, false)] {
+                        if tail.starts_with(tag) {
+                            if opening || self.tags.last() == Some(&index) {
+                                matched = Some((index, opening, tag.len()));
+                            }
+                        } else if !final_chunk && tag.starts_with(tail) {
+                            partial = true;
+                        }
+                    }
+                }
+                if let Some((index, opening, len)) = matched {
+                    self.emit(&text[start..pos], out);
+                    if opening {
+                        self.tags.push(index);
+                    } else {
+                        self.tags.pop();
+                    }
+                    pos += len;
+                    start = pos;
+                    continue;
+                }
+                if partial {
+                    break;
+                }
             }
-            let keep = Self::TAGS
-                .iter()
-                .flat_map(|(tag, _)| (1..tag.len()).map(move |len| &tag[..len]))
-                .filter(|prefix| self.pending.ends_with(*prefix))
-                .map(str::len)
-                .max()
-                .unwrap_or(0);
-            let end = self.pending.len() - keep;
-            self.emit(&self.pending[..end], out);
-            self.pending.drain(..end);
-            break;
+            if self.tags.is_empty() {
+                if matches!(byte, b'\x60' | b'~')
+                    && !self.escaped
+                    && (byte == b'\x60' || self.line_indent.is_some())
+                {
+                    let count = bytes[pos..].iter().take_while(|&&c| c == byte).count();
+                    let end = pos + count;
+                    if end == bytes.len() && !final_chunk {
+                        break;
+                    }
+                    match self.code {
+                        None if self.line_indent.is_some() && count >= 3 => {
+                            self.code = Some(MarkdownCode::Fence(byte, count));
+                        }
+                        None if byte == b'\x60' => {
+                            self.code = Some(MarkdownCode::Span(count));
+                        }
+                        Some(MarkdownCode::Span(n)) if byte == b'\x60' && count == n => {
+                            self.code = None;
+                        }
+                        Some(MarkdownCode::Fence(marker, n))
+                            if self.line_indent.is_some() && marker == byte && count >= n =>
+                        {
+                            let rest = &bytes[end..];
+                            let spaces = rest
+                                .iter()
+                                .take_while(|&&c| matches!(c, b' ' | b'\t'))
+                                .count();
+                            if spaces == rest.len() && !final_chunk {
+                                break;
+                            }
+                            if spaces == rest.len() || matches!(rest[spaces], b'\n' | b'\r') {
+                                self.code = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.line_indent = None;
+                    self.escaped = false;
+                    pos = end;
+                    continue;
+                }
+                self.line_indent = match byte {
+                    b'\n' | b'\r' => Some(0),
+                    b' ' => self.line_indent.filter(|&n| n < 3).map(|n| n + 1),
+                    _ => None,
+                };
+                self.escaped = self.code.is_none() && byte == b'\\' && !self.escaped;
+            }
+            pos += 1;
         }
+        self.emit(&text[start..pos], out);
+        self.pending.push_str(&text[pos..]);
     }
 
     fn finish(&mut self, out: &mut Vec<ProviderEvent>) {
-        // Any unfinished reasoning block remains reasoning, including on interruption.
-        self.emit(&self.pending, out);
-        self.pending.clear();
+        // An unfinished reasoning block remains reasoning on interruption.
+        self.consume(true, out);
+    }
+}
+
+#[derive(Default)]
+struct OutputParts {
+    content: String,
+    reasoning: String,
+}
+
+impl OutputParts {
+    fn append(&mut self, event: &ProviderEvent) {
+        match event {
+            ProviderEvent::Text(text) => self.content.push_str(text),
+            ProviderEvent::Reasoning(text) => self.reasoning.push_str(text),
+        }
+    }
+
+    fn separated(events: Vec<ProviderEvent>) -> Self {
+        let mut parser = InlineReasoning::default();
+        let mut parts = Self::default();
+        let mut decoded = Vec::new();
+        for event in events {
+            parser.push(event, &mut decoded);
+        }
+        parser.finish(&mut decoded);
+        for event in decoded {
+            parts.append(&event);
+        }
+        parts
     }
 }
 
 #[derive(Default)]
 struct GenerationState {
     inline: InlineReasoning,
-    received_text: bool,
-    received_reasoning: bool,
+    received: OutputParts,
 }
 
 impl GenerationState {
     async fn emit(&mut self, tx: &mpsc::Sender<ProviderEvent>, events: Vec<ProviderEvent>) -> bool {
         for event in events {
-            match &event {
-                ProviderEvent::Text(text) => self.received_text |= !text.trim().is_empty(),
-                ProviderEvent::Reasoning(text) => self.received_reasoning |= !text.is_empty(),
-            }
+            self.received.append(&event);
             if tx.send(event).await.is_err() {
                 return true;
             }
         }
         false
     }
+}
+
+fn append_snapshot_part(
+    final_part: &str,
+    received: &str,
+    reasoning: bool,
+    out: &mut Vec<ProviderEvent>,
+) -> bool {
+    if received.starts_with(final_part) {
+        return true;
+    }
+    let Some(tail) = final_part
+        .strip_prefix(received)
+        .or_else(|| received.trim().is_empty().then_some(final_part))
+    else {
+        return false;
+    };
+    if !tail.is_empty() {
+        out.push(if reasoning {
+            ProviderEvent::Reasoning(tail.to_owned())
+        } else {
+            ProviderEvent::Text(tail.to_owned())
+        });
+    }
+    true
 }
 
 #[derive(Default)]
@@ -1229,36 +1371,61 @@ impl DecodedEvents {
         generation: &mut GenerationState,
     ) -> Result<bool> {
         let mut events = Vec::new();
+        let mut error = self.error;
         if self.snapshot {
-            // A Responses completion may include the full output. Use it only for
-            // channels that have not already delivered incremental content.
+            // Decode a terminal snapshot independently of any unfinished inline
+            // tag in the stream, then append only the missing suffix of each part.
+            let final_output = OutputParts::separated(self.events);
             generation.inline.finish(&mut events);
+            events.retain(|event| match event {
+                ProviderEvent::Text(_) => {
+                    final_output.content.is_empty()
+                        || !final_output.content.starts_with(&generation.received.content)
+                }
+                ProviderEvent::Reasoning(_) => {
+                    final_output.reasoning.is_empty()
+                        || !final_output.reasoning.starts_with(&generation.received.reasoning)
+                }
+            });
             if generation.emit(tx, std::mem::take(&mut events)).await {
                 return Ok(true);
             }
-        }
-        for event in self.events {
-            if self.snapshot
-                && match &event {
-                    ProviderEvent::Text(_) => generation.received_text,
-                    ProviderEvent::Reasoning(_) => generation.received_reasoning,
-                }
+            // A reasoning summary may differ from a streamed reasoning trace.
+            // Preserve the already delivered trace in that case.
+            append_snapshot_part(
+                &final_output.reasoning,
+                &generation.received.reasoning,
+                true,
+                &mut events,
+            );
+            if !append_snapshot_part(
+                &final_output.content,
+                &generation.received.content,
+                false,
+                &mut events,
+            ) && error.is_none()
             {
-                continue;
+                error = Some("模型服务的最终回答与流式回答不一致");
             }
-            generation.inline.push(event, &mut events);
-        }
-        if self.done || self.error.is_some() {
-            generation.inline.finish(&mut events);
+        } else {
+            for event in self.events {
+                generation.inline.push(event, &mut events);
+            }
+            if self.done || error.is_some() {
+                generation.inline.finish(&mut events);
+            }
         }
         if generation.emit(tx, events).await {
             return Ok(true);
         }
-        if let Some(error) = self.error {
+        if let Some(error) = error {
             bail!(error);
         }
         if self.done {
-            ensure!(generation.received_text, "模型服务返回了空回答");
+            ensure!(
+                !generation.received.content.trim().is_empty(),
+                "模型服务返回了空回答"
+            );
         }
         Ok(self.done)
     }
@@ -1294,7 +1461,7 @@ fn nonstream_events(model: &ModelConfig, value: &Value) -> Result<DecodedEvents>
         "openai_responses" => {
             if matches!(
                 value.get("status").and_then(Value::as_str),
-                Some("failed" | "incomplete" | "cancelled")
+                Some("failed" | "incomplete" | "cancelled" | "queued" | "in_progress")
             ) {
                 error = Some("模型服务未完成回答");
             }
@@ -2261,6 +2428,141 @@ mod tests {
         parser.push(ProviderEvent::Text("<think>未完成".into()), &mut events);
         parser.finish(&mut events);
         assert_eq!(events, vec![ProviderEvent::Reasoning("未完成".into())]);
+    }
+
+    #[test]
+    fn inline_reasoning_preserves_code_and_matches_nested_tags() {
+        let input = "<think>甲<thinking>乙</think>丙</thinking>丁</think>正文 \x60<think>示例</think>\x60\n\x60\x60\x60xml\n<thinking>代码</thinking>\n\x60\x60\x60\n~~~xml\n<think>代码</think>\n~~~\n\\<think>转义</think>";
+        let expected = "正文 \x60<think>示例</think>\x60\n\x60\x60\x60xml\n<thinking>代码</thinking>\n\x60\x60\x60\n~~~xml\n<think>代码</think>\n~~~\n\\<think>转义</think>";
+        for split in input
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain([input.len()])
+        {
+            let parts = OutputParts::separated(vec![
+                ProviderEvent::Text(input[..split].into()),
+                ProviderEvent::Text(input[split..].into()),
+            ]);
+            assert_eq!(parts.content, expected, "split at {split}");
+            assert_eq!(parts.reasoning, "甲乙</think>丙丁", "split at {split}");
+        }
+        let parts = OutputParts::separated(
+            input
+                .chars()
+                .map(|ch| ProviderEvent::Text(ch.to_string()))
+                .collect(),
+        );
+        assert_eq!(parts.content, expected);
+        assert_eq!(parts.reasoning, "甲乙</think>丙丁");
+    }
+
+    #[test]
+    fn json_reasoning_objects_and_refusals_are_decoded() {
+        let mut events = Vec::new();
+        chat_message_events(
+            &json!({"reasoning":{"type":"reasoning","text":"思考"},"content":null,"refusal":"无法回答"}),
+            &mut events,
+        );
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::Reasoning("思考".into()),
+                ProviderEvent::Text("无法回答".into())
+            ]
+        );
+        events.clear();
+        responses_events(
+            &json!({"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"摘要"}]},{"type":"message","content":[{"type":"refusal","refusal":"无法回答"}]}]}),
+            &mut events,
+        );
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::Reasoning("摘要".into()),
+                ProviderEvent::Text("无法回答".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_snapshot_recovers_missing_suffixes_and_unclosed_tags() {
+        let cases = [
+            (
+                vec![
+                    ProviderEvent::Reasoning("思".into()),
+                    ProviderEvent::Text("正".into()),
+                ],
+                vec![
+                    ProviderEvent::Reasoning("思考摘要".into()),
+                    ProviderEvent::Text("正式回答".into()),
+                ],
+            ),
+            (
+                vec![ProviderEvent::Text("<think>思考".into())],
+                vec![ProviderEvent::Text("<think>思考摘要</think>正式回答".into())],
+            ),
+            (
+                vec![ProviderEvent::Text("<thi".into())],
+                vec![ProviderEvent::Text("<think>思考摘要</think>正式回答".into())],
+            ),
+        ];
+        for (deltas, snapshot) in cases {
+            let (tx, mut rx) = mpsc::channel(16);
+            let mut generation = GenerationState::default();
+            DecodedEvents {
+                events: deltas,
+                ..Default::default()
+            }
+            .send(&tx, &mut generation)
+            .await
+            .unwrap();
+            assert!(
+                DecodedEvents {
+                    events: snapshot,
+                    done: true,
+                    snapshot: true,
+                    ..Default::default()
+                }
+                .send(&tx, &mut generation)
+                .await
+                .unwrap()
+            );
+            drop(tx);
+            let mut parts = OutputParts::default();
+            while let Some(event) = rx.recv().await {
+                parts.append(&event);
+            }
+            assert_eq!(parts.content, "正式回答");
+            assert_eq!(parts.reasoning, "思考摘要");
+        }
+    }
+
+    #[tokio::test]
+    async fn conflicting_responses_snapshot_preserves_streamed_answer_and_reports_error() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut generation = GenerationState::default();
+        DecodedEvents {
+            events: vec![ProviderEvent::Text("已发送正文".into())],
+            ..Default::default()
+        }
+        .send(&tx, &mut generation)
+        .await
+        .unwrap();
+        let result = DecodedEvents {
+            events: vec![ProviderEvent::Text("另一段正文".into())],
+            done: true,
+            snapshot: true,
+            ..Default::default()
+        }
+        .send(&tx, &mut generation)
+        .await;
+        assert!(result.unwrap_err().to_string().contains("不一致"));
+        drop(tx);
+        assert_eq!(
+            rx.recv().await,
+            Some(ProviderEvent::Text("已发送正文".into()))
+        );
+        assert_eq!(rx.recv().await, None);
     }
 
     #[test]
