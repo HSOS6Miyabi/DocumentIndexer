@@ -1063,12 +1063,18 @@ fn text_events(value: &Value, reasoning: bool, out: &mut Vec<ProviderEvent>) {
             if matches!(kind, "reasoning.encrypted" | "redacted_thinking") {
                 continue;
             }
-            let is_reasoning = reasoning || matches!(
-                kind,
-                "reasoning" | "thinking" | "reasoning_content" | "reasoning_text"
-                    | "reasoning_summary_text" | "summary_text" | "reasoning.text"
-                    | "reasoning.summary"
-            );
+            let is_reasoning = reasoning
+                || matches!(
+                    kind,
+                    "reasoning"
+                        | "thinking"
+                        | "reasoning_content"
+                        | "reasoning_text"
+                        | "reasoning_summary_text"
+                        | "summary_text"
+                        | "reasoning.text"
+                        | "reasoning.summary"
+                );
             if let Some(text) = item
                 .get("text")
                 .or_else(|| item.get("content"))
@@ -1083,7 +1089,12 @@ fn text_events(value: &Value, reasoning: bool, out: &mut Vec<ProviderEvent>) {
 
 fn chat_message_events(message: &Value, out: &mut Vec<ProviderEvent>) {
     // Compatible services may provide several aliases for the same reasoning.
-    for key in ["reasoning_content", "reasoning", "thinking", "reasoning_details"] {
+    for key in [
+        "reasoning_content",
+        "reasoning",
+        "thinking",
+        "reasoning_details",
+    ] {
         let before = out.len();
         text_events(&message[key], true, out);
         if out.len() > before {
@@ -1149,7 +1160,9 @@ impl InlineReasoning {
             let next = Self::TAGS
                 .iter()
                 .filter_map(|(tag, opening)| {
-                    self.pending.find(tag).map(|pos| (pos, tag.len(), *opening))
+                    self.pending
+                        .find(*tag)
+                        .map(|pos| (pos, tag.len(), *opening))
                 })
                 .min_by_key(|(pos, _, _)| *pos);
             if let Some((pos, len, opening)) = next {
@@ -1161,7 +1174,7 @@ impl InlineReasoning {
             let keep = Self::TAGS
                 .iter()
                 .flat_map(|(tag, _)| (1..tag.len()).map(move |len| &tag[..len]))
-                .filter(|prefix| self.pending.ends_with(prefix))
+                .filter(|prefix| self.pending.ends_with(*prefix))
                 .map(str::len)
                 .max()
                 .unwrap_or(0);
@@ -2222,7 +2235,11 @@ mod tests {
     #[test]
     fn inline_reasoning_is_separated_across_every_chunk_boundary() {
         let input = "<think>检索资料</think>正文<thinking>再次核对</thinking>结论";
-        for split in input.char_indices().map(|(index, _)| index).chain([input.len()]) {
+        for split in input
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain([input.len()])
+        {
             let mut parser = InlineReasoning::default();
             let mut events = Vec::new();
             parser.push(ProviderEvent::Text(input[..split].into()), &mut events);
@@ -2248,7 +2265,11 @@ mod tests {
 
     #[test]
     fn reasoning_effort_requests_public_responses_summary() {
-        let mut config = model("llm", "openai_responses", "http://localhost/responses".into());
+        let mut config = model(
+            "llm",
+            "openai_responses",
+            "http://localhost/responses".into(),
+        );
         for effort in ["none", "low", "high", "xhigh"] {
             config.parameters = json!({"reasoning_effort": effort});
             let body = chat_parameters(&config, &json!({})).unwrap();
@@ -2272,16 +2293,37 @@ mod tests {
             &json!({"reasoning_content":null,"reasoning":"思考","content":"回答"}),
             &mut events,
         );
-        assert_eq!(events, vec![ProviderEvent::Reasoning("思考".into()), ProviderEvent::Text("回答".into())]);
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::Reasoning("思考".into()),
+                ProviderEvent::Text("回答".into())
+            ]
+        );
         events.clear();
         chat_message_events(
             &json!({"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"},{"type":"reasoning.summary","summary":"摘要"}],"content":"正文"}),
             &mut events,
         );
-        assert_eq!(events, vec![ProviderEvent::Reasoning("摘要".into()), ProviderEvent::Text("正文".into())]);
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::Reasoning("摘要".into()),
+                ProviderEvent::Text("正文".into())
+            ]
+        );
         events.clear();
-        responses_events(&json!({"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"摘要"}],"encrypted_content":"opaque"},{"type":"message","content":[{"type":"output_text","text":"正文"}]}]}), &mut events);
-        assert_eq!(events, vec![ProviderEvent::Reasoning("摘要".into()), ProviderEvent::Text("正文".into())]);
+        responses_events(
+            &json!({"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"摘要"}],"encrypted_content":"opaque"},{"type":"message","content":[{"type":"output_text","text":"正文"}]}]}),
+            &mut events,
+        );
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::Reasoning("摘要".into()),
+                ProviderEvent::Text("正文".into())
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2292,16 +2334,76 @@ mod tests {
             event: String::new(),
             data: json!({"type":"response.output_text.delta","delta":"正文"}).to_string(),
         };
-        assert!(!stream_events("openai_responses", &delta).unwrap().send(&tx, &mut generation).await.unwrap());
+        assert!(
+            !stream_events("openai_responses", &delta)
+                .unwrap()
+                .send(&tx, &mut generation)
+                .await
+                .unwrap()
+        );
         let completed = Frame {
             event: String::new(),
             data: json!({"type":"response.completed","response":{"output":[{"type":"reasoning","summary":[{"text":"摘要"}]},{"type":"message","content":[{"text":"正文"}]}]}}).to_string(),
         };
-        assert!(stream_events("openai_responses", &completed).unwrap().send(&tx, &mut generation).await.unwrap());
+        assert!(
+            stream_events("openai_responses", &completed)
+                .unwrap()
+                .send(&tx, &mut generation)
+                .await
+                .unwrap()
+        );
         drop(tx);
         assert_eq!(rx.recv().await, Some(ProviderEvent::Text("正文".into())));
         assert_eq!(rx.recv().await, Some(ProviderEvent::Reasoning("摘要".into())));
         assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn chat_and_responses_stream_reasoning_separately_over_http() {
+        let router = Router::new()
+            .route("/chat", post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["reasoning_effort"], "xhigh");
+                ([("content-type", "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"nk>核对资料</th\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ink>正式回答\"}}]}\n\ndata: [DONE]\n\n")
+            }))
+            .route("/responses", post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["reasoning"], json!({"effort":"xhigh","summary":"auto"}));
+                ([("content-type", "text/event-stream")],
+                    "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"核对资料\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"正式回答\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
+            }));
+        let (url, server) = serve(router).await;
+        let client = ProviderClient::new().unwrap();
+        for (protocol, endpoint) in [("openai_chat", "chat"), ("openai_responses", "responses")] {
+            let config = model("llm", protocol, format!("{url}/{endpoint}"));
+            let result = client
+                .test_model(&config, &json!({"reasoning_effort":"xhigh"}))
+                .await
+                .unwrap();
+            assert_eq!(result["details"]["reasoning"], "核对资料");
+            assert_eq!(result["details"]["content"], "正式回答");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_is_not_a_completed_answer() {
+        let (url, server) = serve(Router::new().route(
+            "/chat",
+            post(|| async {
+                (
+                    [("content-type", "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"<think>思考未完成\"}}]}\n\ndata: [DONE]\n\n",
+                )
+            }),
+        ))
+        .await;
+        let config = model("llm", "openai_chat", format!("{url}/chat"));
+        let result = ProviderClient::new()
+            .unwrap()
+            .test_model(&config, &json!({}))
+            .await;
+        assert!(result.unwrap_err().to_string().contains("空回答"));
+        server.abort();
     }
 
     #[tokio::test]
