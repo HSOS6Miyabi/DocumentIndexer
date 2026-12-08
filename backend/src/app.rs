@@ -774,21 +774,17 @@ async fn delete_conversation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let deleted = blocking(move || {
-        let active = state.active_chats.lock().unwrap_or_else(|e| e.into_inner());
-        if active.contains(&id) {
-            return Ok(false);
-        }
-        state.conversations.delete(&id)?;
-        Ok(true)
-    })
-    .await?;
-    if !deleted {
-        return Err(ApiError(
+    let guard = crate::chat::reserve_chat(&state, &id).ok_or_else(|| {
+        ApiError(
             StatusCode::CONFLICT,
             "请先停止生成，再删除对话".into(),
-        ));
-    }
+        )
+    })?;
+    blocking(move || {
+        let _guard = guard;
+        state.conversations.delete(&id)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn rename_conversation(

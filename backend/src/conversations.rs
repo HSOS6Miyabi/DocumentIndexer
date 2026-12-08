@@ -58,6 +58,14 @@ impl ConversationStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Conversation>> {
+        self.load(id, -1)
+    }
+
+    pub(crate) fn get_recent(&self, id: &str, limit: usize) -> Result<Option<Conversation>> {
+        self.load(id, i64::try_from(limit)?)
+    }
+
+    fn load(&self, id: &str, limit: i64) -> Result<Option<Conversation>> {
         let connection = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut conversation = connection
             .query_row(
@@ -76,12 +84,13 @@ impl ConversationStore {
             .optional()?;
         if let Some(conversation) = &mut conversation {
             let mut statement = connection
-                .prepare("SELECT body FROM messages WHERE conversation_id=?1 ORDER BY seq")?;
-            for row in statement.query_map([id], |row| row.get::<_, String>(0))? {
+                .prepare("SELECT body FROM messages WHERE conversation_id=?1 ORDER BY seq DESC LIMIT ?2")?;
+            for row in statement.query_map(params![id, limit], |row| row.get::<_, String>(0))? {
                 conversation
                     .messages
                     .push(serde_json::from_str(&row?).context("对话记录格式无效")?);
             }
+            conversation.messages.reverse();
         }
         Ok(conversation)
     }
@@ -204,6 +213,31 @@ mod tests {
             .append_with_directory("existing", &message, None)
             .unwrap();
         assert!(store.get("existing").unwrap().unwrap().directory.is_none());
+    }
+
+    #[test]
+    fn recent_history_is_bounded_and_preserves_chronological_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConversationStore::open(dir.path()).unwrap();
+        let chat = store.create("长期对话").unwrap();
+        for index in 0..30 {
+            store.append(&chat.id, &Message {
+                id: format!("message-{index}"),
+                role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: index.to_string(),
+                reasoning: String::new(),
+                sources: vec![],
+                created_at: chrono::Utc::now().to_rfc3339(),
+                interrupted: false,
+            }).unwrap();
+        }
+        let recent = store.get_recent(&chat.id, 20).unwrap().unwrap();
+        assert_eq!(recent.messages.len(), 20);
+        assert_eq!(recent.messages.first().unwrap().content, "10");
+        assert_eq!(recent.messages.last().unwrap().content, "29");
+        assert_eq!(store.get(&chat.id).unwrap().unwrap().messages.len(), 30);
+        assert!(store.get_recent(&chat.id, 0).unwrap().unwrap().messages.is_empty());
+        assert!(store.get_recent("missing", 20).unwrap().is_none());
     }
 
     #[test]

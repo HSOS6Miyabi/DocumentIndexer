@@ -464,19 +464,19 @@ fn chunk_text_with_budget(
                 end = boundary + 1;
             }
         }
+        ensure!(
+            budget.count < MAX_DOCUMENT_CHUNKS,
+            "单份文档分段数量超过 100000，请增大分段长度或减少重叠长度"
+        );
         let chunk: String = chars[start..end].iter().collect();
+        ensure!(
+            budget.bytes.saturating_add(chunk.len()) <= MAX_CHUNK_BYTES,
+            "单份文档分段文本超过 128 MiB，请减少重叠长度"
+        );
+        budget.count += 1;
+        budget.bytes += chunk.len();
         let trimmed = chunk.trim();
         if !trimmed.is_empty() {
-            ensure!(
-                budget.count < MAX_DOCUMENT_CHUNKS,
-                "单份文档分段数量超过 100000，请增大分段长度或减少重叠长度"
-            );
-            ensure!(
-                budget.bytes.saturating_add(trimmed.len()) <= MAX_CHUNK_BYTES,
-                "单份文档分段文本超过 128 MiB，请减少重叠长度"
-            );
-            budget.count += 1;
-            budget.bytes += trimmed.len();
             chunks.push(trimmed.to_owned());
         }
         if end == chars.len() {
@@ -515,6 +515,12 @@ mod tests {
         };
         assert_eq!(budget.split("汉", 100, 99).unwrap(), vec!["汉"]);
         assert!(budget.split("字", 100, 99).is_err());
+        let mut budget = ChunkBudget {
+            count: MAX_DOCUMENT_CHUNKS - 1,
+            bytes: 0,
+        };
+        assert!(budget.split("   ", 100, 99).unwrap().is_empty());
+        assert!(budget.split("   ", 100, 99).is_err());
     }
 
     #[test]

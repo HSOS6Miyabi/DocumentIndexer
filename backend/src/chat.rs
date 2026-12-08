@@ -38,33 +38,24 @@ fn deserialize_directory<'de, D: serde::Deserializer<'de>>(
 }
 
 type EventSender = mpsc::Sender<std::result::Result<Event, Infallible>>;
-struct ActiveChat {
+const HISTORY_LIMIT: usize = 20;
+
+pub(crate) struct ActiveChat {
     state: Arc<AppState>,
     id: String,
-    finished: bool,
 }
 impl ActiveChat {
-    fn finish(mut self, answer: &Message) -> anyhow::Result<()> {
-        let mut active = self
-            .state
-            .active_chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let result = self.state.conversations.append(&self.id, answer);
-        active.remove(&self.id);
-        self.finished = true;
-        result
+    fn finish(self, answer: &Message) -> anyhow::Result<()> {
+        self.state.conversations.append(&self.id, answer)
     }
 }
 impl Drop for ActiveChat {
     fn drop(&mut self) {
-        if !self.finished {
-            self.state
-                .active_chats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.id);
-        }
+        self.state
+            .active_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -121,7 +112,7 @@ pub async fn chat(
         let conversation = blocking(move || {
             state_for_store
                 .conversations
-                .get(&id)?
+                .get_recent(&id, HISTORY_LIMIT)?
                 .ok_or_else(|| anyhow::anyhow!("对话不存在"))
         })
         .await?;
@@ -209,7 +200,7 @@ pub async fn chat(
                     }];
                     let mut history_budget = config.rag.max_context_chars;
                     let mut history = Vec::new();
-                    for message in conversation.messages.iter().rev().take(20) {
+                    for message in conversation.messages.iter().rev() {
                         if message.content.is_empty() {
                             continue;
                         }
@@ -292,18 +283,23 @@ pub async fn chat(
     ))
 }
 
-fn register_chat(state: &Arc<AppState>, id: &str) -> ApiResult<ActiveChat> {
+pub(crate) fn reserve_chat(state: &Arc<AppState>, id: &str) -> Option<ActiveChat> {
     let mut active = state.active_chats.lock().unwrap_or_else(|e| e.into_inner());
     if !active.insert(id.into()) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "该对话正在生成回答，请先停止当前生成".into(),
-        ));
+        return None;
     }
-    Ok(ActiveChat {
+    Some(ActiveChat {
         state: state.clone(),
         id: id.into(),
-        finished: false,
+    })
+}
+
+fn register_chat(state: &Arc<AppState>, id: &str) -> ApiResult<ActiveChat> {
+    reserve_chat(state, id).ok_or_else(|| {
+        ApiError(
+            StatusCode::CONFLICT,
+            "该对话正在生成回答，请先停止当前生成".into(),
+        )
     })
 }
 

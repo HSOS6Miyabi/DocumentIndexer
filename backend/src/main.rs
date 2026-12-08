@@ -60,8 +60,18 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let mut data_lock = None;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run(&mut data_lock));
+    drop(runtime);
+    drop(data_lock);
+    result
+}
+
+async fn run(data_lock: &mut Option<std::fs::File>) -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -119,6 +129,7 @@ async fn main() -> Result<()> {
             lock.try_lock_exclusive().context(
                 "该数据目录已由另一个 DocumentIndexer 服务使用；MCP 客户端请运行 mcp 子命令",
             )?;
+            *data_lock = Some(lock);
             allowed_host.extend([
                 format!("127.0.0.1:{}", address.port()),
                 format!("localhost:{}", address.port()),
@@ -149,14 +160,14 @@ async fn main() -> Result<()> {
                 open_browser(&url);
             }
             let shutdown_state = state.clone();
-            axum::serve(listener, router(state.clone()))
+            let result = axum::serve(listener, router(state.clone()))
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
                     shutdown_state.shutdown.cancel();
                 })
-                .await?;
+                .await;
             state.shutdown.cancel();
-            drop(lock);
+            result?;
             Ok(())
         }
     }
