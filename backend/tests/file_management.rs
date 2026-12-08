@@ -1424,7 +1424,7 @@ async fn download_tickets_are_not_consumed_by_head_requests() {
         .oneshot(
             Request::builder()
                 .method("HEAD")
-                .uri(&uri)
+                .uri(uri.as_str())
                 .header("host", "localhost")
                 .header("authorization", "Bearer test-token")
                 .body(Body::empty())
@@ -1435,7 +1435,7 @@ async fn download_tickets_are_not_consumed_by_head_requests() {
     assert_eq!(head.status(), 405);
     let get = || {
         Request::builder()
-            .uri(&uri)
+            .uri(uri.as_str())
             .header("host", "localhost")
             .body(Body::empty())
             .unwrap()
