@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { ChevronDown, KeyRound, SlidersHorizontal } from 'lucide-react';
 import type { ModelConfig, ModelKind } from './types';
 import { Button, Field, Modal, Switch, TextInput } from './ui';
+import { configuredEffort, ReasoningEffortSelect } from './Reasoning';
 export const protocolOptions: Record<
   ModelKind,
   { value: string; label: string; endpoint: string }[]
@@ -120,19 +121,7 @@ export default function ModelEditor({
   }
   function effort() {
     try {
-      const params = objectValue(parameters, '模型参数');
-      if (model.protocol === 'openai_responses')
-        return String(objectField(params.reasoning).effort ?? params.reasoning_effort ?? '');
-      if (model.protocol === 'anthropic')
-        return objectField(params.thinking).type === 'disabled'
-          ? 'none'
-          : String(objectField(params.output_config).effort ?? params.reasoning_effort ?? '');
-      if (model.protocol === 'ollama' && params.think != null) {
-        if (params.think === false) return 'none';
-        if (params.think === true) return 'enabled';
-        return String(params.think);
-      }
-      return params.reasoning_effort == null ? '' : String(params.reasoning_effort);
+      return configuredEffort({ ...model, parameters: objectValue(parameters, '模型参数') });
     } catch {
       return '';
     }
@@ -364,21 +353,12 @@ export default function ModelEditor({
               </h3>
               <div className="form-grid">
                 <Field label="思考强度">
-                  <select
-                    aria-label="思考强度"
+                  <ReasoningEffortSelect
+                    model={model}
                     value={effort()}
-                    onChange={(e) => changeEffort(e.target.value)}
-                  >
-                    <option value="">不发送此参数</option>
-                    {model.protocol === 'ollama' && (
-                      <option value="enabled">开启（模型默认强度）</option>
-                    )}
-                    {['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((value) => (
-                      <option key={value} value={value}>
-                        {value}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={changeEffort}
+                    defaultLabel="使用服务端默认值"
+                  />
                 </Field>
                 <Field label="最大输出长度">
                   <TextInput
@@ -414,7 +394,7 @@ export default function ModelEditor({
                 </Field>
               </div>
               <p className="field-hint">
-                参数会按所选协议发送。请使用模型支持的思考强度和输出长度。
+                使用模型支持的思考强度和输出长度。Responses 接口会在设置思考强度后请求思考摘要；可在高级接口配置中调整。
               </p>
             </div>
           )}
