@@ -17,22 +17,25 @@ use std::{
 };
 
 enum Command {
-    Scan(String),
     Event(Vec<PathBuf>),
     Wake,
 }
 
 pub struct MonitorHandle {
     tx: SyncSender<Command>,
+    scans: Arc<Mutex<HashSet<String>>>,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl MonitorHandle {
     pub fn request_scan(&self, root_id: &str) -> Result<()> {
-        match self.tx.try_send(Command::Scan(root_id.into())) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(anyhow!("索引任务队列已满，请稍后重试")),
+        self.scans
+            .lock()
+            .map_err(|_| anyhow!("索引任务队列不可用"))?
+            .insert(root_id.into());
+        match self.tx.try_send(Command::Wake) {
+            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
             Err(TrySendError::Disconnected(_)) => Err(anyhow!("文件监控服务已停止")),
         }
     }
@@ -69,6 +72,8 @@ struct WatchState {
 
 pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Result<MonitorHandle> {
     let (tx, rx) = mpsc::sync_channel::<Command>(512);
+    let scans = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let worker_scans = scans.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
     let event_tx = tx.clone();
@@ -123,7 +128,17 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                         &mut watches,
                     );
                 }
+                let manual = {
+                    let mut scans = worker_scans.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *scans)
+                };
                 let now = Instant::now();
+                if !manual.is_empty() {
+                    watches.next_refresh = now;
+                    for id in manual {
+                        enqueue(&mut pending, &id, None, true, Duration::ZERO);
+                    }
+                }
                 let overflowed = overflow.swap(false, Ordering::AcqRel);
                 if overflowed {
                     if let Some(watcher) = watches.watcher.as_mut() {
@@ -256,6 +271,7 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
         })?;
     Ok(MonitorHandle {
         tx,
+        scans,
         stop,
         thread: Mutex::new(Some(worker)),
     })
@@ -295,7 +311,6 @@ fn handle_command(
     watches: &mut WatchState,
 ) {
     match command {
-        Command::Scan(id) => enqueue(pending, &id, None, true, Duration::ZERO),
         Command::Wake => watches.next_refresh = Instant::now(),
         Command::Event(paths) if settings.indexing.watch_enabled => {
             let delay = Duration::from_millis(settings.indexing.debounce_ms.clamp(50, 10_000));
@@ -369,6 +384,29 @@ mod tests {
     use crate::types::SearchRequest;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn manual_scans_are_coalesced_even_when_file_notifications_fill_the_channel() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Command::Event(vec![]))?;
+        let monitor = MonitorHandle {
+            tx,
+            scans: Arc::new(Mutex::new(HashSet::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: Mutex::new(None),
+        };
+        for _ in 0..10 {
+            monitor.request_scan("first")?;
+            monitor.request_scan("second")?;
+        }
+        assert_eq!(
+            *monitor.scans.lock().unwrap(),
+            HashSet::from(["first".into(), "second".into()])
+        );
+        drop(rx);
+        assert!(monitor.request_scan("first").is_err());
+        Ok(())
+    }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(12);
