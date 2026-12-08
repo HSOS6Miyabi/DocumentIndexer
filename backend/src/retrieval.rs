@@ -33,16 +33,23 @@ pub async fn search(state: Arc<AppState>, mut request: SearchRequest) -> Result<
     let config = state.config.get();
     let candidate_k = config.rag.candidate_k.max(request.top_k).min(500);
     let mut warnings = vec![];
-    let keyword_future = async {
-        if request.mode == "vector" {
-            return Ok(Vec::new());
-        }
+    let hybrid = request.mode == "hybrid";
+    let vector_weight = config.rag.vector_weight;
+    let keyword_only = hybrid && vector_weight == 0.0;
+    let vector_only = hybrid && vector_weight == 1.0;
+    let keyword_search = || async {
         let engine = state.engine.clone();
         let request = request.clone();
         tokio::task::spawn_blocking(move || engine.keyword_search(&request, candidate_k)).await?
     };
+    let keyword_future = async {
+        if request.mode == "vector" || vector_only {
+            return Ok(Vec::new());
+        }
+        keyword_search().await
+    };
     let vector_future = async {
-        if request.mode == "keyword" {
+        if request.mode == "keyword" || keyword_only {
             return Ok(Vec::new());
         }
         let id = request
@@ -76,19 +83,22 @@ pub async fn search(state: Arc<AppState>, mut request: SearchRequest) -> Result<
         .await?
     };
     let (lexical, vector) = tokio::join!(keyword_future, vector_future);
-    let lexical = lexical?;
-    let vector = match vector {
-        Ok(results) => results,
-        Err(error) if request.mode == "hybrid" => {
+    let mut lexical = lexical?;
+    let (vector, fusion_weight) = match vector {
+        Ok(results) => (results, vector_weight),
+        Err(error) if hybrid => {
+            if vector_only {
+                lexical = keyword_search().await?;
+            }
             warnings.push(format!("向量检索暂不可用，本次已使用全文检索：{error}"));
-            vec![]
+            (vec![], 0.0)
         }
         Err(error) => return Err(error),
     };
     let mut hits = match request.mode.as_str() {
         "keyword" => lexical,
         "vector" => vector,
-        _ => fuse(lexical, vector, config.rag.vector_weight, config.rag.rrf_k),
+        _ => fuse(lexical, vector, fusion_weight, config.rag.rrf_k),
     };
     hits.truncate(candidate_k);
     if request.rerank && !hits.is_empty() {
@@ -154,11 +164,16 @@ pub async fn search(state: Arc<AppState>, mut request: SearchRequest) -> Result<
 }
 
 pub fn fuse(
-    lexical: Vec<SearchHit>,
-    vector: Vec<SearchHit>,
+    mut lexical: Vec<SearchHit>,
+    mut vector: Vec<SearchHit>,
     vector_weight: f32,
     k: f32,
 ) -> Vec<SearchHit> {
+    if vector_weight == 0.0 {
+        vector.clear();
+    } else if vector_weight == 1.0 {
+        lexical.clear();
+    }
     let mut by_id: HashMap<String, SearchHit> = HashMap::new();
     let lexical_weight = if vector.is_empty() {
         1.0
@@ -206,6 +221,20 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn zero_weight_retrievers_do_not_contribute_candidates() {
+        let lexical = vec![hit("lexical", 3.0)];
+        let vector = vec![hit("vector", 0.9)];
+        let keyword = fuse(lexical.clone(), vector.clone(), 0.0, 60.0);
+        assert_eq!(keyword.len(), 1);
+        assert_eq!(keyword[0].chunk_id, "lexical");
+        let semantic = fuse(lexical.clone(), vector.clone(), 1.0, 60.0);
+        assert_eq!(semantic.len(), 1);
+        assert_eq!(semantic[0].chunk_id, "vector");
+        assert!(fuse(vec![], vector, 0.0, 60.0).is_empty());
+        assert!(fuse(lexical, vec![], 1.0, 60.0).is_empty());
+    }
+
     #[test]
     fn reciprocal_rank_fusion_combines_overlap_without_comparing_score_scales() {
         let hits = fuse(

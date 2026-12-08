@@ -324,6 +324,21 @@ async fn invalid_paths_collisions_and_root_protection() {
     }
     assert_eq!(fs::read_to_string(&outside).unwrap(), "protected");
     let source = app.directory.path().join("source");
+    for path in ["%2Foutside.md", "%2Fnew.md", "%2F%2Fnew.md"] {
+        let (status, _) = app
+            .request(
+                "PUT",
+                &app.source,
+                &format!("file?path={path}"),
+                Body::from("upload"),
+                false,
+            )
+            .await;
+        assert_eq!(status, 400);
+    }
+    assert!(!source.join("outside.md").exists());
+    assert!(!source.join("new.md").exists());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "protected");
     fs::create_dir(source.join("folder")).unwrap();
     fs::create_dir(source.join("folder/child")).unwrap();
     let report = app.operation(&app.source, json!({"action":"transfer","paths":["folder"],"destination_root":app.source,"directory":"folder/child","move_files":false})).await;
@@ -361,6 +376,20 @@ async fn invalid_paths_collisions_and_root_protection() {
             )
             .await;
         assert_eq!(status, 400);
+        let (status, _) = app
+            .json(
+                "GET",
+                &app.source,
+                "properties?path=%2Flink.md",
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, 400);
+        let report = app
+            .operation(&app.source, json!({"action":"delete","paths":["/link.md"]}))
+            .await;
+        assert!(report["items"][0]["error"].is_string());
+        assert!(fs::symlink_metadata(source.join("link.md")).is_ok());
         let report = app
             .operation(&app.source, json!({"action":"delete","paths":["link.md"]}))
             .await;

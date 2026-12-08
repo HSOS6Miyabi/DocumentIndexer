@@ -2,7 +2,7 @@ use crate::{extract, types::*};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -68,13 +68,13 @@ impl TextIndex {
         let text = schema.add_text_field("text", options);
         let schema = schema.build();
         let index = if directory.join("meta.json").exists() {
-            let index = Index::open_in_dir(directory)?;
+            let index = Index::open_in_dir(directory).context("无法打开全文索引")?;
             if index.schema() != schema {
                 bail!("全文索引格式不兼容");
             }
             index
         } else {
-            Index::create_in_dir(directory, schema)?
+            Index::create_in_dir(directory, schema).context("无法创建全文索引")?
         };
         index.tokenizers().register(
             "chinese",
@@ -82,8 +82,15 @@ impl TextIndex {
                 .filter(LowerCaser)
                 .build(),
         );
-        let reader = index.reader()?;
-        let writer = index.writer_with_num_threads(2, 32_000_000)?;
+        // All index updates publish a new reader snapshot synchronously in commit().
+        let reader: IndexReader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .context("无法创建全文索引读取器")?;
+        let writer = index
+            .writer_with_num_threads(2, 32_000_000)
+            .context("无法创建全文索引写入器")?;
         Ok(Self {
             index,
             reader,
@@ -113,8 +120,8 @@ impl TextIndex {
     }
 
     fn commit(&mut self) -> Result<()> {
-        self.writer.commit()?;
-        self.reader.reload()?;
+        self.writer.commit().context("无法提交全文索引")?;
+        self.reader.reload().context("无法刷新全文索引读取器")?;
         Ok(())
     }
 }
@@ -167,6 +174,7 @@ impl Engine {
                 file_size INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(root_id,path));
             CREATE INDEX IF NOT EXISTS documents_root ON documents(root_id);
+            CREATE INDEX IF NOT EXISTS documents_extension ON documents(extension);
             CREATE TABLE IF NOT EXISTS chunks (
                 pk INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
                 document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -319,6 +327,14 @@ impl Engine {
         self.mark_text_current()
     }
 
+    pub(crate) fn root_exists(&self, id: &str) -> Result<bool> {
+        Ok(lock(&self.db)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roots WHERE id=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn set_root_watch(&self, id: &str, watch: bool) -> Result<()> {
         let changed =
             lock(&self.db)?.execute("UPDATE roots SET watch=?2 WHERE id=?1", params![id, watch])?;
@@ -349,7 +365,7 @@ impl Engine {
         self.directory_path(scope).map(|_| ())
     }
 
-    fn directory_documents(&self, scope: &DirectoryScope) -> Result<Vec<(String, String)>> {
+    fn directory_bounds(&self, scope: &DirectoryScope) -> Result<(String, String)> {
         let path = self.directory_path(scope)?;
         let mut prefix = path
             .to_str()
@@ -362,6 +378,11 @@ impl Engine {
         let mut upper = prefix.clone();
         upper.pop();
         upper.push(char::from_u32(separator as u32 + 1).unwrap());
+        Ok((prefix, upper))
+    }
+
+    fn directory_documents(&self, scope: &DirectoryScope) -> Result<Vec<(String, String)>> {
+        let (prefix, upper) = self.directory_bounds(scope)?;
         let db = lock(&self.db)?;
         let mut statement = db.prepare(
             "SELECT id,path FROM documents WHERE root_id=?1 AND path>=?2 AND path<?3
@@ -374,7 +395,7 @@ impl Engine {
                     prefix,
                     upper,
                     scope.recursive,
-                    separator.to_string()
+                    std::path::MAIN_SEPARATOR.to_string()
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
@@ -1457,6 +1478,53 @@ impl Engine {
         Ok(())
     }
 
+    fn eligible_vector_keys(
+        &self,
+        request: &SearchRequest,
+        namespace: &str,
+        directory_bounds: Option<&(String, String)>,
+    ) -> Result<HashSet<u64>> {
+        // Start from matching documents so a scoped search does not enumerate the entire
+        // embedding namespace. The joins use chunks_document and the embeddings primary key.
+        let mut sql = String::from(
+            "SELECT c.pk FROM documents d CROSS JOIN chunks c ON c.document_id=d.id
+             CROSS JOIN embeddings e ON e.chunk_id=c.id WHERE e.namespace=?",
+        );
+        let mut values = vec![namespace.to_owned()];
+        if !request.root_ids.is_empty() {
+            sql.push_str(" AND d.root_id IN (");
+            sql.push_str(&vec!["?"; request.root_ids.len()].join(","));
+            sql.push(')');
+            values.extend(request.root_ids.iter().cloned());
+        }
+        if !request.extensions.is_empty() {
+            sql.push_str(" AND d.extension IN (");
+            sql.push_str(&vec!["?"; request.extensions.len()].join(","));
+            sql.push(')');
+            values.extend(
+                request
+                    .extensions
+                    .iter()
+                    .map(|extension| extension.trim_start_matches('.').to_ascii_lowercase()),
+            );
+        }
+        if let (Some(scope), Some((prefix, upper))) = (&request.directory, directory_bounds) {
+            sql.push_str(" AND d.root_id=? AND d.path>=? AND d.path<?");
+            values.extend([scope.root_id.clone(), prefix.clone(), upper.clone()]);
+            if !scope.recursive {
+                sql.push_str(" AND instr(substr(d.path,length(?)+1),?)=0");
+                values.extend([prefix.clone(), std::path::MAIN_SEPARATOR.to_string()]);
+            }
+        }
+        let db = lock(&self.db)?;
+        let mut statement = db.prepare(&sql)?;
+        Ok(statement
+            .query_map(params_from_iter(values.iter()), |row| {
+                Ok(row.get::<_, i64>(0)? as u64)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn vector_search(
         &self,
         request: &SearchRequest,
@@ -1464,18 +1532,27 @@ impl Engine {
         query: &[f32],
         candidate_k: usize,
     ) -> Result<Vec<SearchHit>> {
-        let directory_ids = request
+        let directory_bounds = request
             .directory
             .as_ref()
-            .map(|scope| self.directory_document_ids(scope))
+            .map(|scope| self.directory_bounds(scope))
             .transpose()?;
-        if directory_ids.as_ref().is_some_and(HashSet::is_empty) {
-            return Ok(Vec::new());
-        }
         validate_vector(query, query.len())?;
         let normalized_query = normalized_vector(query);
         let query = normalized_query.as_slice();
         let mut caches = lock(&self.vectors)?;
+        let eligible = if request.root_ids.is_empty()
+            && request.extensions.is_empty()
+            && directory_bounds.is_none()
+        {
+            None
+        } else {
+            let keys = self.eligible_vector_keys(request, namespace, directory_bounds.as_ref())?;
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(keys)
+        };
         if !caches.contains_key(namespace) {
             let db = lock(&self.db)?;
             let dimensions: Option<usize> = db
@@ -1544,43 +1621,12 @@ impl Engine {
             return Ok(Vec::new());
         }
         let count = candidate_k.clamp(1, 1000);
-        let matches = if request.root_ids.is_empty()
-            && request.extensions.is_empty()
-            && directory_ids.is_none()
-        {
-            cache.index.search(query, count)?
-        } else {
-            let db = lock(&self.db)?;
-            let mut stmt=db.prepare("SELECT c.pk,d.root_id,d.extension,d.id FROM chunks c JOIN documents d ON d.id=c.document_id JOIN embeddings e ON e.chunk_id=c.id WHERE e.namespace=?1")?;
-            let mut rows = stmt.query([namespace])?;
-            let mut eligible = HashSet::new();
-            while let Some(row) = rows.next()? {
-                let root: String = row.get(1)?;
-                let extension: String = row.get(2)?;
-                if (request.root_ids.is_empty() || request.root_ids.contains(&root))
-                    && (request.extensions.is_empty()
-                        || request
-                            .extensions
-                            .iter()
-                            .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&extension)))
-                    && directory_ids
-                        .as_ref()
-                        .is_none_or(|ids| row.get::<_, String>(3).is_ok_and(|id| ids.contains(&id)))
-                {
-                    eligible.insert(row.get::<_, i64>(0)? as u64);
-                }
-            }
-            drop(rows);
-            drop(stmt);
-            drop(db);
-            if eligible.is_empty() {
-                return Ok(Vec::new());
-            }
+        let matches = if let Some(keys) = &eligible {
             cache
                 .index
-                .filtered_search(query, count.min(eligible.len()), |key| {
-                    eligible.contains(&key)
-                })?
+                .filtered_search(query, count.min(keys.len()), |key| keys.contains(&key))?
+        } else {
+            cache.index.search(query, count)?
         };
         let db = lock(&self.db)?;
         let mut stmt=db.prepare("SELECT c.id,c.document_id,d.root_id,d.title,d.path,d.extension,c.text,c.chunk_index,c.visual_source FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.pk=?1")?;
@@ -1588,9 +1634,7 @@ impl Engine {
         for (key, distance) in matches.keys.into_iter().zip(matches.distances) {
             if let Some(mut hit) = stmt.query_row([key as i64], row_to_hit).optional()?
                 && matches_filters(&hit, request)
-                && directory_ids
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&hit.document_id))
+                && eligible.as_ref().is_none_or(|keys| keys.contains(&key))
             {
                 hit.score = (1.0 - distance).clamp(-1.0, 1.0);
                 hit.vector_score = Some(hit.score);
@@ -1752,8 +1796,10 @@ fn matches_filters(hit: &SearchHit, request: &SearchRequest) -> bool {
             }))
 }
 
+pub(crate) const MAX_VECTOR_DIMENSIONS: usize = 32_768;
+
 pub fn validate_vector(vector: &[f32], dimensions: usize) -> Result<()> {
-    if dimensions == 0 || dimensions > 32_768 || vector.len() != dimensions {
+    if dimensions == 0 || dimensions > MAX_VECTOR_DIMENSIONS || vector.len() != dimensions {
         bail!("嵌入向量维度无效或不一致");
     }
     if vector.iter().any(|v| !v.is_finite()) {
@@ -1939,10 +1985,22 @@ mod tests {
         assert_eq!(engine.pending_embeddings("model-b", 20)?.len(), 2);
         let mut query = request("索引");
         query.root_ids = vec![b.id.clone()];
+        query.extensions = vec![".MD".into()];
+        assert!(
+            engine
+                .vector_search(&query, "model-a", &[1.0, 0.0], 20)?
+                .is_empty()
+        );
+        assert!(!lock(&engine.vectors)?.contains_key("model-a"));
         query.extensions = vec![".TXT".into()];
         let hits = engine.vector_search(&query, "model-a", &[1.0, 0.0], 20)?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].root_id, b.id);
+        let mut extension_query = request("索引");
+        extension_query.extensions = vec![".MD".into(), "md".into()];
+        let hits = engine.vector_search(&extension_query, "model-a", &[0.0, 1.0], 20)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].root_id, a.id);
         assert!(
             engine
                 .save_embeddings("model-a", vec![(chunks[0].0.clone(), vec![1.0, 0.0, 0.0])])
@@ -2096,6 +2154,28 @@ mod tests {
         let hits = engine.vector_search(&request("向量"), "large", &[1.0, 1.0], 1)?;
         assert_eq!(hits.len(), 1);
         assert!(hits[0].score > 0.999);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_root_registration_publishes_committed_search_results() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("document.txt"), "索引重复注册测试")?;
+        {
+            let engine = Engine::open(data.path())?;
+            for _ in 0..12 {
+                let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+                engine.scan(&root.id, &AppConfig::default())?;
+                assert_eq!(engine.keyword_search(&request("注册"), 10)?.len(), 1);
+                engine.remove_root(&root.id)?;
+                assert!(engine.keyword_search(&request("注册"), 10)?.is_empty());
+            }
+            let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+            engine.scan(&root.id, &AppConfig::default())?;
+        }
+        let engine = Engine::open(data.path())?;
+        assert_eq!(engine.keyword_search(&request("注册"), 10)?.len(), 1);
         Ok(())
     }
 

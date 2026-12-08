@@ -380,6 +380,111 @@ fn sse_events(text: &str) -> Vec<(String, Value)> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hybrid_weight_endpoints_exclude_disabled_retrievers() {
+    let models = MockModels::start().await;
+    let app = Application::start().await;
+    app.configure(&models).await;
+    app.add_root(
+        "library",
+        &[
+            ("tomato.txt", "番茄栽培研究"),
+            ("database.txt", "数据库文档检索"),
+            ("apple.txt", "苹果种植记录"),
+        ],
+    )
+    .await;
+    app.wait_embeddings(3).await;
+
+    let mut config = app.get("/api/config").await;
+    config["rag"]["vector_weight"] = json!(0.0);
+    json_response(
+        app.client
+            .put(format!("{}/api/config", app.url))
+            .json(&config)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let embedding_calls = models.requests.embeddings.load(Ordering::SeqCst);
+    let lexical = app
+        .post(
+            "/api/search",
+            json!({"query":"番茄","mode":"hybrid","top_k":8}),
+        )
+        .await;
+    let results = lexical["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{lexical}");
+    assert_eq!(results[0]["title"], "tomato.txt");
+    assert!(results[0]["vector_score"].is_null());
+    let absent = app
+        .post(
+            "/api/search",
+            json!({"query":"zqxvunknown","mode":"hybrid","top_k":8}),
+        )
+        .await;
+    assert!(absent["results"].as_array().unwrap().is_empty());
+    assert!(lexical["warnings"].as_array().unwrap().is_empty());
+    assert_eq!(
+        models.requests.embeddings.load(Ordering::SeqCst),
+        embedding_calls
+    );
+
+    config["rag"]["vector_weight"] = json!(1.0);
+    json_response(
+        app.client
+            .put(format!("{}/api/config", app.url))
+            .json(&config)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let semantic = app
+        .post(
+            "/api/search",
+            json!({"query":"番茄","mode":"hybrid","top_k":8}),
+        )
+        .await;
+    let results = semantic["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["title"], "tomato.txt");
+    assert!(results.iter().all(|hit| hit["lexical_score"].is_null()));
+
+    models
+        .requests
+        .fail_embeddings
+        .store(true, Ordering::SeqCst);
+    let fallback = app
+        .post(
+            "/api/search",
+            json!({"query":"番茄","mode":"hybrid","top_k":8}),
+        )
+        .await;
+    assert_eq!(fallback["results"].as_array().unwrap().len(), 1);
+    assert_eq!(fallback["results"][0]["title"], "tomato.txt");
+    assert!(!fallback["warnings"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn manual_scan_requires_a_registered_library() {
+    let app = Application::start().await;
+    let response = app
+        .client
+        .post(format!("{}/api/roots/nonexistent/scan", app.url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (id, _) = app.add_root("library", &[("sample.txt", "资料检索")]).await;
+    assert_eq!(
+        app.post(&format!("/api/roots/{id}/scan"), json!({})).await["accepted"],
+        true
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folders_chinese_search_three_modes_filters_and_file_changes() {
     let models = MockModels::start().await;
     let app = Application::start().await;

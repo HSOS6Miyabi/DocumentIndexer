@@ -2772,11 +2772,21 @@ select {
 .preview-actions {
   display: flex;
   align-items: center;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   margin-bottom: 22px;
 }
-.preview-actions .text-button {
-  font-size: 10px;
+.preview-actions > button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: 36px;
+}
+.preview-actions > button svg {
+  flex-shrink: 0;
+}
+.preview-actions .text-button,
+.preview-actions .copy-button {
+  font-size: 12px;
 }
 .quoted-source {
   background: var(--soft);

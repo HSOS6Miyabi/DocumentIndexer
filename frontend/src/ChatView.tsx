@@ -27,7 +27,7 @@ import type {
   SourceRoot,
   Status,
 } from './types';
-import { modeLabels } from './types';
+import { initialRetrievalMode, modeLabels, requiresEmbedding } from './types';
 import { errorText, streamChat } from './api';
 import type { Notify } from './App';
 import {
@@ -113,9 +113,7 @@ export default function ChatView({
   const conversationId = useRef(initialConversation?.id);
   const [draft, setDraft] = useState('');
   const [modelId, setModelId] = useState(config.default_llm_id || llms[0]?.id || '');
-  const [mode, setMode] = useState<Mode>(
-    config.rag.embedding_model_id ? config.rag.default_mode : 'keyword',
-  );
+  const [mode, setMode] = useState<Mode>(initialRetrievalMode(config.rag));
   const [rerank, setRerank] = useState(false);
   const [rootIds, setRootIds] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
@@ -183,7 +181,7 @@ export default function ChatView({
       onSettings();
       return;
     }
-    if (mode !== 'keyword' && !hasEmbedding) {
+    if (requiresEmbedding(mode, config.rag.vector_weight) && !hasEmbedding) {
       notify('请先在模型与设置中选择嵌入模型。', 'error');
       return;
     }
