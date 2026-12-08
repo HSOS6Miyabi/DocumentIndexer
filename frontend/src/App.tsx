@@ -61,8 +61,13 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [initialConversation, setInitialConversation] = useState<Conversation | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  function selectChat(id: string | null) {
+    selectedIdRef.current = id;
+    setSelectedId(id);
+  }
   const [openingId, setOpeningId] = useState<string | null>(null);
-  const historyRequest = useRef<AbortController | null>(null);
+  const historyRequest = useRef<{ controller: AbortController; id: string } | null>(null);
   const [chatKey, setChatKey] = useState(0);
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
   const fileOperationActive = useRef(false);
@@ -81,6 +86,8 @@ export default function App() {
   const [authOpen, setAuthOpen] = useState(false);
   const [authToken, setAuthToken] = useState(getToken);
   const [deleting, setDeleting] = useState<Conversation | null>(null);
+  const deleteLock = useRef(false);
+  const [deletingBusy, setDeletingBusy] = useState(false);
   const [theme, setTheme] = useState(
     () => localStorage.getItem('document-indexer-theme') || 'light',
   );
@@ -159,7 +166,7 @@ export default function App() {
   useEffect(
     () => () => {
       if (toastTimer.current) clearTimeout(toastTimer.current);
-      historyRequest.current?.abort();
+      historyRequest.current?.controller.abort();
     },
     [],
   );
@@ -171,7 +178,7 @@ export default function App() {
   }
   function navigate(next: Page) {
     if (next !== page && !canLeaveDirectory()) return;
-    historyRequest.current?.abort();
+    historyRequest.current?.controller.abort();
     historyRequest.current = null;
     setOpeningId(null);
     setPage(next);
@@ -179,12 +186,15 @@ export default function App() {
     setSidebarOpen(false);
     setPreview(null);
   }
-  function newChat() {
-    if (!canLeaveDirectory()) return;
+  function resetChat() {
     setChatDirectory(null);
-    setSelectedId(null);
+    selectChat(null);
     setInitialConversation(null);
     setChatKey((key) => key + 1);
+  }
+  function newChat() {
+    if (!canLeaveDirectory()) return;
+    resetChat();
     navigate('chat');
   }
   async function selectConversation(conversation: Conversation) {
@@ -193,8 +203,8 @@ export default function App() {
       navigate('chat');
       return;
     }
-    historyRequest.current?.abort();
-    const request = new AbortController();
+    historyRequest.current?.controller.abort();
+    const request = { controller: new AbortController(), id: conversation.id };
     historyRequest.current = request;
     setOpeningId(conversation.id);
     setSidebarOpen(false);
@@ -202,17 +212,17 @@ export default function App() {
       const item = await api<Conversation>(
         `/conversations/${encodeURIComponent(conversation.id)}`,
         {
-          signal: request.signal,
+          signal: request.controller.signal,
         },
       );
-      if (request.signal.aborted || historyRequest.current !== request) return;
+      if (request.controller.signal.aborted || historyRequest.current !== request || !canLeaveDirectory()) return;
       setInitialConversation(item);
       setChatDirectory(item.directory ?? null);
-      setSelectedId(item.id);
+      selectChat(item.id);
       setChatKey((key) => key + 1);
       navigate('chat');
     } catch (error) {
-      if (!request.signal.aborted) notify(errorText(error), 'error');
+      if (!request.controller.signal.aborted) notify(errorText(error), 'error');
     } finally {
       if (historyRequest.current === request) {
         historyRequest.current = null;
@@ -221,15 +231,29 @@ export default function App() {
     }
   }
   async function deleteConversation() {
-    if (!deleting) return;
+    if (!deleting || deleteLock.current) return;
+    const id = deleting.id;
+    deleteLock.current = true;
+    setDeletingBusy(true);
     try {
-      await api(`/conversations/${encodeURIComponent(deleting.id)}`, { method: 'DELETE' });
-      if (selectedId === deleting.id) newChat();
+      await api(`/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (historyRequest.current?.id === id) {
+        historyRequest.current.controller.abort();
+        historyRequest.current = null;
+        setOpeningId(null);
+      }
+      if (selectedIdRef.current === id) {
+        resetChat();
+        setSidebarOpen(false);
+      }
       setDeleting(null);
       await refreshHistory();
       notify('对话已删除');
     } catch (error) {
       notify(errorText(error), 'error');
+    } finally {
+      deleteLock.current = false;
+      setDeletingBusy(false);
     }
   }
   function browseDirectory(directory: DirectoryScope) {
@@ -424,7 +448,7 @@ export default function App() {
                 onSettings={() => navigate('settings')}
                 onLibrary={() => navigate('library')}
                 onCreated={(id) => {
-                  setSelectedId(id);
+                  selectChat(id);
                   void refreshHistory();
                 }}
                 onHistory={refreshHistory}
@@ -553,16 +577,16 @@ export default function App() {
         <Modal
           title="删除这段对话？"
           description="删除后将清除对话记录。资料库中的文件和索引会继续保留。"
-          onClose={() => setDeleting(null)}
+          onClose={() => { if (!deleteLock.current) setDeleting(null); }}
         >
           <div className="modal-body">
             <p className="delete-name">{deleting.title}</p>
           </div>
           <div className="modal-actions">
-            <Button variant="secondary" onClick={() => setDeleting(null)}>
+            <Button variant="secondary" disabled={deletingBusy} onClick={() => setDeleting(null)}>
               取消
             </Button>
-            <Button variant="danger" onClick={() => void deleteConversation()}>
+            <Button variant="danger" busy={deletingBusy} onClick={() => void deleteConversation()}>
               删除对话
             </Button>
           </div>

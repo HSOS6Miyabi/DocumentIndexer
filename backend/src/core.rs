@@ -17,7 +17,7 @@ use tantivy::{
     Index, IndexReader, IndexWriter, TantivyDocument, Term,
     collector::TopDocs,
     doc,
-    query::{BooleanQuery, Occur, Query, QueryParser, TermQuery, TermSetQuery},
+    query::{BooleanQuery, Occur, Query, QueryParser, TermSetQuery},
     schema::{
         Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
     },
@@ -622,6 +622,28 @@ impl Engine {
     }
 
     pub fn status(&self) -> Result<Status> {
+        self.status_with_count(|db| {
+            db.query_row("SELECT COUNT(DISTINCT chunk_id) FROM embeddings", [], |r| {
+                r.get(0)
+            })
+        })
+    }
+
+    pub(crate) fn status_for_embedding(&self, namespace: Option<&str>) -> Result<Status> {
+        self.status_with_count(|db| match namespace {
+            Some(namespace) => db.query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
+                [namespace],
+                |r| r.get(0),
+            ),
+            None => Ok(0),
+        })
+    }
+
+    fn status_with_count(
+        &self,
+        count: impl FnOnce(&Connection) -> rusqlite::Result<i64>,
+    ) -> Result<Status> {
         let db = lock(&self.db)?;
         Ok(Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -629,11 +651,7 @@ impl Engine {
                 as usize,
             chunks: db.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get::<_, i64>(0))?
                 as usize,
-            embedded_chunks: db.query_row(
-                "SELECT COUNT(DISTINCT chunk_id) FROM embeddings",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? as usize,
+            embedded_chunks: count(&db)? as usize,
             roots: db.query_row("SELECT COUNT(*) FROM roots", [], |r| r.get::<_, i64>(0))? as usize,
             watcher_running: self.watcher_running.load(Ordering::Acquire),
             queue_depth: self.queue_depth.load(Ordering::Acquire),
@@ -1816,18 +1834,8 @@ fn read_bounded(file: &mut fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>>
 }
 
 fn filter_terms<'a>(field: Field, values: impl Iterator<Item = &'a str>) -> Box<dyn Query> {
-    Box::new(BooleanQuery::new(
-        values
-            .map(|value| {
-                (
-                    Occur::Should,
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(field, value),
-                        IndexRecordOption::Basic,
-                    )) as Box<dyn Query>,
-                )
-            })
-            .collect(),
+    Box::new(TermSetQuery::new(
+        values.map(|value| Term::from_field_text(field, value)),
     ))
 }
 
@@ -2097,6 +2105,28 @@ mod tests {
     }
 
     #[test]
+    fn keyword_filters_are_independent_of_duplicate_values() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("a.txt"), "document search")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let mut query = request("document");
+        query.root_ids = vec![root.id.clone()];
+        query.extensions = vec!["txt".into()];
+        let first = engine.keyword_search(&query, 10)?;
+        assert_eq!(first.len(), 1);
+        query.root_ids.push(root.id);
+        query.extensions.push(".TXT".into());
+        let duplicate = engine.keyword_search(&query, 10)?;
+        assert_eq!(duplicate.len(), 1);
+        assert_eq!(first[0].chunk_id, duplicate[0].chunk_id);
+        assert_eq!(first[0].score, duplicate[0].score);
+        Ok(())
+    }
+
+    #[test]
     fn vector_namespaces_filters_and_reindex() -> Result<()> {
         let data = TempDir::new()?;
         let first = TempDir::new()?;
@@ -2129,6 +2159,21 @@ mod tests {
         assert_eq!(engine.embedding_count("model-a")?, 2);
         assert!(engine.pending_embeddings("model-a", 20)?.is_empty());
         assert_eq!(engine.pending_embeddings("model-b", 20)?.len(), 2);
+        engine.save_embeddings("model-b", vec![(chunks[0].0.clone(), vec![1.0, 0.0])])?;
+        assert_eq!(engine.status()?.embedded_chunks, 2);
+        assert_eq!(
+            engine.status_for_embedding(Some("model-a"))?.embedded_chunks,
+            2
+        );
+        assert_eq!(
+            engine.status_for_embedding(Some("model-b"))?.embedded_chunks,
+            1
+        );
+        assert_eq!(
+            engine.status_for_embedding(Some("missing"))?.embedded_chunks,
+            0
+        );
+        assert_eq!(engine.status_for_embedding(None)?.embedded_chunks, 0);
         let mut query = request("索引");
         query.root_ids = vec![b.id.clone()];
         query.extensions = vec![".MD".into()];

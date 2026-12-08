@@ -80,6 +80,34 @@ describe('directory uploads', () => {
     expect(result.remaining).toHaveLength(7);
     expect(result.stopped).toBe(true);
   });
+  it('does not start transfers waiting for directory creation after stopping', async () => {
+    let stopped = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const upload = vi.fn(async (_file: File, path: string) => report(path));
+    const createDirectory = vi.fn(async () => { await gate; return report('资料'); });
+    const items: UploadItem[] = ['a.txt', 'b.txt', 'c.txt'].map((name) => ({ kind: 'file', path: '资料/' + name, file: new File(['x'], name) }));
+    const progress = vi.fn();
+    const pending = uploadBatch(items, '', { createDirectory, upload }, { stopped: () => stopped, progress });
+    await Promise.resolve();
+    expect(createDirectory).toHaveBeenCalledOnce();
+    stopped = true;
+    release();
+    const result = await pending;
+    expect(upload).not.toHaveBeenCalled();
+    expect(result.stopped).toBe(true);
+    expect(result.remaining).toHaveLength(3);
+    expect(result.report.items).toEqual([]);
+    expect(progress).toHaveBeenLastCalledWith({ completed: 0, total: 3, active: [] });
+  });
+  it('discards a directory enumeration cancelled during the final read', async () => {
+    let stopped = false;
+    const source = { name: '资料', isDirectory: true, createReader: () => ({
+      readEntries: (resolve: (entries: FileSystemEntry[]) => void) => { stopped = true; resolve([]); },
+    }) } as unknown as FileSystemEntry;
+    const result = await collectDropItems([source], { stopped: () => stopped, progress: vi.fn() });
+    expect(result).toEqual([]);
+  });
   it('does not upload into a failed directory and reports every affected file', async () => {
     const createDirectory = vi.fn(async () => report('资料', '无权创建'));
     const upload = vi.fn();

@@ -1,5 +1,22 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { createSseParser, saveDownload } from './api';
+import { api, createSseParser, saveDownload } from './api';
+
+describe('API request headers', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  test('merges all HeadersInit forms with authentication and explicit overrides', async () => {
+    vi.stubGlobal('sessionStorage', { getItem: () => 'saved-token' });
+    const fetchMock = vi.fn(async (_url: string, _options: RequestInit) => new Response('{}'));
+    vi.stubGlobal('fetch', fetchMock);
+    for (const headers of [new Headers({ 'content-type': 'text/plain', 'X-Test': 'custom' }), [['content-type', 'text/plain'], ['X-Test', 'custom']], { 'content-type': 'text/plain', 'X-Test': 'custom' }] as HeadersInit[]) {
+      await api('/example', { method: 'POST', body: 'data', headers });
+      const sent = new Headers(fetchMock.mock.lastCall![1].headers);
+      expect(sent.get('Authorization')).toBe('Bearer saved-token');
+      expect(sent.get('Content-Type')).toBe('text/plain');
+      expect(sent.get('X-Test')).toBe('custom');
+    }
+  });
+});
 
 describe('SSE event parser', () => {
   test('preserves frame boundaries and event names across reads', () => {

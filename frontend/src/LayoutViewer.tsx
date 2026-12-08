@@ -249,6 +249,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     finally { setExporting(false); }
   }
   const zoomLabel = zoom === 'page' ? '适应页面' : zoom === 'width' ? '适应宽度' : zoom + '%';
+  const zoomPercent = typeof zoom === 'number' ? zoom : currentScale * 100;
   return <>
     <div className="office-view-toolbar layout-toolbar">
       <div className="office-page-nav">
@@ -260,12 +261,12 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
         <IconButton label="下一 PDF 页" disabled={!pdf || page >= pdf.numPages} onClick={() => go(page + 1)}><ChevronRight size={18} /></IconButton>
       </div>
       <div className="office-zoom">
-        <IconButton label="缩小 PDF" disabled={!pdf || (typeof zoom === 'number' && zoom <= 25)} onClick={() => setZoom(Math.max(25, Math.round((typeof zoom === 'number' ? zoom : currentScale * 100) / 25) * 25 - 25))}><Minus size={16} /></IconButton>
+        <IconButton label="缩小 PDF" disabled={!pdf || zoomPercent <= 25} onClick={() => setZoom(Math.min(300, Math.max(25, Math.ceil(zoomPercent / 25) * 25 - 25)))}><Minus size={16} /></IconButton>
         <select aria-label="PDF 缩放" value={zoom} disabled={!pdf} onChange={(event) => setZoom(event.target.value === 'width' || event.target.value === 'page' ? event.target.value : Number(event.target.value))}>
           <option value="page">适应页面</option><option value="width">适应宽度</option>
           {Array.from(new Set([25, 50, 75, 100, 125, 150, 175, 200, 250, 300, ...(typeof zoom === 'number' ? [zoom] : [])])).sort((a,b) => a-b).map((value) => <option key={value} value={value}>{value}%</option>)}
         </select>
-        <IconButton label="放大 PDF" disabled={!pdf || (typeof zoom === 'number' && zoom >= 300)} onClick={() => setZoom(Math.min(300, Math.max(25, Math.round((typeof zoom === 'number' ? zoom : currentScale * 100) / 25) * 25 + 25)))}><Plus size={16} /></IconButton>
+        <IconButton label="放大 PDF" disabled={!pdf || zoomPercent >= 300} onClick={() => setZoom(Math.min(300, Math.max(25, Math.floor(zoomPercent / 25) * 25 + 25)))}><Plus size={16} /></IconButton>
         <IconButton label="适应页面" disabled={!pdf} onClick={() => setZoom('page')}><Maximize2 size={15} /></IconButton>
         <IconButton label="旋转 PDF" disabled={!pdf} onClick={() => setRotation((value) => (value + 90) % 360)}><RotateCw size={16} /></IconButton>
         <IconButton label="下载预览 PDF" disabled={!pdf || !ticket || exporting} onClick={() => void savePdf()}><Download size={17} /></IconButton>
