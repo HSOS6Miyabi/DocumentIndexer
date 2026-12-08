@@ -1922,12 +1922,8 @@ mod tests {
         let data = TempDir::new()?;
         let folder = TempDir::new()?;
         fs::write(folder.path().join("notes.txt"), "content")?;
-        let state = crate::app::AppState::open(
-            data.path(),
-            None,
-            vec!["localhost".into()],
-            vec![],
-        )?;
+        let state =
+            crate::app::AppState::open(data.path(), None, vec!["localhost".into()], vec![])?;
         let root = state
             .engine
             .add_root(folder.path().to_str().unwrap(), None, false)?;
@@ -1937,9 +1933,11 @@ mod tests {
         let holder = std::thread::spawn(move || {
             let _mutation = lock(&engine.mutation)?;
             locked.send(()).unwrap();
-            Ok::<_, anyhow::Error>(released
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .is_ok())
+            Ok::<_, anyhow::Error>(
+                released
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok(),
+            )
         });
         ready.await?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
