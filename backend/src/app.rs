@@ -270,7 +270,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/recovery/{id}/download-ticket",
             post(crate::recovery::download_ticket),
         )
-        .route("/api/downloads/{id}", get(crate::download::redeem))
+        .route(
+            "/api/downloads/{id}",
+            get(crate::download::redeem).head(|| async {
+                (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")])
+            }),
+        )
         .route(
             "/api/roots/{id}/download-ticket",
             post(crate::file_manager::download_ticket),
