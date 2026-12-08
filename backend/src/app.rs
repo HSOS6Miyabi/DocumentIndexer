@@ -272,9 +272,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/downloads/{id}",
-            get(crate::download::redeem).head(|| async {
-                (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")])
-            }),
+            get(crate::download::redeem)
+                .head(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
         )
         .route(
             "/api/roots/{id}/download-ticket",
