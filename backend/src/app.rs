@@ -98,6 +98,7 @@ impl AppState {
                 };
                 state.layout_preview.prune_idle();
                 state.downloads.prune();
+                state.engine.prune_directory_snapshots();
             }
         });
     }
@@ -256,7 +257,9 @@ impl AppState {
 pub struct ApiError(pub StatusCode, pub String);
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        let status = if error.is::<crate::config::ConfigConflict>() {
+        let status = if error.is::<crate::config::ConfigConflict>()
+            || error.is::<crate::core::DirectorySnapshotExpired>()
+        {
             StatusCode::CONFLICT
         } else {
             StatusCode::BAD_REQUEST
@@ -622,6 +625,7 @@ struct DirectoryRequest {
     #[serde(default)]
     offset: usize,
     limit: Option<usize>,
+    snapshot_id: Option<String>,
 }
 
 async fn directory_entries(
@@ -632,11 +636,12 @@ async fn directory_entries(
     let engine = state.engine.clone();
     Ok(Json(
         blocking(move || {
-            engine.list_directory(
+            engine.list_directory_snapshot(
                 &id,
                 &request.path,
                 request.offset,
                 request.limit.unwrap_or(200),
+                request.snapshot_id.as_deref(),
             )
         })
         .await?,

@@ -12,6 +12,7 @@ use std::{
         Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tantivy::{
     Index, IndexReader, IndexWriter, TantivyDocument, Term,
@@ -150,11 +151,70 @@ pub(crate) struct RootRegistration {
     pub(crate) watch: bool,
 }
 
+const DIRECTORY_SNAPSHOT_TTL: Duration = Duration::from_secs(300);
+const DIRECTORY_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+const DIRECTORY_SNAPSHOT_LIMIT: usize = 16;
+
+#[derive(Debug)]
+pub(crate) struct DirectorySnapshotExpired;
+
+impl std::fmt::Display for DirectorySnapshotExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("目录分页记录已失效，请重新读取目录")
+    }
+}
+
+impl std::error::Error for DirectorySnapshotExpired {}
+
+struct DirectorySnapshot {
+    listing: DirectoryListing,
+    root_path: PathBuf,
+    bytes: usize,
+    last_used: Instant,
+}
+
+fn directory_page(
+    listing: &DirectoryListing,
+    offset: usize,
+    limit: usize,
+    snapshot_id: Option<String>,
+) -> DirectoryListing {
+    let next = offset.saturating_add(limit);
+    DirectoryListing {
+        root_id: listing.root_id.clone(),
+        path: listing.path.clone(),
+        parent: listing.parent.clone(),
+        entries: listing.entries.iter().skip(offset).take(limit).cloned().collect(),
+        total: listing.total,
+        offset,
+        next_offset: (next < listing.total).then_some(next),
+        snapshot_id,
+    }
+}
+
+fn directory_snapshot_bytes(listing: &DirectoryListing) -> usize {
+    listing.entries.iter().fold(
+        listing.entries.capacity() * std::mem::size_of::<DirectoryEntry>(),
+        |bytes, entry| {
+            bytes.saturating_add(
+                entry.name.capacity()
+                    + entry.path.capacity()
+                    + entry.absolute_path.capacity()
+                    + entry.kind.capacity()
+                    + entry.extension.capacity()
+                    + entry.document_id.as_ref().map_or(0, String::capacity)
+                    + entry.modified_at.as_ref().map_or(0, String::capacity),
+            )
+        },
+    )
+}
+
 pub struct Engine {
     data_dir: PathBuf,
     db: Mutex<Connection>,
     text: Mutex<TextIndex>,
     vectors: Mutex<HashMap<String, VectorCache>>,
+    directory_snapshots: Mutex<HashMap<String, DirectorySnapshot>>,
     mutation: Mutex<()>,
     file_access: RwLock<()>,
     root_access: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -221,6 +281,7 @@ impl Engine {
             data_dir,
             db: Mutex::new(db),
             vectors: Mutex::new(HashMap::new()),
+            directory_snapshots: Mutex::new(HashMap::new()),
             mutation: Mutex::new(()),
             file_access: RwLock::new(()),
             root_access: Mutex::new(HashMap::new()),
@@ -436,10 +497,92 @@ impl Engine {
         offset: usize,
         limit: usize,
     ) -> Result<DirectoryListing> {
+        self.list_directory_snapshot(root_id, relative, offset, limit, None)
+    }
+
+    pub(crate) fn prune_directory_snapshots(&self) {
+        if let Ok(mut snapshots) = self.directory_snapshots.lock() {
+            snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+        }
+    }
+
+    pub(crate) fn list_directory_snapshot(
+        &self,
+        root_id: &str,
+        relative: &str,
+        offset: usize,
+        limit: usize,
+        snapshot_id: Option<&str>,
+    ) -> Result<DirectoryListing> {
         ensure!(
             (1..=1000).contains(&limit),
             "目录分页长度应在 1 至 1000 之间"
         );
+        let relative = normalize_directory_path(relative)?;
+        let root_path = self.registered_root_path(root_id)?;
+        if let Some(id) = snapshot_id {
+            let mut snapshots = lock(&self.directory_snapshots)?;
+            snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+            let snapshot = snapshots
+                .get_mut(id)
+                .filter(|snapshot| {
+                    snapshot.listing.root_id == root_id
+                        && snapshot.listing.path == relative
+                        && snapshot.root_path == root_path
+                })
+                .ok_or(DirectorySnapshotExpired)?;
+            snapshot.last_used = Instant::now();
+            return Ok(directory_page(
+                &snapshot.listing,
+                offset,
+                limit,
+                Some(id.to_owned()),
+            ));
+        }
+
+        let listing = self.collect_directory_listing(root_id, &relative)?;
+        let mut page = directory_page(&listing, offset, limit, None);
+        if offset == 0 && page.next_offset.is_some() {
+            let bytes = directory_snapshot_bytes(&listing);
+            if bytes <= DIRECTORY_SNAPSHOT_BYTES {
+                let mut snapshots = lock(&self.directory_snapshots)?;
+                snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+                let mut used: usize = snapshots.values().map(|snapshot| snapshot.bytes).sum();
+                while snapshots.len() >= DIRECTORY_SNAPSHOT_LIMIT
+                    || used.saturating_add(bytes) > DIRECTORY_SNAPSHOT_BYTES
+                {
+                    let Some(oldest) = snapshots
+                        .iter()
+                        .min_by_key(|(_, snapshot)| snapshot.last_used)
+                        .map(|(id, _)| id.clone())
+                    else {
+                        break;
+                    };
+                    if let Some(removed) = snapshots.remove(&oldest) {
+                        used = used.saturating_sub(removed.bytes);
+                    }
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                snapshots.insert(
+                    id.clone(),
+                    DirectorySnapshot {
+                        listing,
+                        root_path,
+                        bytes,
+                        last_used: Instant::now(),
+                    },
+                );
+                page.snapshot_id = Some(id);
+            }
+        }
+        Ok(page)
+    }
+
+    fn collect_directory_listing(
+        &self,
+        root_id: &str,
+        relative: &str,
+    ) -> Result<DirectoryListing> {
         let relative = normalize_directory_path(relative)?;
         let scope = DirectoryScope {
             root_id: root_id.into(),
@@ -548,7 +691,6 @@ impl Engine {
             )
         });
         let total = entries.len();
-        let next = offset.saturating_add(limit);
         let parent = (!relative.is_empty()).then(|| {
             relative
                 .rsplit_once('/')
@@ -560,10 +702,11 @@ impl Engine {
             root_id: root_id.into(),
             path: relative,
             parent,
-            entries: entries.into_iter().skip(offset).take(limit).collect(),
+            entries,
             total,
-            offset,
-            next_offset: (next < total).then_some(next),
+            offset: 0,
+            next_offset: None,
+            snapshot_id: None,
         })
     }
 
@@ -2032,6 +2175,42 @@ mod tests {
         let job = engine.scan_impl(&root.id, config, None, true)?;
         assert_eq!(job.status, "completed");
         assert!(engine.status()?.chunks > 1);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_snapshot_keeps_page_order_after_file_changes() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            fs::write(folder.path().join(name), b"file")?;
+        }
+        let first = engine.list_directory(&root.id, "", 0, 1)?;
+        assert_eq!(first.entries[0].name, "a.bin");
+        let id = first.snapshot_id.as_deref().unwrap();
+        fs::remove_file(folder.path().join("a.bin"))?;
+        fs::write(folder.path().join("0.bin"), b"file")?;
+        let second = engine.list_directory_snapshot(&root.id, "", 1, 1, Some(id))?;
+        assert_eq!(second.entries[0].name, "b.bin");
+        assert_eq!(second.total, first.total);
+        let fresh = engine.list_directory(&root.id, "", 0, 1)?;
+        assert_eq!(fresh.entries[0].name, "0.bin");
+        assert_ne!(fresh.snapshot_id, first.snapshot_id);
+        assert!(
+            engine
+                .list_directory_snapshot(&root.id, "wrong", 1, 1, Some(id))
+                .unwrap_err()
+                .is::<DirectorySnapshotExpired>()
+        );
+        lock(&engine.directory_snapshots)?.clear();
+        assert!(
+            engine
+                .list_directory_snapshot(&root.id, "", 1, 1, Some(id))
+                .unwrap_err()
+                .is::<DirectorySnapshotExpired>()
+        );
         Ok(())
     }
 

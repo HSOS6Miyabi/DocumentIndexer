@@ -219,6 +219,8 @@ pub struct DirectoryListing {
     pub total: usize,
     pub offset: usize,
     pub next_offset: Option<usize>,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

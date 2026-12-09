@@ -88,6 +88,7 @@ export interface DirectoryEntries {
   total: number;
   offset: number;
   next_offset: number | null;
+  snapshot_id?: string | null;
 }
 export interface DocumentReference {
   document_id: string;

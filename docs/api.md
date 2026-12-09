@@ -38,7 +38,7 @@
 
 ## 浏览资料库
 
-`GET /api/roots/{id}/entries` 中的 `path` 是资料库内的相对路径，使用 `/` 分隔，空字符串表示根目录。接口返回 `root_id`、规范化后的 `path`、`parent`、`entries`、`total`、`offset` 和 `next_offset`。根目录的 `parent` 为 `null`，最后一页的 `next_offset` 为 `null`。每页默认 200 项，最大 1,000 项。
+`GET /api/roots/{id}/entries` 中的 `path` 是资料库内的相对路径，使用 `/` 分隔，空字符串表示根目录。接口返回 `root_id`、规范化后的 `path`、`parent`、`entries`、`total`、`offset`、`next_offset` 和 `snapshot_id`。根目录的 `parent` 为 `null`，最后一页的 `next_offset` 为 `null`。每页默认 200 项，最大 1,000 项。首次读取时，服务端为需要继续分页的目录生成有容量限制的快照；后续请求应同时传入 `next_offset` 和 `snapshot_id`，以保持同一次浏览中的目录顺序一致。快照空闲五分钟后失效，也可能因缓存容量限制而被清除；此时返回 HTTP 409，客户端应重新从第一页读取。对于超出快照容量的目录，`snapshot_id` 为 `null`，仍可按偏移量分页。
 
 每个条目包含 `name`、相对 `path`、`absolute_path`、`kind`、`document_id`、`extension`、`size` 和 `modified_at`。`kind` 为 `directory` 或 `file`，文件夹排列在文件前面，然后按名称排序。文件夹的 `size` 为 `null`；尚未索引的文件的 `document_id` 为 `null`。使用有效的文档 ID 调用正文接口即可阅读内容。
 
