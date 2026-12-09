@@ -60,7 +60,16 @@ impl ConfigStore {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    pub fn save(&self, mut config: AppConfig) -> Result<AppConfig> {
+    pub fn save(&self, config: AppConfig) -> Result<AppConfig> {
+        self.save_with_validation(config, |_, _| Ok(()))
+            .map(|(saved, ())| saved)
+    }
+
+    pub(crate) fn save_with_validation<T>(
+        &self,
+        mut config: AppConfig,
+        validate_change: impl FnOnce(&AppConfig, &AppConfig) -> Result<T>,
+    ) -> Result<(AppConfig, T)> {
         let _guard = self
             .write_lock
             .lock()
@@ -89,13 +98,14 @@ impl ConfigStore {
             model.clear_api_key = false;
         }
         validate(&config)?;
+        let change = validate_change(&old, &config)?;
         let embedding_changed = selected_embedding(&old) != selected_embedding(&config);
         atomic_write(&self.path, &serde_json::to_vec_pretty(&config)?)?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
         if embedding_changed {
             self.restart_embeddings();
         }
-        Ok(redact(config))
+        Ok((redact(config), change))
     }
 }
 
@@ -291,6 +301,33 @@ mod tests {
                 .api_key
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn change_validation_uses_the_current_configuration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let mut next = store.get();
+        next.rag.chunk_size = 2000;
+        store.save(next)?;
+        let mut next = store.get();
+        next.rag.chunk_size = 1000;
+        let (saved, previous_size) = store.save_with_validation(next, |old, new| {
+            assert_eq!(new.rag.chunk_size, 1000);
+            Ok(old.rag.chunk_size)
+        })?;
+        assert_eq!(previous_size, 2000);
+        assert_eq!(saved.rag.chunk_size, 1000);
+
+        let mut next = store.get();
+        next.rag.chunk_size = 3000;
+        let rejected = store.save_with_validation(next, |_, _| {
+            Err::<(), _>(anyhow::anyhow!("validation failed"))
+        });
+        assert!(rejected.is_err());
+        assert_eq!(store.get().rag.chunk_size, 1000);
+        assert_eq!(ConfigStore::open(dir.path())?.get().rag.chunk_size, 1000);
+        Ok(())
     }
 
     #[test]

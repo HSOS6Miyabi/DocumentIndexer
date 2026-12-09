@@ -974,7 +974,6 @@ pub(crate) async fn properties(
 }
 
 fn update_indexes(state: &AppState, report: &mut Report) -> Result<()> {
-    let config = state.config.get();
     for root in state.engine.list_root_registrations()? {
         let stored = PathBuf::from(&root.path);
         let paths: Vec<_> = report
@@ -986,11 +985,10 @@ fn update_indexes(state: &AppState, report: &mut Report) -> Result<()> {
         if paths.is_empty() && !report.rescan_all {
             continue;
         }
-        let result = if report.rescan_all {
-            state.engine.scan(&root.id, &config)
-        } else {
-            state.engine.scan_paths(&root.id, &paths, &config)
-        };
+        let targets = (!report.rescan_all).then_some(paths.as_slice());
+        let result = state
+            .engine
+            .scan_current(&root.id, &state.config.current, targets, true);
         match result {
             Ok(job) => report.index_errors.extend(job.errors),
             Err(error) => report.index_errors.push(format!("{error:#}")),

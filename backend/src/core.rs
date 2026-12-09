@@ -733,11 +733,11 @@ impl Engine {
     }
 
     pub fn scan(&self, root_id: &str, config: &AppConfig) -> Result<IndexJob> {
-        self.scan_impl(root_id, config, None, true)
+        self.scan_impl(root_id, || config.clone(), None, true)
     }
 
     pub fn reconcile(&self, root_id: &str, config: &AppConfig) -> Result<IndexJob> {
-        self.scan_impl(root_id, config, None, false)
+        self.scan_impl(root_id, || config.clone(), None, false)
     }
 
     pub fn scan_paths(
@@ -746,17 +746,33 @@ impl Engine {
         paths: &[PathBuf],
         config: &AppConfig,
     ) -> Result<IndexJob> {
-        self.scan_impl(root_id, config, Some(paths), true)
+        self.scan_impl(root_id, || config.clone(), Some(paths), true)
+    }
+
+    pub(crate) fn scan_current(
+        &self,
+        root_id: &str,
+        config: &RwLock<AppConfig>,
+        paths: Option<&[PathBuf]>,
+        force_hash: bool,
+    ) -> Result<IndexJob> {
+        self.scan_impl(
+            root_id,
+            || config.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            paths,
+            force_hash,
+        )
     }
 
     fn scan_impl(
         &self,
         root_id: &str,
-        config: &AppConfig,
+        settings: impl FnOnce() -> AppConfig,
         paths: Option<&[PathBuf]>,
         force_hash: bool,
     ) -> Result<IndexJob> {
         let _mutation = lock(&self.mutation)?;
+        let config = settings();
         let root = self
             .list_root_registrations()?
             .into_iter()
@@ -776,7 +792,7 @@ impl Engine {
             "UPDATE roots SET status='indexing',error=NULL WHERE id=?1",
             [root_id],
         )?;
-        let result = self.scan_inner(&root, config, &mut job, paths, force_hash);
+        let result = self.scan_inner(&root, &config, &mut job, paths, force_hash);
         if let Err(error) = &result {
             job.errors.push(format!("{error:#}"));
         }
@@ -1993,6 +2009,30 @@ mod tests {
             query: query.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn scan_selects_configuration_under_the_mutation_lock() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let content = "indexed document ".repeat(30);
+        fs::write(folder.path().join("notes.txt"), content)?;
+        let config = || {
+            assert!(matches!(
+                engine.mutation.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            let mut config = AppConfig::default();
+            config.rag.chunk_size = 100;
+            config.rag.chunk_overlap = 0;
+            config
+        };
+        let job = engine.scan_impl(&root.id, config, None, true)?;
+        assert_eq!(job.status, "completed");
+        assert!(engine.status()?.chunks > 1);
+        Ok(())
     }
 
     #[test]

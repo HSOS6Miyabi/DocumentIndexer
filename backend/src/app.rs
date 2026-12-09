@@ -505,30 +505,34 @@ async fn put_config(
     State(state): State<Arc<AppState>>,
     Json(config): Json<AppConfig>,
 ) -> ApiResult<Json<AppConfig>> {
-    let previous = state.config.get();
-    crate::ocr::validate_config(&config.indexing.ocr)?;
-    if config.indexing.ocr.enabled
-        && (!previous.indexing.ocr.enabled
-            || previous.indexing.ocr.languages != config.indexing.ocr.languages)
-    {
-        let engine = state.engine.clone();
-        let languages = config.indexing.ocr.languages.clone();
-        blocking(move || engine.ocr_capabilities().validate_languages(&languages)).await?;
-    }
-    let store = state.config.clone();
-    let saved = blocking(move || store.save(config)).await?;
-    if previous.rag.chunk_size != saved.rag.chunk_size
-        || previous.rag.chunk_overlap != saved.rag.chunk_overlap
-        || previous.indexing.exclude_patterns != saved.indexing.exclude_patterns
-        || previous.indexing.max_file_size_mb != saved.indexing.max_file_size_mb
-        || previous.indexing.ocr != saved.indexing.ocr
-        || crate::vision::settings_changed(&previous, &state.config.get())
-    {
-        let engine = state.engine.clone();
-        for root in blocking(move || engine.list_root_registrations()).await? {
-            state.monitor.request_scan(&root.id)?;
+    let saved = blocking(move || {
+        let check = |previous: &AppConfig, current: &AppConfig| {
+            if current.indexing.ocr.enabled
+                && (!previous.indexing.ocr.enabled
+                    || previous.indexing.ocr.languages != current.indexing.ocr.languages)
+            {
+                state
+                    .engine
+                    .ocr_capabilities()
+                    .validate_languages(&current.indexing.ocr.languages)?;
+            }
+            let rescan = previous.rag.chunk_size != current.rag.chunk_size
+                || previous.rag.chunk_overlap != current.rag.chunk_overlap
+                || previous.indexing.exclude_patterns != current.indexing.exclude_patterns
+                || previous.indexing.max_file_size_mb != current.indexing.max_file_size_mb
+                || previous.indexing.ocr != current.indexing.ocr
+                || crate::vision::settings_changed(previous, current);
+            Ok(rescan)
+        };
+        let (saved, rescan) = state.config.save_with_validation(config, check)?;
+        if rescan {
+            for root in state.engine.list_root_registrations()? {
+                state.monitor.request_scan(&root.id)?;
+            }
         }
-    }
+        Ok(saved)
+    })
+    .await?;
     Ok(Json(saved))
 }
 async fn roots(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<SourceRoot>>> {
@@ -888,6 +892,68 @@ async fn static_asset(method: Method, uri: axum::http::Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_config_request_still_rescans_unwatched_libraries() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let data = tempfile::tempdir()?;
+            let folder = tempfile::tempdir()?;
+            let content = "indexed document ".repeat(30);
+            std::fs::write(folder.path().join("notes.txt"), content)?;
+            let state = AppState::open(data.path(), None, vec![], vec![])?;
+            state
+                .engine
+                .add_root(folder.path().to_str().unwrap(), None, false)?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if state.engine.list_roots()?[0].status == "ready" {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await??;
+            assert_eq!(state.engine.status()?.chunks, 1);
+
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = blocked.blocking_recv();
+            });
+            ready.await?;
+            let mut config = state.config.get();
+            config.rag.chunk_size = 100;
+            config.rag.chunk_overlap = 0;
+            let mut request = Box::pin(put_config(State(state.clone()), Json(config)));
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("configuration saved while the blocking worker was occupied"),
+                () = tokio::task::yield_now() => {}
+            }
+            drop(request);
+            let _ = release.send(());
+            blocker.await?;
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if state.config.get().rag.chunk_size == 100
+                        && state.engine.status()?.chunks > 1
+                        && state.engine.list_roots()?[0].status == "ready"
+                    {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await??;
+            Ok(())
+        })
+    }
 
     #[tokio::test]
     async fn cancelling_rebuild_keeps_the_lock_until_database_cleanup_finishes() -> Result<()> {

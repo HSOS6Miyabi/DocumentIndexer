@@ -235,15 +235,9 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                 if let Some(id) = due {
                     if let Some(job) = pending.remove(&id) {
                         let full = job.paths.is_none();
-                        let result = match job.paths {
-                            Some(paths) => engine.scan_paths(
-                                &id,
-                                &paths.into_iter().collect::<Vec<_>>(),
-                                &settings,
-                            ),
-                            None if job.force => engine.scan(&id, &settings),
-                            None => engine.reconcile(&id, &settings),
-                        };
+                        let force = job.force || !full;
+                        let paths = job.paths.map(|paths| paths.into_iter().collect::<Vec<_>>());
+                        let result = engine.scan_current(&id, &config, paths.as_deref(), force);
                         if full {
                             last_full.insert(id, Instant::now());
                         }
