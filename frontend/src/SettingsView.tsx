@@ -57,6 +57,18 @@ export default function SettingsView({
   const [visionResult, setVisionResult] = useState('');
   const [visionReasoning, setVisionReasoning] = useState('');
   const visionModel = draft.models.find((model) => model.id === draft.indexing.vision?.model_id);
+  const visionModelKey = JSON.stringify(visionModel ?? null);
+  const visionRequest = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setVisionTesting(false);
+    setVisionResult('');
+    setVisionReasoning('');
+    setVisionEffort('');
+    return () => {
+      visionRequest.current?.abort();
+      visionRequest.current = null;
+    };
+  }, [visionModelKey]);
   const [rebuilding, setRebuilding] = useState(false);
   const [error, setError] = useState('');
   const [confirmRebuild, setConfirmRebuild] = useState(false);
@@ -232,23 +244,35 @@ export default function SettingsView({
   }
   async function testVision() {
     const id = draft.indexing.vision?.model_id;
-    if (!id || visionTesting) return;
+    if (!id || visionRequest.current) return;
+    const request = new AbortController();
+    visionRequest.current = request;
     setVisionTesting(true);
     setVisionResult('');
     setVisionReasoning('');
     try {
       const parameters = reasoningOverride(visionModel, visionEffort);
-      const result = await post<{ ok: boolean; description: string; reasoning?: string }>(
+      const result = await api<{ ok: boolean; description: string; reasoning?: string }>(
         '/providers/test',
-        { id, vision: true, ...(visionEffort ? { parameters } : {}) },
+        {
+          method: 'POST',
+          body: JSON.stringify({ id, vision: true, ...(visionEffort ? { parameters } : {}) }),
+          signal: request.signal,
+        },
       );
+      if (request.signal.aborted || visionRequest.current !== request) return;
       setVisionResult(result.description);
       setVisionReasoning(result.reasoning || '');
       notify('视觉模型连接成功');
     } catch (error) {
-      notify(errorText(error), 'error');
+      if (!request.signal.aborted && visionRequest.current === request) {
+        notify(errorText(error), 'error');
+      }
     } finally {
-      setVisionTesting(false);
+      if (visionRequest.current === request) {
+        visionRequest.current = null;
+        setVisionTesting(false);
+      }
     }
   }
   async function rebuild() {
@@ -683,7 +707,7 @@ export default function SettingsView({
                     aria-label="视觉模型"
                     value={draft.indexing.vision?.model_id ?? ''}
                     disabled={visionTesting}
-                    onChange={(e) => { setVisionResult(''); setVisionReasoning(''); setVisionEffort(''); indexing('vision', { max_images: draft.indexing.vision?.max_images ?? 20, model_id: e.target.value || null }); }}
+                    onChange={(e) => indexing('vision', { max_images: draft.indexing.vision?.max_images ?? 20, model_id: e.target.value || null })}
                   >
                     <option value="">关闭视觉分析</option>
                     {draft.models.filter((model) => model.kind === 'llm' && (['openai_chat', 'openai_responses', 'anthropic', 'ollama'].includes(model.protocol) || (model.protocol === 'custom' && JSON.stringify(model.request_template).includes('"{{messages}}"')))).map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}

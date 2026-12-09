@@ -946,6 +946,82 @@ test('a delayed history request cannot replace a newly started conversation', as
   await expect(page.getByText('之前的历史回答')).toHaveCount(0);
 });
 
+test('opening a conversation times out and supports retry', async ({ page }) => {
+  await setup(page);
+  const conversation = {
+    id: 'slow-history',
+    title: '缓慢的历史对话',
+    updated_at: '2026-11-27T10:00:00Z',
+    messages: [],
+  };
+  await page.route('**/api/conversations', (route) => route.fulfill({ json: [conversation] }));
+  let requests = 0;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/conversations/slow-history', async (route) => {
+    if (++requests === 1) {
+      await pending;
+      await route.fulfill({ json: conversation }).catch(() => {});
+      return;
+    }
+    await route.fulfill({
+      json: {
+        ...conversation,
+        messages: [{
+          id: 'restored-history',
+          role: 'assistant',
+          content: '重新读取的历史回答',
+          reasoning: '',
+          sources: [],
+          created_at: conversation.updated_at,
+          interrupted: false,
+        }],
+      },
+    });
+  });
+  await page.reload();
+  await page.clock.install();
+  const openHistory = async () => {
+    const mobile = page.getByRole('button', { name: '打开导航' });
+    if (await mobile.isVisible()) await mobile.click();
+    await page.getByRole('button', { name: conversation.title, exact: true }).click();
+  };
+  try {
+    await openHistory();
+    await expect.poll(() => requests).toBe(1);
+    await page.clock.fastForward(15001);
+    await expect(page.getByText('对话读取超时，请重试。', { exact: true })).toBeVisible();
+    await openHistory();
+    await expect(page.getByText('重新读取的历史回答', { exact: true })).toBeVisible();
+    expect(requests).toBe(2);
+  } finally {
+    release();
+  }
+});
+
+test('long conversation titles preserve the history icon size', async ({ page }) => {
+  await setup(page);
+  const titles = ['短标题', '很长的历史对话标题'.repeat(10)];
+  await page.route('**/api/conversations', (route) => route.fulfill({
+    json: titles.map((title, index) => ({
+      id: 'history-' + index,
+      title,
+      updated_at: '2026-11-27T10:00:00Z',
+      messages: [],
+    })),
+  }));
+  await page.reload();
+  const mobile = page.getByRole('button', { name: '打开导航' });
+  if (await mobile.isVisible()) await mobile.click();
+  for (const title of titles) {
+    const button = page.getByRole('button', { name: title, exact: true });
+    await expect(button).toBeVisible();
+    const width = await button.locator('svg').evaluate((element) => element.getBoundingClientRect().width);
+    expect(width).toBeCloseTo(14);
+  }
+  await noOverflow(page);
+});
+
 test('a removed library stays explicit until the chat scope is confirmed', async ({ page }) => {
   const state = await setup(page);
   await page.getByRole('button', { name: '全部资料库', exact: true }).click();
@@ -2369,6 +2445,49 @@ test('vision settings persist model and per-document limit', async ({ page }) =>
   await page.getByRole('tab', { name: '索引与监听' }).click();
   await expect(page.getByRole('combobox', { name: '视觉模型', exact: true })).toHaveValue('llm1');
   await expect(page.getByRole('spinbutton', { name: /每份文档分析数量上限/ })).toHaveValue('12');
+});
+
+test('restoring vision settings cancels obsolete tests and clears results', async ({ page }) => {
+  await setup(page);
+  await navigate(page, '模型与设置');
+  await page.getByRole('tab', { name: '索引与监听' }).click();
+  const select = page.getByRole('combobox', { name: '视觉模型', exact: true });
+  const testButton = page.getByRole('button', { name: '测试视觉模型', exact: true });
+  const restore = page.getByRole('button', { name: '还原未保存修改' });
+  const result = page.getByRole('region', { name: '视觉模型测试结果' });
+  let calls = 0;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/providers/test', async (route) => {
+    const call = ++calls;
+    expect(route.request().postDataJSON()).toMatchObject({ id: 'llm1', vision: true });
+    if (call === 2) await pending;
+    await route.fulfill({ json: { ok: true, description: call === 2 ? '过期测试结果' : '有效测试结果', reasoning: '图片分析' } }).catch(() => {});
+  });
+  try {
+    await select.selectOption('llm1');
+    await testButton.click();
+    await expect(result).toHaveText('有效测试结果');
+    await restore.click();
+    await expect(select).toHaveValue('');
+    await expect(result).toHaveCount(0);
+
+    await select.selectOption('llm1');
+    await testButton.click();
+    await expect.poll(() => calls).toBe(2);
+    await restore.click();
+    await expect(select).toHaveValue('');
+    await expect(select).toBeEnabled();
+    await select.selectOption('llm1');
+    await testButton.click();
+    await expect(result).toHaveText('有效测试结果');
+    expect(calls).toBe(3);
+    release();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(result).toHaveText('有效测试结果');
+  } finally {
+    release();
+  }
 });
 
 test('visual search result displays the exact embedded image', async ({ page }, info) => {
