@@ -75,6 +75,7 @@ export default function App() {
   const [historyBusy, setHistoryBusy] = useState(false);
   const historyFilter = useRef('');
   const historyOffset = useRef(0);
+  const historyRetryAppend = useRef(false);
   const historyListRequest = useRef<AbortController | null>(null);
   const [initialConversation, setInitialConversation] = useState<Conversation | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -149,8 +150,10 @@ export default function App() {
       if (historyRevision.current === revision && !controller.signal.aborted)
         applyHistoryPage(next, offset);
     } catch (error) {
-      if (historyRevision.current === revision)
+      if (historyRevision.current === revision) {
+        historyRetryAppend.current = append;
         setHistoryError(controller.signal.aborted ? '历史记录读取超时，请重试。' : errorText(error));
+      }
     } finally {
       clearTimeout(timeout);
       if (historyListRequest.current === controller) {
@@ -404,7 +407,7 @@ export default function App() {
           {historyError && (
             <div className="history-error" role="alert">
               <span>{historyError}</span>
-              <button className="text-button" onClick={() => void refreshHistory(historyOffset.current > 0 && historyMore)}>重试</button>
+              <button className="text-button" onClick={() => void refreshHistory(historyRetryAppend.current)}>重试</button>
             </div>
           )}
           {conversations.length === 0 ? (
