@@ -210,7 +210,13 @@ fn directory_page(
         root_id: listing.root_id.clone(),
         path: listing.path.clone(),
         parent: listing.parent.clone(),
-        entries: listing.entries.iter().skip(offset).take(limit).cloned().collect(),
+        entries: listing
+            .entries
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect(),
         total: listing.total,
         offset,
         next_offset: (next < listing.total).then_some(next),
@@ -573,7 +579,8 @@ impl Engine {
             let bytes = directory_snapshot_bytes(&listing);
             if bytes <= DIRECTORY_SNAPSHOT_BYTES {
                 let mut snapshots = lock(&self.directory_snapshots)?;
-                snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+                snapshots
+                    .retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
                 let mut used: usize = snapshots.values().map(|snapshot| snapshot.bytes).sum();
                 while snapshots.len() >= DIRECTORY_SNAPSHOT_LIMIT
                     || used.saturating_add(bytes) > DIRECTORY_SNAPSHOT_BYTES
@@ -605,11 +612,7 @@ impl Engine {
         Ok(page)
     }
 
-    fn collect_directory_listing(
-        &self,
-        root_id: &str,
-        relative: &str,
-    ) -> Result<DirectoryListing> {
+    fn collect_directory_listing(&self, root_id: &str, relative: &str) -> Result<DirectoryListing> {
         let relative = normalize_directory_path(relative)?;
         let scope = DirectoryScope {
             root_id: root_id.into(),

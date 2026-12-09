@@ -66,10 +66,12 @@ async fn persist_user_message(
     root_ids: Vec<String>,
 ) -> ApiResult<ActiveChat> {
     blocking(move || {
-        guard
-            .state
-            .conversations
-            .append_with_scope(&guard.id, &message, directory.as_ref(), &root_ids)?;
+        guard.state.conversations.append_with_scope(
+            &guard.id,
+            &message,
+            directory.as_ref(),
+            &root_ids,
+        )?;
         Ok(guard)
     })
     .await

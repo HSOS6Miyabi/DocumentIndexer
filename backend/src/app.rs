@@ -785,11 +785,18 @@ async fn list_conversations(
 ) -> ApiResult<Json<Vec<Conversation>>> {
     let limit = request.limit.unwrap_or(100);
     if !(1..=500).contains(&limit) || request.q.chars().count() > 200 {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "历史列表查询参数无效".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "历史列表查询参数无效".into(),
+        ));
     }
     Ok(Json(
-        blocking(move || state.conversations.list_page(request.q.trim(), request.offset, limit))
-            .await?,
+        blocking(move || {
+            state
+                .conversations
+                .list_page(request.q.trim(), request.offset, limit)
+        })
+        .await?,
     ))
 }
 #[derive(Deserialize)]
@@ -822,12 +829,19 @@ async fn get_conversation(
 ) -> ApiResult<Json<Conversation>> {
     let limit = request.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "历史消息分页参数无效".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "历史消息分页参数无效".into(),
+        ));
     }
     Ok(Json(
-        blocking(move || state.conversations.get_page(&id, limit, request.before.as_deref()))
-            .await?
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "对话不存在".into()))?,
+        blocking(move || {
+            state
+                .conversations
+                .get_page(&id, limit, request.before.as_deref())
+        })
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "对话不存在".into()))?,
     ))
 }
 async fn delete_conversation(

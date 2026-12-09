@@ -123,7 +123,11 @@ impl ConversationStore {
             } else {
                 None
             };
-            let fetch_limit = if limit < 0 { -1 } else { limit.saturating_add(1) };
+            let fetch_limit = if limit < 0 {
+                -1
+            } else {
+                limit.saturating_add(1)
+            };
             let mut statement = connection.prepare(
                 "SELECT body FROM messages WHERE conversation_id=?1
                  AND (?2 IS NULL OR seq<?2) ORDER BY seq DESC LIMIT ?3",
