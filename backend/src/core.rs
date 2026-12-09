@@ -2162,15 +2162,21 @@ mod tests {
         engine.save_embeddings("model-b", vec![(chunks[0].0.clone(), vec![1.0, 0.0])])?;
         assert_eq!(engine.status()?.embedded_chunks, 2);
         assert_eq!(
-            engine.status_for_embedding(Some("model-a"))?.embedded_chunks,
+            engine
+                .status_for_embedding(Some("model-a"))?
+                .embedded_chunks,
             2
         );
         assert_eq!(
-            engine.status_for_embedding(Some("model-b"))?.embedded_chunks,
+            engine
+                .status_for_embedding(Some("model-b"))?
+                .embedded_chunks,
             1
         );
         assert_eq!(
-            engine.status_for_embedding(Some("missing"))?.embedded_chunks,
+            engine
+                .status_for_embedding(Some("missing"))?
+                .embedded_chunks,
             0
         );
         assert_eq!(engine.status_for_embedding(None)?.embedded_chunks, 0);
