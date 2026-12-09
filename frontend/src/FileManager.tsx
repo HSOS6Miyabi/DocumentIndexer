@@ -4,7 +4,7 @@ import {
   Pencil, Scissors, Trash2, Upload, FilePenLine, ArrowRightLeft, FileUp, X, ArchiveRestore, Link2, Info, RotateCcw, FileArchive, FolderArchive, MoreHorizontal,
 } from 'lucide-react';
 import type { DirectoryEntry, DirectoryEntries, FileClipboard, FileOperationReport, SourceRoot } from './types';
-import { api, authHeaders, errorText, post, requireOk, saveDownload } from './api';
+import { ApiError, api, authHeaders, errorText, post, requireOk, saveDownload } from './api';
 import { Button, Field, Modal, Select, TextInput } from './ui';
 import FileContextMenu, { type FileMenuItem } from './FileContextMenu';
 import { newId } from './id';
@@ -91,6 +91,8 @@ export default function FileManager(props: Props) {
   const [destinationEntries, setDestinationEntries] = useState<DirectoryEntries | null>(null);
   const [destinationError, setDestinationError] = useState('');
   const [destinationBusy, setDestinationBusy] = useState(false);
+  const currentDestination = destinationEntries?.root_id === destinationRoot && destinationEntries.path === destinationPath
+    ? destinationEntries : null;
   const [text, setText] = useState<TextDocument | null>(null);
   const [originalText, setOriginalText] = useState('');
   const [trash, setTrash] = useState<TrashEntry[] | null>(null);
@@ -138,8 +140,14 @@ export default function FileManager(props: Props) {
     setDestinationBusy(true);
     try {
       const query = new URLSearchParams({ path: destinationPath, offset: String(offset), limit: '200' });
+      if (offset > 0 && currentDestination?.snapshot_id) query.set('snapshot_id', currentDestination.snapshot_id);
       const value = await api<DirectoryEntries>(endpoint(destinationRoot, 'entries?' + query), { signal: request.signal });
       if (request.signal.aborted || destinationRequest.current !== request) return;
+      if (value.path !== destinationPath) {
+        setDestinationEntries(value);
+        setDestinationPath(value.path);
+        return;
+      }
       setDestinationEntries((previous) => {
         if (!offset || previous?.root_id !== value.root_id || previous.path !== value.path) return value;
         const entries = new Map(previous.entries.map((entry) => [entry.path, entry]));
@@ -147,7 +155,10 @@ export default function FileManager(props: Props) {
         return { ...value, entries: [...entries.values()] };
       });
     } catch (error) {
-      if (!request.signal.aborted) setDestinationError(errorText(error));
+      if (!request.signal.aborted && destinationRequest.current === request) {
+        if (offset > 0 && error instanceof ApiError && error.status === 409) setDestinationEntries(null);
+        setDestinationError(errorText(error));
+      }
     } finally {
       if (!request.signal.aborted && destinationRequest.current === request) setDestinationBusy(false);
     }
@@ -191,6 +202,9 @@ export default function FileManager(props: Props) {
     setRenameReplace('');
     setDestinationRoot(root.id);
     setDestinationPath(path);
+    setDestinationEntries(null);
+    setDestinationError('');
+    setDestinationBusy(false);
     setText(null);
     setReplacement(null);
     setDialogError('');
@@ -565,7 +579,7 @@ export default function FileManager(props: Props) {
   };
   const requiresName = dialog === 'file' || dialog === 'folder' || dialog === 'rename' || dialog === 'duplicate' || dialog === 'link' || dialog === 'compress' || dialog === 'extract';
   const invalid = requiresName && !name.trim() || dialog === 'batchRename' && selected.some((entry) => !renameNames[entry.path]?.trim()) || dialog === 'link' && !linkTarget.trim() || dialog === 'edit' && !text ||
-    dialog === 'replace' && !replacement || destinationDialog && (!destinationEntries || destinationBusy);
+    dialog === 'replace' && !replacement || destinationDialog && (!currentDestination || destinationBusy);
 
   return (
     <section className="file-manager" aria-label="文件管理">
@@ -721,9 +735,9 @@ export default function FileManager(props: Props) {
                 {destinationBusy && <p role="status">正在读取目标目录…</p>}
                 {destinationError && <div className="error-card"><p role="alert">{destinationError}</p><Button type="button" variant="secondary" disabled={busy || destinationBusy} onClick={() => void loadDestination()}>重新读取目标目录</Button></div>}
                 <div className="file-destination-list">
-                  {destinationEntries?.entries.filter((entry) => entry.kind === 'directory').map((entry) => <Button type="button" key={entry.path} variant="ghost" disabled={busy} onClick={() => setDestinationPath(entry.path)}><FolderOpen size={16} />{entry.name}</Button>)}
+                  {currentDestination?.entries.filter((entry) => entry.kind === 'directory').map((entry) => <Button type="button" key={entry.path} variant="ghost" disabled={busy} onClick={() => setDestinationPath(entry.path)}><FolderOpen size={16} /><span>{entry.name}</span></Button>)}
                 </div>
-                {destinationEntries?.next_offset != null && <Button type="button" variant="secondary" busy={destinationBusy} disabled={busy} onClick={() => void loadDestination(destinationEntries.next_offset!)}>加载更多目标目录</Button>}
+                {currentDestination?.next_offset != null && <Button type="button" variant="secondary" busy={destinationBusy} disabled={busy} onClick={() => void loadDestination(currentDestination.next_offset!)}>加载更多目标目录</Button>}
                 <p className="field-hint">同名目标会保留原有文件，并报告冲突。</p>
               </div>
             )}
