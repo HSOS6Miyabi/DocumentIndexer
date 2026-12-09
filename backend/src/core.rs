@@ -2496,10 +2496,8 @@ mod tests {
                 ..Default::default()
             };
             engine.save_job(&interrupted)?;
-            lock(&engine.db)?.execute(
-                "UPDATE roots SET status='indexing' WHERE id=?1",
-                [&root_id],
-            )?;
+            lock(&engine.db)?
+                .execute("UPDATE roots SET status='indexing' WHERE id=?1", [&root_id])?;
         }
 
         let engine = Engine::open(data.path())?;
