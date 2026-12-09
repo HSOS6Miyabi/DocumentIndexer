@@ -1752,3 +1752,52 @@ async fn document_http_pagination_preserves_unicode_and_validates_bounds() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
     }
 }
+
+#[tokio::test]
+async fn browse_directories_returns_sorted_pages_and_validates_limits() {
+    let app = Application::start().await;
+    let path = app.directory.path().join("browse");
+    fs::create_dir(&path).unwrap();
+    for name in ["zulu", "alpha", "middle", "beta", "gamma", ".hidden"] {
+        fs::create_dir(path.join(name)).unwrap();
+    }
+    fs::write(path.join("file.txt"), "not a directory").unwrap();
+    let path = path.to_str().unwrap();
+
+    for (offset, names, next) in [
+        ("0", json!(["alpha", "beta"]), json!(2)),
+        ("2", json!(["gamma", "middle"]), json!(4)),
+        ("4", json!(["zulu"]), Value::Null),
+        ("6", json!([]), Value::Null),
+    ] {
+        let result = json_response(
+            app.client
+                .get(format!("{}/api/browse", app.url))
+                .query(&[("path", path), ("offset", offset), ("limit", "2")])
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let listed: Vec<_> = result["directories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].clone())
+            .collect();
+        assert_eq!(json!(listed), names);
+        assert_eq!(result["total"], json!(5));
+        assert_eq!(result["next_offset"], next);
+    }
+
+    for limit in ["0", "2001"] {
+        let response = app
+            .client
+            .get(format!("{}/api/browse", app.url))
+            .query(&[("path", path), ("limit", limit)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}

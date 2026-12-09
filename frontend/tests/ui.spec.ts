@@ -571,6 +571,54 @@ test('directory selection requires browsing the edited path and preserves spaces
   await expect.poll(() => state.created[0]?.path).toBe('/documents/research ');
 });
 
+test('directory browser keeps loaded pages and retries a failed page', async ({ page }) => {
+  await setup(page, false);
+  let attempts = 0;
+  const offsets: number[] = [];
+  await page.route(/\/api\/browse(?:\?|$)/, async (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const path = query.get('path') || '/documents';
+    const offset = Number(query.get('offset'));
+    offsets.push(offset);
+    expect(query.get('limit')).toBe('200');
+    if (offset === 2 && ++attempts === 1) {
+      return route.fulfill({ status: 503, json: { error: '读取失败' } });
+    }
+    const names = path === '/documents' ? (offset === 0 ? ['alpha', 'beta'] : ['zulu']) : [];
+    return route.fulfill({
+      json: {
+        path,
+        parent: '/documents',
+        directories: names.map((name) => ({ name, path: path + '/' + name })),
+        next_offset: path === '/documents' && offset === 0 ? 2 : null,
+      },
+    });
+  });
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '添加文件夹', exact: true }).click();
+  await page.getByRole('button', { name: '浏览服务器目录' }).click();
+  const dialog = page.getByRole('dialog', { name: '选择资料文件夹' });
+  const first = dialog.getByRole('button', { name: 'alpha', exact: true });
+  await expect(first).toBeVisible();
+  await dialog.getByRole('button', { name: '加载更多子文件夹' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('读取失败');
+  await expect(first).toBeVisible();
+  await dialog.getByRole('button', { name: '重试加载子文件夹' }).click();
+  const last = dialog.getByRole('button', { name: 'zulu', exact: true });
+  await expect(last).toBeVisible();
+  await expect(first).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '加载更多子文件夹' })).toHaveCount(0);
+  await noOverflow(page);
+  await last.click();
+  await expect(dialog.getByText('这个目录没有子文件夹')).toBeVisible();
+  await expect(first).toHaveCount(0);
+  expect(offsets.slice(0, -3).length).toBeGreaterThan(0);
+  expect(offsets.slice(0, -3).every((offset) => offset === 0)).toBe(true);
+  expect(offsets.slice(-3)).toEqual([2, 2, 0]);
+  await dialog.getByRole('button', { name: '选择当前文件夹' }).click();
+  await expect(page.getByRole('textbox', { name: '文件夹路径' })).toHaveValue('/documents/zulu');
+});
+
 test('dark theme, MCP configuration and indexing settings fit smaller screens', async ({
   page,
 }, info) => {

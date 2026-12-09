@@ -13,7 +13,7 @@
 | POST | `/api/roots/{id}/scan` | 安排内容核对 |
 | GET | `/api/roots/{id}/entries?path=&offset=0&limit=200` | 浏览资料库中的文件夹和文件 |
 | GET | `/api/jobs` | 最近的索引任务 |
-| GET | `/api/browse?path=...` | 列出服务器目录中的子文件夹 |
+| GET | `/api/browse?path=...&offset=0&limit=200` | 按名称排序并分页列出服务器目录中的子文件夹 |
 | POST | `/api/search` | 经典、向量或混合检索 |
 | GET | `/api/documents/{id}?offset=0&limit=50000` | 分页读取文档正文 |
 | POST | `/api/providers/test` | 测试已保存模型的接口 |
@@ -21,6 +21,8 @@
 | GET、POST | `/api/conversations` | 列出或建立对话 |
 | GET、PATCH、DELETE | `/api/conversations/{id}` | 读取、重命名或删除对话 |
 | POST | `/api/chat` | 检索资料并流式生成回答 |
+
+服务器目录浏览接口的 `offset` 默认为 0，`limit` 默认为 2000，取值范围为 1 至 2000。响应包含 `path`、`parent`、`directories`、`total`、`offset` 和 `next_offset`。当 `next_offset` 不为 `null` 时，可以使用它读取下一页。
 
 模型密钥在配置读取响应中显示为空字符串，`has_api_key` 表示是否已保存。保存模型时，空密钥保留已有值；`clear_api_key: true` 清除密钥。敏感请求头返回 `__SAVED_SECRET__`，再次保存该标记时保留原值。
 

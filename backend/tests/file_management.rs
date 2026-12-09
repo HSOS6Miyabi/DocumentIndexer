@@ -187,13 +187,39 @@ async fn full_file_lifecycle_and_index_updates_without_watcher() {
             .join("source/folder/renamed.md")
             .is_file()
     );
+    let before_copy = app.state.engine.list_jobs().unwrap();
     succeeded(&app.operation(&app.source, json!({"action":"transfer","paths":["folder"],"destination_root":app.target,"directory":"","move_files":false})).await);
+    let after_copy = app.state.engine.list_jobs().unwrap();
+    let new_jobs: Vec<_> = after_copy
+        .iter()
+        .filter(|job| !before_copy.iter().any(|previous| previous.id == job.id))
+        .collect();
+    assert_eq!(new_jobs.len(), 1);
+    assert_eq!(new_jobs[0].root_id, app.target);
+    assert!(
+        !app.state
+            .engine
+            .keyword_search(
+                &SearchRequest {
+                    query: "QuantumFileLifecycle".into(),
+                    root_ids: vec![app.target.clone()],
+                    ..Default::default()
+                },
+                20,
+            )
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         fs::read_to_string(app.directory.path().join("target/folder/renamed.md")).unwrap(),
         content
     );
     let conflict = app.operation(&app.source, json!({"action":"transfer","paths":["folder"],"destination_root":app.target,"directory":"","move_files":false})).await;
     assert!(conflict["items"][0]["error"].is_string());
+    assert_eq!(
+        app.state.engine.list_jobs().unwrap().len(),
+        after_copy.len()
+    );
     let (status, data) = app
         .request("GET", &app.target, "file?path=folder", Body::empty(), false)
         .await;

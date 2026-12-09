@@ -2,11 +2,14 @@ import { useEffect, useState } from 'react';
 import { ArrowLeft, ChevronRight, Folder, FolderOpen, LoaderCircle } from 'lucide-react';
 import { api, errorText } from './api';
 import { Button, Modal, TextInput } from './ui';
+
 interface DirectoryListing {
   path: string;
   parent: string | null;
   directories: { name: string; path: string }[];
+  next_offset?: number | null;
 }
+
 export default function DirectoryBrowser({
   initialPath,
   onClose,
@@ -18,22 +21,31 @@ export default function DirectoryBrowser({
 }) {
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [path, setPath] = useState(initialPath);
-  const [requestedPath, setRequestedPath] = useState(initialPath);
+  const [request, setRequest] = useState({ path: initialPath, offset: 0 });
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
-  const [refreshKey, setRefreshKey] = useState(0);
+  const nextOffset = listing?.next_offset;
+  const retryMore = request.offset > 0 && !!error;
+
   useEffect(() => {
     const controller = new AbortController();
-    setBusy(true);
-    setError('');
-    api<DirectoryListing>(
-      `/browse${requestedPath ? `?path=${encodeURIComponent(requestedPath)}` : ''}`,
-      { signal: controller.signal },
-    )
+    const query = new URLSearchParams({ offset: String(request.offset), limit: '200' });
+    if (request.path) query.set('path', request.path);
+    api<DirectoryListing>('/browse?' + query, { signal: controller.signal })
       .then((data) => {
         if (controller.signal.aborted) return;
-        setListing(data);
-        setPath(data.path);
+        if (request.offset === 0) {
+          setListing(data);
+          setPath(data.path);
+        } else {
+          if (data.path !== request.path) throw new Error('目录已变化，请重新浏览。');
+          setListing((previous) => {
+            if (!previous || previous.path !== data.path) return data;
+            const directories = new Map(previous.directories.map((entry) => [entry.path, entry]));
+            for (const entry of data.directories) directories.set(entry.path, entry);
+            return { ...data, directories: [...directories.values()] };
+          });
+        }
       })
       .catch((error) => {
         if (!controller.signal.aborted) setError(errorText(error));
@@ -42,7 +54,23 @@ export default function DirectoryBrowser({
         if (!controller.signal.aborted) setBusy(false);
       });
     return () => controller.abort();
-  }, [requestedPath, refreshKey]);
+  }, [request]);
+
+  function browse(nextPath: string) {
+    setBusy(true);
+    setError('');
+    setListing(null);
+    setRequest({ path: nextPath, offset: 0 });
+  }
+
+  function loadMore() {
+    const offset = retryMore ? request.offset : nextOffset;
+    if (!listing || busy || offset == null) return;
+    setBusy(true);
+    setError('');
+    setRequest({ path: listing.path, offset });
+  }
+
   return (
     <Modal title="选择资料文件夹" description="浏览后端所在计算机上的目录。" onClose={onClose}>
       <div className="modal-body browser-body">
@@ -50,9 +78,7 @@ export default function DirectoryBrowser({
           className="browser-location"
           onSubmit={(e) => {
             e.preventDefault();
-            if (busy) return;
-            setRequestedPath(path);
-            setRefreshKey((value) => value + 1);
+            if (!busy) browse(path);
           }}
         >
           <TextInput
@@ -70,7 +96,7 @@ export default function DirectoryBrowser({
           <button
             className="browser-parent"
             disabled={busy}
-            onClick={() => setRequestedPath(listing.parent!)}
+            onClick={() => browse(listing.parent!)}
           >
             <ArrowLeft size={14} />
             上一级
@@ -81,16 +107,16 @@ export default function DirectoryBrowser({
             {error}
           </p>
         )}
-        <div className="directory-list">
-          {busy ? (
+        <div className="directory-list" aria-busy={busy}>
+          {busy && !listing ? (
             <div className="directory-loading">
               <LoaderCircle className="spin" size={22} />
               正在读取目录…
             </div>
-          ) : !error && listing ? (
+          ) : listing ? (
             listing.directories.length ? (
               listing.directories.map((directory) => (
-                <button key={directory.path} onClick={() => setRequestedPath(directory.path)}>
+                <button key={directory.path} disabled={busy} onClick={() => browse(directory.path)}>
                   <Folder size={17} />
                   <span>{directory.name}</span>
                   <ChevronRight size={15} />
@@ -104,15 +130,22 @@ export default function DirectoryBrowser({
             )
           ) : null}
         </div>
+        {listing && (nextOffset != null || retryMore) && (
+          <div className="directory-pagination">
+            <Button type="button" variant="secondary" busy={busy} onClick={loadMore}>
+              {retryMore ? '重试加载子文件夹' : '加载更多子文件夹'}
+            </Button>
+          </div>
+        )}
       </div>
       <div className="modal-actions">
         <Button variant="secondary" onClick={onClose}>
           取消
         </Button>
         <Button
-          disabled={busy || !listing || path !== listing.path || !!error}
+          disabled={busy || !listing || path !== listing.path}
           onClick={() => {
-            if (!busy && !error && listing && path === listing.path) onSelect(listing.path);
+            if (!busy && listing && path === listing.path) onSelect(listing.path);
           }}
         >
           选择当前文件夹
