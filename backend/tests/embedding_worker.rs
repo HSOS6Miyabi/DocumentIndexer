@@ -111,7 +111,7 @@ impl Application {
                 ..Default::default()
             })
             .collect();
-        state.config.save(config.clone()).unwrap();
+        let config = state.config.save(config).unwrap();
         let folder = directory.path().join("documents");
         fs::create_dir(&folder).unwrap();
         fs::write(

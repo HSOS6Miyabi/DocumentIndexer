@@ -149,7 +149,16 @@ impl ConversationStore {
     }
 
     pub fn append(&self, id: &str, message: &Message) -> Result<()> {
-        self.append_message(id, message, None, None)
+        self.append_message(id, message, None, None, || {})
+    }
+
+    pub(crate) fn append_with_completion(
+        &self,
+        id: &str,
+        message: &Message,
+        on_commit: impl FnOnce(),
+    ) -> Result<()> {
+        self.append_message(id, message, None, None, on_commit)
     }
 
     pub fn append_with_directory(
@@ -158,7 +167,8 @@ impl ConversationStore {
         message: &Message,
         directory: Option<&DirectoryScope>,
     ) -> Result<()> {
-        self.append_message(id, message, Some(serde_json::to_string(&directory)?), None)
+        let directory = serde_json::to_string(&directory)?;
+        self.append_message(id, message, Some(directory), None, || {})
     }
 
     pub(crate) fn append_with_scope(
@@ -173,6 +183,7 @@ impl ConversationStore {
             message,
             Some(serde_json::to_string(&directory)?),
             Some(serde_json::to_string(root_ids)?),
+            || {},
         )
     }
 
@@ -182,6 +193,7 @@ impl ConversationStore {
         message: &Message,
         directory: Option<String>,
         root_ids: Option<String>,
+        on_commit: impl FnOnce(),
     ) -> Result<()> {
         let mut connection = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let transaction = connection.transaction()?;
@@ -196,6 +208,9 @@ impl ConversationStore {
         )?;
         ensure!(changed == 1, "对话不存在");
         transaction.commit()?;
+        // Release the generation reservation before history readers can observe the answer.
+        on_commit();
+        drop(connection);
         Ok(())
     }
 
@@ -339,6 +354,50 @@ mod tests {
         assert_eq!(store.list_page("内容 3", 0, 1)?[0].id, chat.id);
         assert!(store.list_page("内容 3", 1, 1)?.is_empty());
         assert!(store.get_page(&chat.id, 2, Some("missing")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn completion_runs_after_commit_and_before_history_is_visible() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConversationStore::open(dir.path())?;
+        let chat = store.create("Question")?;
+        let reader = Connection::open(dir.path().join("conversations.sqlite"))?;
+        let message = Message {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: "Answer".into(),
+            reasoning: String::new(),
+            sources: vec![],
+            created_at: chrono::Utc::now().to_rfc3339(),
+            interrupted: true,
+        };
+        let mut completed = false;
+        store.append_with_completion(&chat.id, &message, || {
+            assert!(matches!(
+                store.0.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            let count: i64 = reader
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE id=?1",
+                    [&message.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+            completed = true;
+        })?;
+        assert!(completed);
+        assert_eq!(store.get(&chat.id)?.unwrap().messages.len(), 1);
+        assert!(
+            store
+                .append_with_completion(&chat.id, &message, || {
+                    panic!("completion must not run after a failed transaction")
+                })
+                .is_err()
+        );
+        assert_eq!(store.get(&chat.id)?.unwrap().messages.len(), 1);
         Ok(())
     }
 

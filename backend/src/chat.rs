@@ -46,7 +46,10 @@ pub(crate) struct ActiveChat {
 }
 impl ActiveChat {
     fn finish(self, answer: &Message) -> anyhow::Result<()> {
-        self.state.conversations.append(&self.id, answer)
+        let state = self.state.clone();
+        let id = self.id.clone();
+        let store = &state.conversations;
+        store.append_with_completion(&id, answer, move || drop(self))
     }
 }
 impl Drop for ActiveChat {
@@ -435,6 +438,28 @@ mod tests {
         let saved = state.conversations.get(&id)?.unwrap();
         assert_eq!(saved.messages.len(), 1);
         assert_eq!(saved.messages[0].id, "message");
+        Ok(())
+    }
+
+    #[test]
+    fn finishing_a_chat_releases_its_reservation_on_save_failure() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = AppState::open(directory.path(), None, vec![], vec![])?;
+        let id = state.conversations.create("Question")?.id;
+        let answer = Message {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: "Answer".into(),
+            reasoning: String::new(),
+            sources: vec![],
+            created_at: chrono::Utc::now().to_rfc3339(),
+            interrupted: false,
+        };
+        register_chat(&state, &id).unwrap().finish(&answer)?;
+        let guard = register_chat(&state, &id).unwrap();
+        assert!(guard.finish(&answer).is_err());
+        assert!(reserve_chat(&state, &id).is_some());
+        assert_eq!(state.conversations.get(&id)?.unwrap().messages.len(), 1);
         Ok(())
     }
 
