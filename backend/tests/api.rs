@@ -705,7 +705,10 @@ async fn invalid_chat_scope_does_not_create_or_modify_conversations() {
     let app = Application::start().await;
     app.configure(&models).await;
     let conversation = app
-        .post("/api/conversations", json!({"title": "Existing conversation"}))
+        .post(
+            "/api/conversations",
+            json!({"title": "Existing conversation"}),
+        )
         .await;
     let id = conversation["id"].as_str().unwrap();
     let roots: Vec<String> = (0..101).map(|index| format!("root-{index}")).collect();
