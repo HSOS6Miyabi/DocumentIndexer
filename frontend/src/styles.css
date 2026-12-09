@@ -5375,7 +5375,14 @@ fieldset.modal-body {
   border-radius: 8px;
   margin: 10px 0;
 }
-.file-destination-list .button { justify-content: flex-start; text-align: left; overflow-wrap: anywhere; white-space: normal; }
+.file-destination-list .button {
+  flex-shrink: 0;
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+}
+.file-destination-list .button > svg { flex-shrink: 0; }
+.file-destination-list .button > span { min-width: 0; overflow-wrap: anywhere; }
 .file-editor textarea {
   width: 100%;
   min-height: 240px;

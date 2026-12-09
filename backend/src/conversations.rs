@@ -128,16 +128,26 @@ impl ConversationStore {
             } else {
                 limit.saturating_add(1)
             };
-            let mut statement = connection.prepare(
-                "SELECT body FROM messages WHERE conversation_id=?1
-                 AND (?2 IS NULL OR seq<?2) ORDER BY seq DESC LIMIT ?3",
-            )?;
-            for row in statement.query_map(params![id, before_seq, fetch_limit], |row| {
-                row.get::<_, String>(0)
-            })? {
+            let mut statement = if before_seq.is_some() {
+                connection.prepare(
+                    "SELECT body FROM messages WHERE conversation_id=?1
+                     AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+                )?
+            } else {
+                connection.prepare(
+                    "SELECT body FROM messages WHERE conversation_id=?1
+                     ORDER BY seq DESC LIMIT ?2",
+                )?
+            };
+            let mut rows = match before_seq {
+                Some(seq) => statement.query(params![id, seq, fetch_limit])?,
+                None => statement.query(params![id, fetch_limit])?,
+            };
+            while let Some(row) = rows.next()? {
+                let body: String = row.get(0)?;
                 conversation
                     .messages
-                    .push(serde_json::from_str(&row?).context("对话记录格式无效")?);
+                    .push(serde_json::from_str(&body).context("对话记录格式无效")?);
             }
             if limit >= 0 && conversation.messages.len() > limit as usize {
                 conversation.messages.pop();
@@ -350,7 +360,14 @@ mod tests {
             .unwrap();
         assert_eq!(earlier.messages.len(), 4);
         assert_eq!(earlier.messages[0].id, "message-0");
+        assert_eq!(earlier.messages[3].id, "message-3");
         assert!(!earlier.has_older_messages);
+        let oldest = store
+            .get_page(&chat.id, 2, Some(&earlier.messages[0].id))?
+            .unwrap();
+        assert!(oldest.messages.is_empty());
+        assert!(!oldest.has_older_messages);
+        assert_eq!(store.get(&chat.id)?.unwrap().messages.len(), 6);
         assert_eq!(store.list_page("内容 3", 0, 1)?[0].id, chat.id);
         assert!(store.list_page("内容 3", 1, 1)?.is_empty());
         assert!(store.get_page(&chat.id, 2, Some("missing")).is_err());

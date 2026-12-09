@@ -175,6 +175,72 @@ test('directory browsing uses the canonical path returned by the server', async 
   await expect(page.getByRole('checkbox', { name: '选择 notes.txt' })).toBeVisible();
 });
 
+test('transfer destinations preserve directory snapshots, canonical paths and long names', async ({ page }) => {
+  const state = await setup(page);
+  await page.setViewportSize({ width: 320, height: 800 });
+  const longName = '目录' + 'LongFolderName'.repeat(14);
+  let generation = 0;
+  let canonicalReads = 0;
+  await page.route('**/api/roots/other/entries?**', async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const path = params.get('path') || '';
+    const offset = Number(params.get('offset') || 0);
+    if (!path) return route.fulfill({ json: {
+      root_id: other.id, path: '', parent: null, entries: [entry('reports', 'directory')],
+      total: 1, offset: 0, next_offset: null,
+    } });
+    if (path === 'reports') return route.fulfill({ json: {
+      root_id: other.id, path: 'Reports', parent: '', entries: [],
+      total: 201, offset: 0, next_offset: 200, snapshot_id: 'canonical',
+    } });
+    if (path === 'Reports' && offset === 0) {
+      canonicalReads++;
+      generation++;
+      const entries = [entry('Reports/' + longName, 'directory'),
+        ...Array.from({ length: 199 }, (_, i) => entry('Reports/folder-' + i, 'directory'))];
+      return route.fulfill({ json: {
+        root_id: other.id, path, parent: '', entries, total: 201,
+        offset, next_offset: 200, snapshot_id: 'snapshot-' + generation,
+      } });
+    }
+    if (path === 'Reports' && offset === 200) {
+      if (params.get('snapshot_id') !== 'snapshot-' + generation)
+        return route.fulfill({ status: 400, json: { error: '缺少目录快照' } });
+      if (generation === 1)
+        return route.fulfill({ status: 409, json: { error: '目录快照已过期' } });
+      return route.fulfill({ json: {
+        root_id: other.id, path, parent: '', entries: [entry('Reports/Final', 'directory')],
+        total: 201, offset, next_offset: null, snapshot_id: 'snapshot-' + generation,
+      } });
+    }
+    return route.fulfill({ json: { root_id: other.id, path, parent: 'Reports', entries: [], total: 0, offset: 0, next_offset: null } });
+  });
+  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
+  await page.getByRole('button', { name: '移动到…', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '移动到目录' });
+  await dialog.getByRole('combobox', { name: '目标资料库' }).selectOption(other.id);
+  await dialog.getByRole('button', { name: 'reports', exact: true }).click();
+  await expect.poll(() => canonicalReads).toBe(1);
+  const longFolder = dialog.getByRole('button', { name: longName, exact: true });
+  await expect(longFolder).toBeVisible();
+  expect(await longFolder.locator('svg').evaluate((icon) => icon.getBoundingClientRect().width)).toBeGreaterThanOrEqual(15);
+  expect(await longFolder.locator('span').evaluate((text) => text.scrollWidth - text.clientWidth)).toBeLessThanOrEqual(1);
+  await dialog.getByRole('button', { name: '加载更多目标目录' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('目录快照已过期');
+  await expect(dialog.getByRole('button', { name: '确认', exact: true })).toBeDisabled();
+  await expect(longFolder).toHaveCount(0);
+  await dialog.getByRole('button', { name: '重新读取目标目录' }).click();
+  await expect(longFolder).toBeVisible();
+  await dialog.getByRole('button', { name: '加载更多目标目录' }).click();
+  await expect(longFolder).toBeAttached();
+  await dialog.getByRole('button', { name: 'Final', exact: true }).click();
+  await expect(dialog.getByRole('button', { name: '确认', exact: true })).toBeEnabled();
+  await dialog.getByRole('button', { name: '确认', exact: true }).click();
+  await expect.poll(() => state.operations.at(-1)).toMatchObject({
+    action: 'transfer', paths: ['方案.txt'], directory: 'Reports/Final', destination_root: other.id, move_files: true,
+  });
+});
+
 test('internal dragging moves multiple selected files into the highlighted folder', async ({ page }, info) => {
   const state = await setup(page);
   await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
