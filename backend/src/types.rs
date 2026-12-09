@@ -352,5 +352,9 @@ pub struct Conversation {
     #[serde(default)]
     pub directory: Option<DirectoryScope>,
     #[serde(default)]
+    pub root_ids: Vec<String>,
+    #[serde(default)]
+    pub has_older_messages: bool,
+    #[serde(default)]
     pub messages: Vec<Message>,
 }

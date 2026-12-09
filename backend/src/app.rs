@@ -765,10 +765,27 @@ async fn rebuild_embeddings(
     Ok(Json(json!({"accepted":true})))
 }
 
+#[derive(Default, Deserialize)]
+struct ConversationListRequest {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
 async fn list_conversations(
     State(state): State<Arc<AppState>>,
+    Query(request): Query<ConversationListRequest>,
 ) -> ApiResult<Json<Vec<Conversation>>> {
-    Ok(Json(blocking(move || state.conversations.list()).await?))
+    let limit = request.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) || request.q.chars().count() > 200 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "历史列表查询参数无效".into()));
+    }
+    Ok(Json(
+        blocking(move || state.conversations.list_page(request.q.trim(), request.offset, limit))
+            .await?,
+    ))
 }
 #[derive(Deserialize)]
 struct TitleRequest {
@@ -787,12 +804,23 @@ async fn create_conversation(
         .await?,
     ))
 }
+#[derive(Default, Deserialize)]
+struct ConversationMessagesRequest {
+    limit: Option<usize>,
+    before: Option<String>,
+}
+
 async fn get_conversation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(request): Query<ConversationMessagesRequest>,
 ) -> ApiResult<Json<Conversation>> {
+    let limit = request.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "历史消息分页参数无效".into()));
+    }
     Ok(Json(
-        blocking(move || state.conversations.get(&id))
+        blocking(move || state.conversations.get_page(&id, limit, request.before.as_deref()))
             .await?
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "对话不存在".into()))?,
     ))
@@ -822,7 +850,7 @@ async fn rename_conversation(
                 .rename(&id, request.title.as_deref().unwrap_or("新对话"))?;
             state
                 .conversations
-                .get(&id)?
+                .get_recent(&id, 50)?
                 .ok_or_else(|| anyhow::anyhow!("对话不存在"))
         })
         .await?,
