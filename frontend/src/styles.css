@@ -356,6 +356,26 @@ select {
 .history-search .icon-button {
   flex-shrink: 0;
 }
+.history-filter {
+  margin: 0 12px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.history-error {
+  margin: 0 8px 8px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.history-error .text-button {
+  margin-top: 4px;
+}
 .history-list {
   overflow: auto;
   min-height: 0;
@@ -5947,11 +5967,22 @@ fieldset.modal-body {
   .explorer-toolbar { padding: 10px 0; }
   .explorer-scope-actions { padding: 12px 0; }
   .explorer-scope-actions > span { display: none; }
-  .file-manager > .file-actions:first-child { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 6px; }
-  .file-manager > .file-actions:first-child .button { padding: 7px 5px; gap: 4px; white-space: nowrap; }
+  .file-manager > .directory-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 6px; }
+  .file-manager > .directory-actions .button { padding: 7px 5px; gap: 4px; white-space: nowrap; }
   .file-actions.selection-actions { flex-wrap: wrap; gap: 6px; }
   .file-actions.selection-actions .button { flex: 1 1 86px; min-width: 86px; padding: 7px 5px; gap: 4px; white-space: nowrap; }
   .file-actions .button > svg { flex-shrink: 0; }
+}
+@media (max-width: 380px) {
+  .explorer-page { padding-top: 10px; }
+  .explorer-page .explorer-back { margin-bottom: 8px; }
+  .explorer-page .page-heading { margin-bottom: 8px; }
+  .explorer-toolbar { padding: 7px 0; }
+  .explorer-scope-actions { padding: 8px 0; }
+  .explorer-parent { margin-bottom: 9px; }
+  .file-manager { margin-bottom: 8px; }
+  .file-selection-bar { margin-top: 8px; padding-top: 8px; }
+  .explorer-summary { margin-bottom: 8px; }
 }
 
 /* Reasoning controls and provider test results */

@@ -345,7 +345,7 @@ def main():
                 config['indexing']['vision']['model_id'] = 'openai_chat'
                 config['indexing']['vision']['max_images'] = 2
                 config['indexing']['watch_enabled'] = False
-                application.request('/config', config, 'PUT')
+                config = application.request('/config', config, 'PUT')
                 for protocol, _ in protocols:
                     result = application.request('/providers/test', {'id': protocol, 'vision': True})
                     check(result['ok'], f'Vision protocol failed: {protocol}: {result}')

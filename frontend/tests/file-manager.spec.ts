@@ -358,6 +358,23 @@ test('external custom drag data cannot move a file without an active local drag'
   await data.dispose();
 });
 
+test('unselected file actions leave room for directory contents on a short mobile screen', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await setup(page);
+  await expect(page.getByRole('button', { name: '更多操作', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '下载', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '新建文件夹', exact: true })).toBeVisible();
+  const first = await row(page, '项目').boundingBox();
+  expect(first!.y).toBeLessThan(520);
+  await shot(page, info, 'compact-directory-320');
+  const choice = page.getByRole('checkbox', { name: '选择 项目', exact: true });
+  await choice.check();
+  await expect(page.getByRole('button', { name: '下载', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '更多操作', exact: true })).toBeEnabled();
+  await choice.uncheck();
+  await expect(page.getByRole('button', { name: '更多操作', exact: true })).toHaveCount(0);
+});
+
 test('file controls fit narrow screens and folder dates align with file metadata', async ({ page }, info) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await setup(page);

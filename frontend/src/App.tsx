@@ -68,6 +68,8 @@ export default function App() {
   const [jobs, setJobs] = useState<IndexJob[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [historySearch, setHistorySearch] = useState('');
+  const [activeHistorySearch, setActiveHistorySearch] = useState('');
+  const [historyError, setHistoryError] = useState('');
   const [historyMore, setHistoryMore] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const historyFilter = useRef('');
@@ -130,6 +132,7 @@ export default function App() {
     historyListRequest.current = controller;
     const offset = append ? historyOffset.current : 0;
     setHistoryBusy(true);
+    setHistoryError('');
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const next = await api<Conversation[]>(historyListPath(historyFilter.current, offset), {
@@ -139,7 +142,7 @@ export default function App() {
         applyHistoryPage(next, offset);
     } catch (error) {
       if (historyRevision.current === revision)
-        notify(controller.signal.aborted ? '历史记录读取超时，请重试。' : errorText(error), 'error');
+        setHistoryError(controller.signal.aborted ? '历史记录读取超时，请重试。' : errorText(error));
     } finally {
       clearTimeout(timeout);
       if (historyListRequest.current === controller) {
@@ -147,7 +150,19 @@ export default function App() {
         setHistoryBusy(false);
       }
     }
-  }, [notify, applyHistoryPage]);
+  }, [applyHistoryPage]);
+  function searchHistory(query: string) {
+    const next = query.trim();
+    if (next !== historyFilter.current) {
+      setConversations([]);
+      setHistoryMore(false);
+      historyOffset.current = 0;
+    }
+    historyFilter.current = next;
+    setActiveHistorySearch(next);
+    setHistorySearch(query);
+    void refreshHistory();
+  }
   const refresh = useCallback(async (full = false) => {
     const needsConfig = full || !configurationLoaded.current || !!refreshRequest.current?.full;
     refreshRequest.current?.controller.abort();
@@ -364,20 +379,29 @@ export default function App() {
         </nav>
         <div className="history">
           <div className="sidebar-label">
-            最近对话 <span>{conversations.length || ''}</span>
+            {activeHistorySearch ? '搜索结果' : '最近对话'} <span>{conversations.length || ''}{historyMore ? '+' : ''}</span>
           </div>
           <form className="history-search" onSubmit={(event) => {
             event.preventDefault();
-            historyFilter.current = historySearch.trim();
-            void refreshHistory();
+            searchHistory(historySearch);
           }}>
             <TextInput aria-label="搜索历史对话" placeholder="搜索历史对话" maxLength={200}
               value={historySearch} onChange={(event) => setHistorySearch(event.target.value)} />
             <IconButton label="查找历史对话" type="submit"><Search size={15} /></IconButton>
+            {(activeHistorySearch || historySearch) && (
+              <IconButton label="清除历史搜索" type="button" onClick={() => searchHistory('')}><X size={15} /></IconButton>
+            )}
           </form>
+          {activeHistorySearch && <p className="history-filter" title={activeHistorySearch}>关键词：{activeHistorySearch}</p>}
+          {historyError && (
+            <div className="history-error" role="alert">
+              <span>{historyError}</span>
+              <button className="text-button" onClick={() => void refreshHistory(historyOffset.current > 0 && historyMore)}>重试</button>
+            </div>
+          )}
           {conversations.length === 0 ? (
             <p className="history-empty">
-              {historyBusy ? '正在读取历史记录…' : historyFilter.current ? '没有匹配的对话。' : <>开始一次对话，<br />让资料中的答案浮现。</>}
+              {historyBusy ? '正在读取历史记录…' : historyError ? '暂时无法读取历史记录。' : activeHistorySearch ? '没有匹配的对话。' : <>开始一次对话，<br />让资料中的答案浮现。</>}
             </p>
           ) : (
             <div className="history-list">

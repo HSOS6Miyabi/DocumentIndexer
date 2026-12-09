@@ -1076,7 +1076,7 @@ test('saved history reopens after a reload and follow-up questions keep the conv
   await expect(page.getByRole('heading', { name: /从你的文件里/ })).toBeVisible();
 });
 
-test('history search and older messages preserve the selected libraries', async ({ page }) => {
+test('history search and older messages preserve the selected libraries', async ({ page }, info) => {
   const state = await setup(page);
   const messages = Array.from({ length: 60 }, (_, index) => ({
     id: 'saved-' + index, role: 'user', content: '历史消息 ' + index,
@@ -1100,6 +1100,9 @@ test('history search and older messages preserve the selected libraries', async 
     await page.getByRole('button', { name: '打开导航' }).click();
   await page.getByRole('textbox', { name: '搜索历史对话' }).fill('历史');
   await page.getByRole('button', { name: '查找历史对话' }).click();
+  await expect(page.getByText('关键词：历史', { exact: true })).toBeVisible();
+  await expect(page.locator('.sidebar-label')).toContainText('搜索结果');
+  await page.screenshot({ path: info.outputPath('history-search.png'), animations: 'disabled' });
   await page.getByRole('button', { name: '历史范围测试', exact: true }).click();
   await expect(page.locator('.message-user')).toHaveCount(50);
   await page.getByRole('button', { name: '加载更早消息' }).click();
@@ -1108,6 +1111,11 @@ test('history search and older messages preserve the selected libraries', async 
   await page.getByRole('textbox', { name: '向资料库提问' }).fill('保留资料库范围');
   await page.getByRole('button', { name: '发送问题' }).click();
   await expect.poll(() => state.chat().root_ids).toEqual(['root1']);
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('button', { name: '清除历史搜索' }).click();
+  await expect(page.getByRole('textbox', { name: '搜索历史对话' })).toHaveValue('');
+  await expect(page.getByText('关键词：历史', { exact: true })).toHaveCount(0);
 });
 
 test('folder creation can be retried without losing the path and watcher setting', async ({

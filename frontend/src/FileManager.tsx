@@ -572,7 +572,7 @@ export default function FileManager(props: Props) {
       {menu && <FileContextMenu x={menu.x} y={menu.y}
         title={menu.entry ? selected.length > 1 ? '已选择 ' + selected.length + ' 项' : menu.entry.name : '当前目录：' + currentDirectory.name}
         groups={menuGroups} onClose={() => setMenu(null)} />}
-      <div className="file-actions">
+      <div className="file-actions directory-actions">
         <Button variant="secondary" disabled={blocked} onClick={() => open('folder')}><FolderPlus size={16} />新建文件夹</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => open('file')}><FilePlus2 size={16} />新建文件</Button>
         <Button variant="secondary" disabled={blocked} onClick={() => chooseUpload(false)}><Upload size={16} />上传文件</Button>
@@ -600,6 +600,7 @@ export default function FileManager(props: Props) {
           </div>
         )}
       </div>
+      {selected.length > 0 && (
         <div className="file-actions selection-actions">
           <Button variant="secondary" disabled={!selected.length || blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={() => download()}><ArrowDownToLine size={15} />下载</Button>
           <Button variant="secondary" disabled={!selected.length || blocked} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
@@ -608,6 +609,7 @@ export default function FileManager(props: Props) {
             setMenu({ x: rect.left, y: rect.bottom + 4, entry: selected[0] });
           }}><MoreHorizontal size={16} />更多操作</Button>
         </div>
+      )}
       {(readingUpload || uploadProgress) ? <div className="file-upload-progress" role="status" aria-live="polite">
         <div><strong>{stopRequested ? '正在完成已开始的上传…' : readingUpload ? message : '正在上传到 ' + root.name + (uploadDirectory ? ' / ' + uploadDirectory : '')}</strong>
           <Button variant="secondary" disabled={stopRequested} onClick={() => { stopUpload.current = true; setStopRequested(true); }}>停止剩余上传</Button></div>
