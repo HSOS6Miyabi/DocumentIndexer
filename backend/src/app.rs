@@ -879,22 +879,63 @@ async fn rename_conversation(
 #[derive(Default, Deserialize)]
 struct BrowseRequest {
     path: Option<String>,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
 }
+
 async fn browse(Query(request): Query<BrowseRequest>) -> ApiResult<Json<Value>> {
-    Ok(Json(blocking(move || {
-        let path = request.path.map(std::path::PathBuf::from).unwrap_or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(".")));
-        let path = path.canonicalize()?;
-        let mut directories = Vec::new();
-        for entry in std::fs::read_dir(&path)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
-                directories.push(json!({"name":entry.file_name().to_string_lossy(),"path":entry.path().to_string_lossy()}));
+    let limit = request.limit.unwrap_or(2000);
+    if !(1..=2000).contains(&limit) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "子目录分页长度应在 1 至 2000 之间".into(),
+        ));
+    }
+    Ok(Json(
+        blocking(move || {
+            let path = request
+                .path
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .or_else(|| std::env::var_os("HOME"))
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."))
+                })
+                .canonicalize()?;
+            let mut directories = Vec::new();
+            for entry in std::fs::read_dir(&path)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir()
+                    && !entry.file_name().to_string_lossy().starts_with('.')
+                {
+                    directories.push((
+                        entry.file_name().to_string_lossy().into_owned(),
+                        entry.path().to_string_lossy().into_owned(),
+                    ));
+                }
             }
-            if directories.len() == 2000 { break; }
-        }
-        directories.sort_by(|a,b| a["name"].as_str().cmp(&b["name"].as_str()));
-        Ok(json!({"path":path.to_string_lossy(),"parent":path.parent().map(|p|p.to_string_lossy()),"directories":directories}))
-    }).await?))
+            directories.sort_unstable();
+            let total = directories.len();
+            let next = request.offset.saturating_add(limit);
+            let directories: Vec<_> = directories
+                .into_iter()
+                .skip(request.offset)
+                .take(limit)
+                .map(|(name, path)| json!({"name":name,"path":path}))
+                .collect();
+            Ok(json!({
+                "path":path.to_string_lossy(),
+                "parent":path.parent().map(|p|p.to_string_lossy()),
+                "directories":directories,
+                "total":total,
+                "offset":request.offset,
+                "next_offset":(next < total).then_some(next)
+            }))
+        })
+        .await?,
+    ))
 }
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));

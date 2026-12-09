@@ -680,8 +680,14 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                             .context("文件名称无效")?,
                     };
                     let target = destination(&parent, filename)?;
-                    report.changed.extend([source.clone(), target.clone()]);
-                    transfer(engine, &source, &target, move_files)
+                    if move_files {
+                        report.changed.extend([source.clone(), target.clone()]);
+                        transfer(engine, &source, &target, true)
+                    } else {
+                        transfer(engine, &source, &target, false)?;
+                        report.changed.push(target);
+                        Ok(())
+                    }
                 })();
                 report.record(path, result);
             }

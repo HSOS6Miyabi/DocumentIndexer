@@ -4561,8 +4561,12 @@ fieldset.modal-body {
 .directory-list > button > svg:first-child {
   color: #a7a070;
 }
+.directory-list > button > svg {
+  flex-shrink: 0;
+}
 .directory-list > button > span {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4572,6 +4576,11 @@ fieldset.modal-body {
 }
 .directory-list > button:hover {
   background: var(--soft);
+}
+.directory-pagination {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
 }
 .directory-loading,
 .directory-empty {
