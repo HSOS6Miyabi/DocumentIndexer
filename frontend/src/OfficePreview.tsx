@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, 
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, FileText, LoaderCircle, Minus, Plus, RefreshCw, X, Maximize2, ArrowDownToLine, AlertCircle, Grid3X3, Presentation } from 'lucide-react';
 import { api, authHeaders, errorText, saveDownload } from './api';
+import { nextZoomPercent } from './zoom';
 import { Button, CopyButton, FileBadge, IconButton, TextInput } from './ui';
 import type { LayoutCapabilities, OfficeBlock, OfficeData, OfficeFile, OfficeSection, PageSetup, SheetCell } from './officeTypes';
 import { isImage, officeKind } from './officeTypes';
@@ -49,12 +50,13 @@ function Paper({ width, height, scale, children, className = '', style }: { widt
     <div className={'office-paper ' + className} style={{ width, height, transform: 'scale(' + scale + ')', ...style }}>{children}</div>
   </div>;
 }
-function ZoomControls({ zoom, onZoom }: { zoom: number; onZoom: (value: number) => void }) {
+function ZoomControls({ zoom, fitPercent, onZoom }: { zoom: number; fitPercent?: number; onZoom: (value: number) => void }) {
+  const percent = zoom || fitPercent || 100;
   return <div className="office-zoom">
-    <IconButton label="缩小预览" disabled={zoom !== 0 && zoom <= 25} onClick={() => onZoom(Math.max(25, (zoom || 100) - 25))}><Minus size={16} /></IconButton>
+    <IconButton label="缩小预览" disabled={percent <= 25} onClick={() => onZoom(nextZoomPercent(percent, -1, 200))}><Minus size={16} /></IconButton>
     <span aria-label="缩放比例">{zoom ? zoom + '%' : '适应窗口'}</span>
-    <IconButton label="放大预览" disabled={zoom >= 200} onClick={() => onZoom(Math.min(200, (zoom || 100) + 25))}><Plus size={16} /></IconButton>
-    <IconButton label="适应窗口" onClick={() => onZoom(0)}><Maximize2 size={15} /></IconButton>
+    <IconButton label="放大预览" disabled={percent >= 200} onClick={() => onZoom(nextZoomPercent(percent, 1, 200))}><Plus size={16} /></IconButton>
+    <IconButton label={fitPercent === undefined ? '实际大小' : '适应窗口'} onClick={() => onZoom(fitPercent === undefined ? 100 : 0)}><Maximize2 size={15} /></IconButton>
   </div>;
 }
 function geometry(setup: PageSetup | undefined, slide = false) {
@@ -138,7 +140,7 @@ function WordViewer({ sections }: { sections: OfficeSection[] }) {
       {parts.length > 1 && <select aria-label="文档节" value={part} onChange={(event) => { setPart(Number(event.target.value)); setPage(0); }}>
         {parts.map((section, index) => <option key={index} value={index}>{index + 1}. {section.title || '文档节'}</option>)}
       </select>}
-      <ZoomControls zoom={zoom} onZoom={setZoom} />
+      <ZoomControls zoom={zoom} fitPercent={fit * 100} onZoom={setZoom} />
     </div>
     <div className="office-stage" ref={ref}>
       {current ? <Paper width={g.width} height={g.height} scale={scale} className="office-word-paper">
@@ -167,7 +169,8 @@ function SlidesViewer({ sections }: { sections: OfficeSection[] }) {
   const { ref, size } = useAvailableSize();
   const section = sections[index];
   const g = geometry(section?.page_setup, true);
-  const scale = zoom ? zoom / 100 : Math.max(.10, Math.min(1.5, (size.width - 34) / g.width, (size.height - 34) / g.height));
+  const fit = Math.max(.10, Math.min(1.5, (size.width - 34) / g.width, (size.height - 34) / g.height));
+  const scale = zoom ? zoom / 100 : fit;
   const positioned = section?.elements.filter((block) => position(block)) || [];
   const flowing = section?.elements.filter((block) => !position(block)) || [];
   const background = rgb(section?.background_rgb);
@@ -181,7 +184,7 @@ function SlidesViewer({ sections }: { sections: OfficeSection[] }) {
       </div>
       <Button variant={flow ? 'primary' : 'secondary'} onClick={() => setFlow(!flow)}>{flow ? '幻灯片视图' : '内容视图'}</Button>
       <Button variant="secondary" disabled={!section?.speaker_notes?.length} onClick={() => setNotes(!notes)}>{notes ? '隐藏备注' : '演讲者备注'}</Button>
-      <ZoomControls zoom={zoom} onZoom={setZoom} />
+      <ZoomControls zoom={zoom} fitPercent={flow ? 100 : fit * 100} onZoom={setZoom} />
     </div>
     <div className="office-slides-layout">
       <nav className="office-slide-list" aria-label="幻灯片列表">
@@ -189,7 +192,7 @@ function SlidesViewer({ sections }: { sections: OfficeSection[] }) {
       </nav>
       <div className="office-stage office-slide-stage" ref={ref}>
         {!section ? <div className="office-empty">演示文稿没有幻灯片。</div> : flow
-          ? <div className="office-flow-view office-rich"><RichBlocks blocks={section.elements} /></div>
+          ? <div className="office-flow-view office-rich" style={{ zoom: zoom ? zoom / 100 : 1 }}><RichBlocks blocks={section.elements} /></div>
           : <Paper width={g.width} height={g.height} scale={scale} className="office-slide-paper" style={{ background, color: dark ? '#fff' : '#202734' }}>
             <div className="office-slide-flow office-rich" style={{ padding: Math.max(18, g.left || 36), fontSize: bounded(g.width / 42, 18, 15, 34) }}><RichBlocks blocks={flowing} /></div>
             {positioned.map((block, i) => <div key={i} className="office-slide-object office-rich" style={position(block) || {}}><RichBlocks blocks={[block]} /></div>)}
@@ -240,7 +243,7 @@ function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; 
         <IconButton label="下一张工作表" disabled={busy || sheet.index + 1 >= data.sheets.length} onClick={() => selectSheet(sheet.index + 1)}><ChevronRight size={18} /></IconButton>
       </div>
       {data.formatted_available && <Button variant={request.formatted ? 'primary' : 'secondary'} disabled={busy} onClick={() => onRequest({ formatted: !request.formatted })}><Grid3X3 size={15} />{request.formatted ? '单元格视图' : '格式视图'}</Button>}
-      <ZoomControls zoom={zoom} onZoom={(value) => setZoom(value || 100)} />
+      <ZoomControls zoom={zoom} onZoom={setZoom} />
     </div>
     {!formatted && <div className="office-sheet-tools">
       <div className="office-page-nav">

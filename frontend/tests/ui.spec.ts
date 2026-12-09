@@ -1764,6 +1764,19 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await expect(viewer.locator('script')).toHaveCount(0);
   await expect(viewer.getByRole('img', { name: '内嵌示意图' })).toBeAttached();
   await expect(viewer.getByRole('table')).toContainText('表格内容');
+  const paperScale = () => viewer.locator('.office-paper').evaluate((paper: HTMLElement) => paper.getBoundingClientRect().width / paper.offsetWidth);
+  const fitScale = await paperScale();
+  const shrink = viewer.getByRole('button', { name: '缩小预览', exact: true });
+  if (fitScale > 0.25) {
+    await shrink.click();
+    await expect.poll(paperScale).toBeLessThan(fitScale);
+  } else {
+    await expect(shrink).toBeDisabled();
+  }
+  await viewer.getByRole('button', { name: '适应窗口', exact: true }).click();
+  await viewer.getByRole('button', { name: '放大预览', exact: true }).click();
+  await expect.poll(paperScale).toBeGreaterThan(fitScale);
+  await viewer.getByRole('button', { name: '适应窗口', exact: true }).click();
   await expect(viewer.getByRole('button', { name: '下一阅读页' })).toBeEnabled();
   await expect(viewer.getByLabel('Word 阅读分页')).toContainText(/1 \/ [2-9][0-9]* 页/);
   await viewer.getByRole('button', { name: '下一阅读页' }).click();
@@ -1789,6 +1802,10 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await expect(viewer.getByLabel('幻灯片页码')).toHaveText('2 / 2');
   await viewer.getByRole('button', { name: '内容视图' }).click();
   await expect(viewer.locator('.office-flow-view')).toBeVisible();
+  await viewer.getByRole('button', { name: '放大预览', exact: true }).click();
+  await expect(viewer.locator('.office-flow-view')).toHaveCSS('zoom', '1.25');
+  await viewer.getByRole('button', { name: '适应窗口', exact: true }).click();
+  await expect(viewer.locator('.office-flow-view')).toHaveCSS('zoom', '1');
   await viewer.getByRole('button', { name: '幻灯片视图' }).click();
   await page.screenshot({ animations: 'disabled', path: info.outputPath('office-slides.png'), fullPage: true, animations: 'disabled' });
   await noOverflow(page);
@@ -1796,6 +1813,10 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
 
   await page.getByRole('button', { name: '查看文档 旧版预算.xls', exact: true }).click();
   await expect(viewer.getByRole('table', { name: '工作表单元格' })).toBeVisible();
+  await viewer.getByRole('button', { name: '放大预览', exact: true }).click();
+  await expect(viewer.getByLabel('缩放比例')).toHaveText('125%');
+  await viewer.getByRole('button', { name: '实际大小', exact: true }).click();
+  await expect(viewer.getByLabel('缩放比例')).toHaveText('100%');
   await viewer.getByRole('button', { name: 'B1', exact: true }).click();
   await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('=SUM(A1:A2)');
   await viewer.getByRole('textbox', { name: '跳转到单元格' }).fill('ZZ99999');

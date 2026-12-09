@@ -5,6 +5,7 @@ import {
 } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { AlertCircle, ChevronLeft, ChevronRight, Download, LoaderCircle, Maximize2, Minus, Plus, RotateCw } from 'lucide-react';
 import { api, authHeaders, errorText, saveDownload } from './api';
+import { nextZoomPercent } from './zoom';
 import { Button, IconButton, TextInput } from './ui';
 import type { OfficeFile } from './officeTypes';
 
@@ -261,12 +262,12 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
         <IconButton label="下一 PDF 页" disabled={!pdf || page >= pdf.numPages} onClick={() => go(page + 1)}><ChevronRight size={18} /></IconButton>
       </div>
       <div className="office-zoom">
-        <IconButton label="缩小 PDF" disabled={!pdf || zoomPercent <= 25} onClick={() => setZoom(Math.min(300, Math.max(25, Math.ceil(zoomPercent / 25) * 25 - 25)))}><Minus size={16} /></IconButton>
+        <IconButton label="缩小 PDF" disabled={!pdf || zoomPercent <= 25} onClick={() => setZoom(nextZoomPercent(zoomPercent, -1, 300))}><Minus size={16} /></IconButton>
         <select aria-label="PDF 缩放" value={zoom} disabled={!pdf} onChange={(event) => setZoom(event.target.value === 'width' || event.target.value === 'page' ? event.target.value : Number(event.target.value))}>
           <option value="page">适应页面</option><option value="width">适应宽度</option>
           {Array.from(new Set([25, 50, 75, 100, 125, 150, 175, 200, 250, 300, ...(typeof zoom === 'number' ? [zoom] : [])])).sort((a,b) => a-b).map((value) => <option key={value} value={value}>{value}%</option>)}
         </select>
-        <IconButton label="放大 PDF" disabled={!pdf || zoomPercent >= 300} onClick={() => setZoom(Math.min(300, Math.max(25, Math.floor(zoomPercent / 25) * 25 + 25)))}><Plus size={16} /></IconButton>
+        <IconButton label="放大 PDF" disabled={!pdf || zoomPercent >= 300} onClick={() => setZoom(nextZoomPercent(zoomPercent, 1, 300))}><Plus size={16} /></IconButton>
         <IconButton label="适应页面" disabled={!pdf} onClick={() => setZoom('page')}><Maximize2 size={15} /></IconButton>
         <IconButton label="旋转 PDF" disabled={!pdf} onClick={() => setRotation((value) => (value + 90) % 360)}><RotateCw size={16} /></IconButton>
         <IconButton label="下载预览 PDF" disabled={!pdf || !ticket || exporting} onClick={() => void savePdf()}><Download size={17} /></IconButton>

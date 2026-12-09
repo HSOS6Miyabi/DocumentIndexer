@@ -373,18 +373,10 @@ impl Engine {
 
     fn directory_bounds(&self, scope: &DirectoryScope) -> Result<(String, String)> {
         let path = self.directory_path(scope)?;
-        let mut prefix = path
+        let path = path
             .to_str()
-            .context("目录路径需要使用有效的 Unicode 字符")?
-            .to_owned();
-        let separator = std::path::MAIN_SEPARATOR;
-        if !prefix.ends_with(separator) {
-            prefix.push(separator);
-        }
-        let mut upper = prefix.clone();
-        upper.pop();
-        upper.push(char::from_u32(separator as u32 + 1).unwrap());
-        Ok((prefix, upper))
+            .context("目录路径需要使用有效的 Unicode 字符")?;
+        Ok(path_prefix_bounds(path))
     }
 
     fn directory_documents(&self, scope: &DirectoryScope) -> Result<Vec<(String, String)>> {
@@ -1229,23 +1221,49 @@ impl Engine {
                 bail!("索引目录仍在修改，等待下次更新");
             }
             let mut db = lock(&self.db)?;
-            let existing: Vec<(String, String)> = db
-                .prepare("SELECT id,path FROM documents WHERE root_id=?1")?
-                .query_map([&root.id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let missing: Vec<String> = existing
-                .into_iter()
-                .filter(|(id, path)| {
-                    invalidated.contains(id)
-                        || complete_walk
-                            && !seen.contains(id)
-                            && (full_scope
-                                || targets
-                                    .iter()
-                                    .any(|target| Path::new(path).starts_with(target)))
-                })
-                .map(|(id, _)| id)
-                .collect();
+            let mut missing = HashSet::new();
+            if complete_walk {
+                if full_scope {
+                    let sql = "SELECT id FROM documents WHERE root_id=?1";
+                    let mut stmt = db.prepare(sql)?;
+                    let ids = stmt.query_map([&root.id], |r| r.get::<_, String>(0))?;
+                    for id in ids {
+                        let id = id?;
+                        if !seen.contains(&id) {
+                            missing.insert(id);
+                        }
+                    }
+                } else {
+                    let mut statement = db.prepare(
+                        "SELECT id FROM documents WHERE root_id=?1 AND path=?2
+                         UNION ALL
+                         SELECT id FROM documents WHERE root_id=?1 AND path>=?3 AND path<?4",
+                    )?;
+                    for target in &targets {
+                        let Some(path) = target.to_str() else {
+                            continue;
+                        };
+                        let (prefix, upper) = path_prefix_bounds(path);
+                        let values = [root.id.as_str(), path, &prefix, &upper];
+                        let ids = statement.query_map(values, |r| r.get::<_, String>(0))?;
+                        for id in ids {
+                            let id = id?;
+                            if !seen.contains(&id) {
+                                missing.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            if !invalidated.is_empty() {
+                let sql = "SELECT 1 FROM documents WHERE id=?1 AND root_id=?2";
+                let mut stmt = db.prepare(sql)?;
+                for id in &invalidated {
+                    if stmt.exists(params![id, root.id])? {
+                        missing.insert(id.clone());
+                    }
+                }
+            }
             if !missing.is_empty() {
                 let tx = db.transaction()?;
                 let mut old_keys = Vec::new();
@@ -1893,30 +1911,45 @@ fn excluded(entry: &DirEntry, root: &Path, exclusions: &GlobSet) -> bool {
         })
 }
 
+fn path_prefix_bounds(path: &str) -> (String, String) {
+    let mut prefix = path.to_owned();
+    let separator = std::path::MAIN_SEPARATOR;
+    if !prefix.ends_with(separator) {
+        prefix.push(separator);
+    }
+    let mut upper = prefix.clone();
+    upper.pop();
+    upper.push(char::from_u32(separator as u32 + 1).unwrap());
+    (prefix, upper)
+}
+
 fn scan_targets(root: &Path, paths: Option<&[PathBuf]>) -> Vec<PathBuf> {
     let Some(paths) = paths else {
         return vec![root.to_owned()];
     };
-    let mut targets: Vec<PathBuf> = paths
+    let candidates: HashSet<PathBuf> = paths
         .iter()
         .map(|p| normalize_candidate(p))
         .filter(|p| p.starts_with(root))
         .collect();
+    let mut targets: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|path| !path.ancestors().skip(1).any(|p| candidates.contains(p)))
+        .cloned()
+        .collect();
     targets.sort();
-    let mut reduced = Vec::<PathBuf>::new();
-    for path in targets {
-        if !reduced.iter().any(|ancestor| path.starts_with(ancestor)) {
-            reduced.push(path);
-        }
-    }
-    reduced
+    targets
 }
 
 fn normalize_candidate(path: &Path) -> PathBuf {
     let mut ancestor = path.parent().unwrap_or(path);
     while let Some(parent) = ancestor.parent() {
-        if let Ok(base) = fs::canonicalize(ancestor) {
-            return base.join(path.strip_prefix(ancestor).unwrap_or(Path::new("")));
+        if let Ok(mut base) = fs::canonicalize(ancestor) {
+            let suffix = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            for component in suffix.components() {
+                base.push(component.as_os_str());
+            }
+            return base;
         }
         ancestor = parent;
     }
@@ -2325,6 +2358,37 @@ mod tests {
         assert_eq!(engine.status()?.documents, 1);
         engine.reconcile(&root.id, &AppConfig::default())?;
         assert_eq!(engine.keyword_search(&request("改变"), 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_directory_cleanup_respects_path_component_boundaries() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let removed = folder.path().join("Reports");
+        let sibling = folder.path().join("ReportsArchive");
+        fs::create_dir_all(removed.join("Nested"))?;
+        fs::create_dir(&sibling)?;
+        fs::write(removed.join("first.md"), "RemovedMarker")?;
+        fs::write(removed.join("Nested/second.md"), "RemovedMarker")?;
+        fs::write(sibling.join("keep.md"), "RetainedMarker")?;
+        fs::write(folder.path().join("Reports.md"), "RetainedMarker")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let config = AppConfig::default();
+        engine.scan(&root.id, &config)?;
+        fs::remove_dir_all(&removed)?;
+        let job = engine.scan_paths(
+            &root.id,
+            &[removed.join("first.md"), removed.clone(), removed],
+            &config,
+        )?;
+        assert_eq!(job.removed, 2);
+        assert_eq!(engine.status()?.documents, 2);
+        let removed_hits = engine.keyword_search(&request("RemovedMarker"), 10)?;
+        let retained_hits = engine.keyword_search(&request("RetainedMarker"), 10)?;
+        assert!(removed_hits.is_empty());
+        assert_eq!(retained_hits.len(), 2);
         Ok(())
     }
 
