@@ -436,7 +436,6 @@ export default function FileManager(props: Props) {
     startDrag(data, entry) {
       if (blocked || operationLock.current) return false;
       const paths = selection.includes(entry.path) ? selected.map((item) => item.path) : [entry.path];
-      onSelection(paths);
       const token = newId();
       dragged.current = { token, paths };
       data.setData(FILE_DRAG_TYPE, token);
@@ -462,6 +461,7 @@ export default function FileManager(props: Props) {
         if (!value || data.getData(FILE_DRAG_TYPE) !== value.token) return;
         const error = moveTargetError(value.paths, directory);
         if (error) { setIssues([error]); return; }
+        onSelection(value.paths);
         void run(async () => {
           setMessage('正在移动 ' + value.paths.length + ' 项…');
           const report = await transfer({ root_id: root.id, paths: value.paths, move: true }, root.id, directory);

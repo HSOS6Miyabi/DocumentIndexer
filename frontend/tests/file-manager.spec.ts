@@ -194,6 +194,21 @@ test('native pointer dragging moves a single file without opening it', async ({ 
   await expect.poll(() => state.operations.at(-1)).toMatchObject({ action: 'transfer', paths: ['方案.txt'], directory: '项目' });
 });
 
+test('starting and cancelling a drag preserves the selection and target position', async ({ page }) => {
+  await setup(page);
+  await page.setViewportSize({ width: 320, height: 800 });
+  const folder = row(page, '项目');
+  const before = await folder.boundingBox();
+  const data = await page.evaluateHandle(() => new DataTransfer());
+  await row(page, '方案.txt').dispatchEvent('dragstart', { dataTransfer: data });
+  await expect(page.getByRole('checkbox', { name: '选择 方案.txt', exact: true })).not.toBeChecked();
+  await expect(page.getByRole('button', { name: '更多操作', exact: true })).toHaveCount(0);
+  expect(await folder.boundingBox()).toEqual(before);
+  await row(page, '方案.txt').dispatchEvent('dragend', { dataTransfer: data });
+  await expect(page.getByRole('checkbox', { name: '选择 方案.txt', exact: true })).not.toBeChecked();
+  await data.dispose();
+});
+
 test('dragging rejects a folder itself and accepts the parent breadcrumb', async ({ page }, info) => {
   const state = await setup(page);
   await internalDrag(page, '项目', '项目');
