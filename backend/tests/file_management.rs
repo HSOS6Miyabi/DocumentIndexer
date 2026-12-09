@@ -216,7 +216,10 @@ async fn full_file_lifecycle_and_index_updates_without_watcher() {
     );
     let conflict = app.operation(&app.source, json!({"action":"transfer","paths":["folder"],"destination_root":app.target,"directory":"","move_files":false})).await;
     assert!(conflict["items"][0]["error"].is_string());
-    assert_eq!(app.state.engine.list_jobs().unwrap().len(), after_copy.len());
+    assert_eq!(
+        app.state.engine.list_jobs().unwrap().len(),
+        after_copy.len()
+    );
     let (status, data) = app
         .request("GET", &app.target, "file?path=folder", Body::empty(), false)
         .await;
