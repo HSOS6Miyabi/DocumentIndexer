@@ -117,6 +117,11 @@ export default function App() {
     const request = { controller: new AbortController(), full: needsConfig };
     refreshRequest.current = request;
     const options = { signal: request.controller.signal };
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      request.controller.abort();
+    }, 15000);
     const isCurrent = () => refreshRequest.current === request && !options.signal.aborted;
     try {
       const [nextStatus, nextRoots, nextJobs] = await Promise.all([
@@ -141,11 +146,12 @@ export default function App() {
       }
       setConnectionError('');
     } catch (error) {
-      if (!isCurrent()) return;
-      setConnectionError(errorText(error));
+      if (refreshRequest.current !== request || (options.signal.aborted && !timedOut)) return;
+      setConnectionError(timedOut ? '状态请求超时，正在尝试重新连接。' : errorText(error));
       if (error instanceof ApiError && error.status === 401) setAuthOpen(true);
     } finally {
-      if (isCurrent()) {
+      clearTimeout(timeout);
+      if (refreshRequest.current === request) {
         refreshRequest.current = null;
         setLoading(!configurationLoaded.current);
       }

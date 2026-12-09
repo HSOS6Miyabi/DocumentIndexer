@@ -256,7 +256,12 @@ impl AppState {
 pub struct ApiError(pub StatusCode, pub String);
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        Self(StatusCode::BAD_REQUEST, error.to_string())
+        let status = if error.is::<crate::config::ConfigConflict>() {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        Self(status, error.to_string())
     }
 }
 impl IntoResponse for ApiError {

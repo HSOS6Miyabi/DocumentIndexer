@@ -17,6 +17,7 @@ export interface ModelConfig {
   timeout_secs: number;
 }
 export interface AppConfig {
+  revision?: string | null;
   models: ModelConfig[];
   default_llm_id: string | null;
   rag: {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -18,7 +18,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { AppConfig, ModelConfig, ModelKind } from './types';
-import { api, errorText, post } from './api';
+import { ApiError, api, errorText, post } from './api';
 import RecoveryPanel from './RecoveryPanel';
 import type { Notify } from './App';
 import { Button, Field, IconButton, Modal, PageHeader, Switch, TextInput } from './ui';
@@ -43,6 +43,9 @@ export default function SettingsView({
   const [editing, setEditing] = useState<ModelConfig | null>(null);
   const [deleting, setDeleting] = useState<ModelConfig | null>(null);
   const [saving, setSaving] = useState(false);
+  const saveLock = useRef(false);
+  const previousConfig = useRef(config);
+  const [conflict, setConflict] = useState(false);
   const [testing, setTesting] = useState<string[]>([]);
   const [testEfforts, setTestEfforts] = useState<Record<string, string>>({});
   const [testResults, setTestResults] = useState<Record<string, { content?: string; reasoning?: string }>>({});
@@ -62,7 +65,15 @@ export default function SettingsView({
   } | null>(null);
   const [ocrError, setOcrError] = useState('');
   const [ocrRefresh, setOcrRefresh] = useState(0);
-  useEffect(() => setDraft(config), [config]);
+  useEffect(() => {
+    const previous = previousConfig.current;
+    previousConfig.current = config;
+    if (previous === config) return;
+    setDraft((current) => {
+      if (JSON.stringify(current) === JSON.stringify(previous) && !editing && !deleting) return config;
+      return current;
+    });
+  }, [config, editing, deleting]);
   useEffect(() => {
     if (tab !== 'indexing') return;
     const request = new AbortController();
@@ -78,18 +89,42 @@ export default function SettingsView({
     ? draft.indexing.ocr.languages.split('+').filter((language) => !ocrCapabilities.languages.includes(language))
     : [];
   async function save(next: AppConfig, quiet = false) {
+    if (saveLock.current) throw new Error('正在保存设置，请稍后重试');
+    saveLock.current = true;
     setSaving(true);
     setError('');
     try {
       const saved = await api<AppConfig>('/config', { method: 'PUT', body: JSON.stringify(next) });
       setDraft(saved);
+      setConflict(false);
       onSaved(saved);
       if (!quiet) notify('设置已保存');
       return saved;
     } catch (error) {
       setError(errorText(error));
+      if (error instanceof ApiError && error.status === 409) setConflict(true);
       throw error;
     } finally {
+      saveLock.current = false;
+      setSaving(false);
+    }
+  }
+  async function reloadSettings() {
+    if (saveLock.current) return;
+    saveLock.current = true;
+    setSaving(true);
+    try {
+      const latest = await api<AppConfig>('/config');
+      setDraft(latest);
+      onSaved(latest);
+      setEditing(null);
+      setDeleting(null);
+      setConflict(false);
+      setError('');
+    } catch (error) {
+      setError(errorText(error));
+    } finally {
+      saveLock.current = false;
       setSaving(false);
     }
   }
@@ -754,6 +789,14 @@ export default function SettingsView({
             {error}
           </p>
         )}
+        {(conflict || (draft.revision != null && draft.revision !== config.revision)) && (
+          <div className="error-card" role="alert">
+            <p>设置已在其他页面更新。当前修改仍保留，请记录所需内容后重新读取设置。</p>
+            <Button variant="secondary" disabled={saving} onClick={() => void reloadSettings()}>
+              放弃当前修改并重新读取设置
+            </Button>
+          </div>
+        )}
         {(tab !== 'recovery' || dirty) && <div className={`settings-save ${dirty ? 'dirty' : ''}`}>
           <span>{dirty ? '有尚未保存的设置' : '设置已同步'}</span>
           <div>
@@ -768,7 +811,7 @@ export default function SettingsView({
               还原未保存修改
             </Button>
             <Button
-              disabled={!dirty}
+              disabled={!dirty || conflict || (draft.revision != null && draft.revision !== config.revision)}
               busy={saving}
               onClick={() =>
                 void save({

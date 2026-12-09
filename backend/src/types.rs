@@ -145,6 +145,7 @@ impl Default for IndexingConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub revision: Option<String>,
     pub models: Vec<ModelConfig>,
     pub default_llm_id: Option<String>,
     pub rag: RagConfig,
