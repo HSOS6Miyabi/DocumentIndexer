@@ -176,7 +176,8 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                             if !enabled.contains(&root.id)
                                 || available != reachable.contains(&root.id)
                             {
-                                enqueue(&mut pending, &root.id, None, false, Duration::ZERO);
+                                let force = last_full.contains_key(&root.id);
+                                enqueue(&mut pending, &root.id, None, force, Duration::ZERO);
                             }
                             if available {
                                 current_reachable.insert(root.id.clone());
@@ -282,13 +283,21 @@ fn enqueue_periodic(
     let interval = Duration::from_secs(settings.indexing.poll_interval_secs.clamp(1, 86_400));
     if settings.indexing.watch_enabled {
         for root in roots.iter().filter(|r| r.watch) {
+            if overflowed {
+                if !pending
+                    .get(&root.id)
+                    .is_some_and(|job| job.paths.is_none() && job.force)
+                {
+                    enqueue(pending, &root.id, None, true, Duration::ZERO);
+                }
+                continue;
+            }
             if pending.get(&root.id).is_some_and(|job| job.paths.is_none()) {
                 continue;
             }
-            if overflowed
-                || last_full
-                    .get(&root.id)
-                    .is_none_or(|finished| now.saturating_duration_since(*finished) >= interval)
+            if last_full
+                .get(&root.id)
+                .is_none_or(|finished| now.saturating_duration_since(*finished) >= interval)
             {
                 enqueue(pending, &root.id, None, false, Duration::ZERO);
             }
@@ -359,14 +368,19 @@ fn enqueue(
             existing.extend(paths);
             if existing.len() > 1024 {
                 job.paths = None;
+                job.force = true;
             }
         }
-        (_, None) => job.paths = None,
-        _ => {}
+        (Some(existing), None) => {
+            job.force |= !existing.is_empty();
+            job.paths = None;
+        }
+        (None, Some(paths)) => job.force |= !paths.is_empty(),
+        (None, None) => {}
     }
     job.force |= force;
     job.due = if job.force || job.paths.is_none() {
-        now
+        job.due.min(now)
     } else {
         (now + delay).min(job.first + (delay * 2).max(Duration::from_secs(3)))
     };
@@ -438,6 +452,31 @@ mod tests {
     }
 
     #[test]
+    fn full_scans_preserve_pending_file_change_checks() {
+        let paths = || Some(vec![PathBuf::from("notes.txt")]);
+        let delay = Duration::from_millis(100);
+        let mut pending = HashMap::new();
+        enqueue(&mut pending, "library", paths(), false, delay);
+        assert!(!pending["library"].force);
+        enqueue(&mut pending, "library", None, false, Duration::ZERO);
+        assert!(pending["library"].paths.is_none());
+        assert!(pending["library"].force);
+
+        pending.clear();
+        enqueue(&mut pending, "library", None, false, Duration::ZERO);
+        assert!(!pending["library"].force);
+        enqueue(&mut pending, "library", paths(), false, delay);
+        assert!(pending["library"].paths.is_none());
+        assert!(pending["library"].force);
+
+        pending.clear();
+        let paths = (0..1025).map(|i| PathBuf::from(i.to_string())).collect();
+        enqueue(&mut pending, "library", Some(paths), false, delay);
+        assert!(pending["library"].paths.is_none());
+        assert!(pending["library"].force);
+    }
+
+    #[test]
     fn polling_waits_after_completion_for_each_root() {
         let roots: Vec<_> = ["large", "small"]
             .into_iter()
@@ -472,8 +511,13 @@ mod tests {
         );
         assert_eq!(pending.len(), 2);
         pending.clear();
+        enqueue(&mut pending, "large", None, false, Duration::ZERO);
         enqueue_periodic(&mut pending, &roots, &settings, &completed, now, true);
         assert_eq!(pending.len(), 2);
+        assert!(pending.values().all(|job| job.paths.is_none() && job.force));
+        let scheduled = pending["large"].due;
+        enqueue_periodic(&mut pending, &roots, &settings, &completed, now, true);
+        assert_eq!(pending["large"].due, scheduled);
     }
 
     #[test]
@@ -549,7 +593,15 @@ mod tests {
         let config = Arc::new(RwLock::new(settings));
         let monitor = spawn_monitor(engine.clone(), config.clone())?;
         wait_until(|| engine.list_roots().unwrap()[0].status == "ready");
-        fs::write(&file, "恢复监听后查询数据库")?;
+        let modified = fs::metadata(&file)?.modified()?;
+        let length = fs::metadata(&file)?.len();
+        fs::write(&file, "数据库新资料")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)?
+            .set_modified(modified)?;
+        assert_eq!(fs::metadata(&file)?.modified()?, modified);
+        assert_eq!(fs::metadata(&file)?.len(), length);
         config.write().unwrap().indexing.watch_enabled = true;
         monitor.refresh();
         wait_until(|| {
@@ -568,7 +620,13 @@ mod tests {
         engine.set_root_watch(&root.id, false)?;
         monitor.refresh();
         wait_until(|| !engine.status().unwrap().watcher_running);
-        fs::write(&file, "目录恢复监听后的机器学习资料")?;
+        fs::write(&file, "机器学习资料")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)?
+            .set_modified(modified)?;
+        assert_eq!(fs::metadata(&file)?.modified()?, modified);
+        assert_eq!(fs::metadata(&file)?.len(), length);
         engine.set_root_watch(&root.id, true)?;
         monitor.refresh();
         wait_until(|| {

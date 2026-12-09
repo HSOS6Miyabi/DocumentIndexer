@@ -1672,6 +1672,11 @@ impl Engine {
         Ok(EmbeddingBatch { cursor, rows })
     }
 
+    pub(crate) fn has_embeddings(&self, namespace: &str) -> Result<bool> {
+        let db = lock(&self.db)?;
+        Ok(index_count(&db, "namespace_embeddings", namespace)? > 0)
+    }
+
     pub fn embedding_count(&self, namespace: &str) -> Result<usize> {
         let db = lock(&self.db)?;
         Ok(index_count(&db, "namespace_embeddings", namespace)? as usize)
@@ -2508,9 +2513,13 @@ mod tests {
                 .collect(),
         )?;
         assert_eq!(engine.embedding_count("model-a")?, 2);
+        assert!(engine.has_embeddings("model-a")?);
+        assert!(!engine.has_embeddings("missing")?);
+        assert!(!engine.has_embeddings("model-b")?);
         assert!(engine.pending_embeddings("model-a", 20)?.is_empty());
         assert_eq!(engine.pending_embeddings("model-b", 20)?.len(), 2);
         engine.save_embeddings("model-b", vec![(chunks[0].0.clone(), vec![1.0, 0.0])])?;
+        assert!(engine.has_embeddings("model-b")?);
         assert_eq!(engine.status()?.embedded_chunks, 2);
         assert_eq!(
             engine
@@ -2565,8 +2574,11 @@ mod tests {
                 .vector_search(&query, "model-a", &[1.0, 0.0], 20)?
                 .is_empty()
         );
+        let other_ready = engine.has_embeddings("model-b")?;
         engine.clear_embeddings("model-a")?;
         assert_eq!(engine.embedding_count("model-a")?, 0);
+        assert!(!engine.has_embeddings("model-a")?);
+        assert_eq!(engine.has_embeddings("model-b")?, other_ready);
         Ok(())
     }
 
