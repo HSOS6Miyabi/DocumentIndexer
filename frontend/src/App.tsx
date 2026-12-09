@@ -123,6 +123,7 @@ export default function App() {
       [...new Map([...current, ...next].map((item) => [item.id, item])).values()]);
     historyOffset.current = offset + next.length;
     setHistoryMore(next.length >= HISTORY_PAGE_SIZE);
+    setHistoryError('');
   }, []);
   const refreshHistory = useCallback(async (append = false) => {
     if (append && historyListRequest.current) return;

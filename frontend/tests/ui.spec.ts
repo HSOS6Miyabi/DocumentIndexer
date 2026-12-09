@@ -1198,6 +1198,40 @@ test('a failed library removal shows the server error and supports retry', async
   expect(attempts).toBe(2);
 });
 
+test('configuration conflicts merge different fields and keep competing edits visible', async ({ page }, info) => {
+  const state = await setup(page);
+  let saved = { ...structuredClone(state.config()), revision: 'revision-1' };
+  await page.route('**/api/config', async (route) => {
+    if (route.request().method() === 'PUT') {
+      const next = route.request().postDataJSON() as AppConfig;
+      if (next.revision !== saved.revision) return route.fulfill({ status: 409, json: { error: '配置版本冲突' } });
+      saved = { ...next, revision: 'revision-' + (Number(saved.revision.split('-')[1]) + 1) };
+    }
+    return route.fulfill({ json: saved });
+  });
+  await page.reload();
+  await navigate(page, '模型与设置');
+  await page.getByRole('tab', { name: '检索与 RAG' }).click();
+  const count = page.getByRole('spinbutton', { name: /返回结果数量/ });
+  await count.fill('9');
+  saved = { ...saved, revision: 'revision-2', rag: { ...saved.rag, candidate_k: 80 } };
+  await page.getByRole('button', { name: '保存设置', exact: true }).click();
+  await expect.poll(() => saved.rag.top_k).toBe(9);
+  expect(saved.rag.candidate_k).toBe(80);
+  await expect(page.getByText('设置已同步', { exact: true })).toBeVisible();
+  await count.fill('11');
+  saved = { ...saved, revision: 'revision-4', rag: { ...saved.rag, top_k: 12 } };
+  await page.getByRole('button', { name: '保存设置', exact: true }).click();
+  await expect(page.locator('.settings-save').getByRole('alert')).toContainText('当前修改仍保留');
+  await expect(count).toHaveValue('11');
+  expect(saved.rag.top_k).toBe(12);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.screenshot({ path: info.outputPath('configuration-conflict-320.png'), animations: 'disabled' });
+  await page.getByRole('button', { name: '放弃修改并重新读取', exact: true }).click();
+  await expect(count).toHaveValue('12');
+  await expect(page.locator('.settings-save').getByRole('alert')).toHaveCount(0);
+});
+
 test('saving a model prevents edits and duplicate submissions during the request', async ({ page }) => {
   const state = await setup(page);
   let release!: () => void;

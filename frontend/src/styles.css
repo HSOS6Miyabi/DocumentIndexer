@@ -2496,6 +2496,20 @@ select {
   font-size: 11px;
   color: var(--muted);
 }
+.settings-save:has(.settings-save-error) {
+  flex-wrap: wrap;
+}
+.settings-save-error {
+  flex: 1 0 100%;
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  border-radius: 6px;
+}
 .settings-save.dirty > span {
   color: var(--accent);
 }
@@ -5771,6 +5785,10 @@ fieldset.modal-body {
   }
   .settings-save > div {
     gap: 8px;
+  }
+  .settings-save-error {
+    flex-basis: auto;
+    width: 100%;
   }
   .settings-save .button {
     padding: 8px 5px;
