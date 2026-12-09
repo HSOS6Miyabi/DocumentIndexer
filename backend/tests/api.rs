@@ -699,6 +699,38 @@ async fn responses_reasoning_is_separate_in_events_history_and_followup() {
     assert!(!calls[1]["input"].to_string().contains("核对检索范围"));
 }
 
+#[tokio::test]
+async fn invalid_chat_scope_does_not_create_or_modify_conversations() {
+    let models = MockModels::start().await;
+    let app = Application::start().await;
+    app.configure(&models).await;
+    let conversation = app
+        .post("/api/conversations", json!({"title": "Existing conversation"}))
+        .await;
+    let id = conversation["id"].as_str().unwrap();
+    let roots: Vec<String> = (0..101).map(|index| format!("root-{index}")).collect();
+    for conversation_id in [None, Some(id)] {
+        let response = app
+            .client
+            .post(format!("{}/api/chat", app.url))
+            .json(&json!({
+                "conversation_id": conversation_id,
+                "message": "Question",
+                "root_ids": roots,
+                "mode": "keyword"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let conversations = app.get("/api/conversations").await;
+    assert_eq!(conversations.as_array().unwrap().len(), 1);
+    let existing = app.get(&format!("/api/conversations/{id}")).await;
+    assert!(existing["messages"].as_array().unwrap().is_empty());
+    assert!(existing["root_ids"].as_array().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chat_stream_history_model_selection_and_abort_are_persisted() {
     let models = MockModels::start().await;

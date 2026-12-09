@@ -284,6 +284,12 @@ export default function ChatView({
       notify('请先在模型与设置中选择嵌入模型。', 'error');
       return;
     }
+    if (!directory && rootIds.length > 100) {
+      notify('最多选择 100 个资料库，或使用全部资料库。', 'error');
+      setScopeOpen(true);
+      setParamsOpen(false);
+      return;
+    }
     if (removedRoots || removedDirectory) {
       setScopeOpen(true);
       setParamsOpen(false);
