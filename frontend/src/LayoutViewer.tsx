@@ -54,6 +54,8 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
   const sheet = useRef<HTMLDivElement>(null);
   const passwordCallback = useRef<((value: string) => void) | null>(null);
   const url = endpoint(file);
+  const renderWidth = typeof zoom === 'number' ? 0 : size.width;
+  const renderHeight = zoom === 'page' ? size.height : 0;
 
   useLayoutEffect(() => {
     const element = stage.current;
@@ -182,8 +184,8 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
         if (disposed) return;
         const angle = (current.rotate + rotation) % 360;
         const natural = current.getViewport({ scale: 1, rotation: angle });
-        const widthScale = Math.max(.1, (size.width - 36) / natural.width);
-        const heightScale = Math.max(.1, (size.height - 36) / natural.height);
+        const widthScale = Math.max(.1, (renderWidth - 36) / natural.width);
+        const heightScale = Math.max(.1, (renderHeight - 36) / natural.height);
         const wanted = typeof zoom === 'number' ? zoom / 100 * 96 / 72 : zoom === 'width' ? widthScale : Math.min(widthScale, heightScale);
         const scale = Math.max(.05, Math.min(8, wanted, Math.sqrt(maxPixels / Math.max(1, natural.width * natural.height))));
         const viewport = current.getViewport({ scale, rotation: angle });
@@ -231,7 +233,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     }
     void draw();
     return () => { disposed = true; task?.cancel(); textLayer?.cancel(); };
-  }, [pdf, page, zoom, rotation, size.width, size.height]);
+  }, [pdf, page, zoom, rotation, renderWidth, renderHeight]);
 
   function go(value: number) {
     if (!pdf) return;

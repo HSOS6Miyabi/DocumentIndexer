@@ -5659,7 +5659,11 @@ fieldset.modal-body {
   .office-formula-bar strong { min-width: 42px; }
   .office-flow-view { padding: 16px; }
 }
-
+@media (max-width: 480px) {
+  .office-dialog-header { flex-wrap: wrap; }
+  .office-document-name { flex: 1 1 130px; }
+  .office-header-actions { max-width: 100%; flex-wrap: wrap; margin-left: auto; }
+}
 
 .layout-toolbar .office-zoom { flex-wrap: wrap; }
 .layout-toolbar .office-zoom select { width: auto; flex: 0 1 auto; max-width: 150px; }
