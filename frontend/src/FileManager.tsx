@@ -97,6 +97,7 @@ export default function FileManager(props: Props) {
   const [originalText, setOriginalText] = useState('');
   const [trash, setTrash] = useState<TrashEntry[] | null>(null);
   const [trashSelection, setTrashSelection] = useState<string[]>([]);
+  const selectedTrashIds = new Set(trashSelection);
   const [details, setDetails] = useState<Properties | null>(null);
   const [detailPath, setDetailPath] = useState('');
   const [permissionMode, setPermissionMode] = useState('');
@@ -399,7 +400,7 @@ export default function FileManager(props: Props) {
         throw new Error('请选择需要操作的文件');
       }
       const failures = report.items.filter((item) => item.error);
-      if (failures.length === report.items.length && failures.length && dialog !== 'delete' && !destinationDialog) {
+      if (failures.length === report.items.length && failures.length && dialog !== 'delete') {
         await finish(report, '操作完成', false);
         setDialogError(failures.map((item) => item.path + '：' + item.error).join('\n'));
       } else {
@@ -675,10 +676,10 @@ export default function FileManager(props: Props) {
                 {trash === null && !dialogError && <p role="status">正在读取回收站…</p>}
                 {trash?.length === 0 && <p className="field-hint">回收站为空。</p>}
                 {trash && trash.length > 0 && <>
-                  <label className="trash-select-all"><input type="checkbox" disabled={busy} checked={trash.every((item) => trashSelection.includes(item.id))} onChange={(event) => setTrashSelection(event.target.checked ? trash.map((item) => item.id) : [])} />全选（{trashSelection.length} / {trash.length}）</label>
+                  <label className="trash-select-all"><input type="checkbox" disabled={busy} checked={trash.every((item) => selectedTrashIds.has(item.id))} onChange={(event) => setTrashSelection(event.target.checked ? trash.map((item) => item.id) : [])} />全选（{trashSelection.length} / {trash.length}）</label>
                   <div className="trash-list">{trash.map((item) => (
                     <label className="trash-entry" key={item.id}>
-                      <input type="checkbox" disabled={busy} aria-label={'选择已删除项 ' + item.original_path} checked={trashSelection.includes(item.id)} onChange={(event) => setTrashSelection((previous) => event.target.checked ? [...previous, item.id] : previous.filter((id) => id !== item.id))} />
+                      <input type="checkbox" disabled={busy} aria-label={'选择已删除项 ' + item.original_path} checked={selectedTrashIds.has(item.id)} onChange={(event) => setTrashSelection((previous) => event.target.checked ? [...previous, item.id] : previous.filter((id) => id !== item.id))} />
                       <span><strong>{item.original_name}</strong><small>{item.original_path} · {new Date(item.deleted_at).toLocaleString()}</small></span>
                     </label>
                   ))}</div>

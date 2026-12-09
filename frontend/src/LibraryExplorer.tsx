@@ -154,10 +154,10 @@ export default function LibraryExplorer({
     const entries = current?.entries || [];
     const anchor = entries.findIndex((item) => item.path === selectionAnchor.current);
     const index = entries.findIndex((item) => item.path === entry.path);
-    const paths = range && anchor >= 0 && index >= 0
+    const paths = new Set(range && anchor >= 0 && index >= 0
       ? entries.slice(Math.min(anchor, index), Math.max(anchor, index) + 1).map((item) => item.path)
-      : [entry.path];
-    setSelection((previous) => checked ? [...new Set([...previous, ...paths])] : previous.filter((path) => !paths.includes(path)));
+      : [entry.path]);
+    setSelection((previous) => checked ? [...new Set([...previous, ...paths])] : previous.filter((path) => !paths.has(path)));
     selectionAnchor.current = entry.path;
   }
   const segments = path.split('/').filter(Boolean);
