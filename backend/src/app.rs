@@ -98,6 +98,7 @@ impl AppState {
                 };
                 state.layout_preview.prune_idle();
                 state.downloads.prune();
+                state.engine.prune_directory_snapshots();
             }
         });
     }
@@ -256,7 +257,14 @@ impl AppState {
 pub struct ApiError(pub StatusCode, pub String);
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        Self(StatusCode::BAD_REQUEST, error.to_string())
+        let status = if error.is::<crate::config::ConfigConflict>()
+            || error.is::<crate::core::DirectorySnapshotExpired>()
+        {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        Self(status, error.to_string())
     }
 }
 impl IntoResponse for ApiError {
@@ -617,6 +625,7 @@ struct DirectoryRequest {
     #[serde(default)]
     offset: usize,
     limit: Option<usize>,
+    snapshot_id: Option<String>,
 }
 
 async fn directory_entries(
@@ -627,11 +636,12 @@ async fn directory_entries(
     let engine = state.engine.clone();
     Ok(Json(
         blocking(move || {
-            engine.list_directory(
+            engine.list_directory_snapshot(
                 &id,
                 &request.path,
                 request.offset,
                 request.limit.unwrap_or(200),
+                request.snapshot_id.as_deref(),
             )
         })
         .await?,
@@ -760,10 +770,34 @@ async fn rebuild_embeddings(
     Ok(Json(json!({"accepted":true})))
 }
 
+#[derive(Default, Deserialize)]
+struct ConversationListRequest {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
 async fn list_conversations(
     State(state): State<Arc<AppState>>,
+    Query(request): Query<ConversationListRequest>,
 ) -> ApiResult<Json<Vec<Conversation>>> {
-    Ok(Json(blocking(move || state.conversations.list()).await?))
+    let limit = request.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) || request.q.chars().count() > 200 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "历史列表查询参数无效".into(),
+        ));
+    }
+    Ok(Json(
+        blocking(move || {
+            state
+                .conversations
+                .list_page(request.q.trim(), request.offset, limit)
+        })
+        .await?,
+    ))
 }
 #[derive(Deserialize)]
 struct TitleRequest {
@@ -782,14 +816,32 @@ async fn create_conversation(
         .await?,
     ))
 }
+#[derive(Default, Deserialize)]
+struct ConversationMessagesRequest {
+    limit: Option<usize>,
+    before: Option<String>,
+}
+
 async fn get_conversation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(request): Query<ConversationMessagesRequest>,
 ) -> ApiResult<Json<Conversation>> {
+    let limit = request.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "历史消息分页参数无效".into(),
+        ));
+    }
     Ok(Json(
-        blocking(move || state.conversations.get(&id))
-            .await?
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "对话不存在".into()))?,
+        blocking(move || {
+            state
+                .conversations
+                .get_page(&id, limit, request.before.as_deref())
+        })
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "对话不存在".into()))?,
     ))
 }
 async fn delete_conversation(
@@ -817,7 +869,7 @@ async fn rename_conversation(
                 .rename(&id, request.title.as_deref().unwrap_or("新对话"))?;
             state
                 .conversations
-                .get(&id)?
+                .get_recent(&id, 50)?
                 .ok_or_else(|| anyhow::anyhow!("对话不存在"))
         })
         .await?,

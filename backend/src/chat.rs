@@ -22,7 +22,7 @@ pub struct ChatRequest {
     pub model_id: Option<String>,
     pub mode: Option<String>,
     #[serde(default)]
-    pub root_ids: Vec<String>,
+    pub root_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_directory")]
     pub directory: Option<Option<DirectoryScope>>,
     #[serde(default)]
@@ -66,12 +66,15 @@ async fn persist_user_message(
     guard: ActiveChat,
     message: Message,
     directory: Option<DirectoryScope>,
+    root_ids: Vec<String>,
 ) -> ApiResult<ActiveChat> {
     blocking(move || {
-        guard
-            .state
-            .conversations
-            .append_with_directory(&guard.id, &message, directory.as_ref())?;
+        guard.state.conversations.append_with_scope(
+            &guard.id,
+            &message,
+            directory.as_ref(),
+            &root_ids,
+        )?;
         Ok(guard)
     })
     .await
@@ -150,12 +153,24 @@ pub async fn chat(
         created_at: chrono::Utc::now().to_rfc3339(),
         interrupted: false,
     };
+    let directory_changed = request.directory.is_some();
     let directory = request.directory.unwrap_or(conversation.directory.clone());
+    let root_ids = request.root_ids.unwrap_or_else(|| {
+        if directory_changed {
+            directory
+                .as_ref()
+                .map(|scope| vec![scope.root_id.clone()])
+                .unwrap_or_default()
+        } else {
+            conversation.root_ids.clone()
+        }
+    });
     if let Some(directory) = directory.clone() {
         let engine = state.engine.clone();
         blocking(move || engine.validate_directory_scope(&directory)).await?;
     }
-    let guard = persist_user_message(guard, user_message, directory.clone()).await?;
+    let guard =
+        persist_user_message(guard, user_message, directory.clone(), root_ids.clone()).await?;
     let (sender, receiver) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut answer = Message {
@@ -172,7 +187,7 @@ pub async fn chat(
             query: retrieval_query(&request.message, &conversation.messages),
             mode,
             top_k: config.rag.top_k,
-            root_ids: request.root_ids,
+            root_ids,
             directory,
             rerank: request.rerank,
             ..Default::default()
@@ -402,7 +417,7 @@ mod tests {
             created_at: chrono::Utc::now().to_rfc3339(),
             interrupted: false,
         };
-        let mut request = Box::pin(persist_user_message(guard, message, None));
+        let mut request = Box::pin(persist_user_message(guard, message, None, vec![]));
         tokio::select! {
             biased;
             _ = &mut request => panic!("message saved while database was locked"),

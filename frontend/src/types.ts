@@ -17,6 +17,7 @@ export interface ModelConfig {
   timeout_secs: number;
 }
 export interface AppConfig {
+  revision?: string | null;
   models: ModelConfig[];
   default_llm_id: string | null;
   rag: {
@@ -87,6 +88,7 @@ export interface DirectoryEntries {
   total: number;
   offset: number;
   next_offset: number | null;
+  snapshot_id?: string | null;
 }
 export interface DocumentReference {
   document_id: string;
@@ -159,6 +161,8 @@ export interface Conversation {
   updated_at: string;
   messages: Message[];
   directory?: DirectoryScope | null;
+  root_ids?: string[];
+  has_older_messages?: boolean;
 }
 export function requiresEmbedding(mode: Mode, vectorWeight: number): boolean {
   return mode === 'vector' || (mode === 'hybrid' && vectorWeight > 0);

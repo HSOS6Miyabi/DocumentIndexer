@@ -430,6 +430,7 @@ async fn hybrid_weight_endpoints_exclude_disabled_retrievers() {
         embedding_calls
     );
 
+    config = app.get("/api/config").await;
     config["rag"]["vector_weight"] = json!(1.0);
     json_response(
         app.client
@@ -1263,7 +1264,7 @@ async fn access_controls_config_secrets_and_missing_models() {
         app.state.config.get().models[0].headers["X-Private-Token"],
         "header-secret"
     );
-    let mut invalid = saved.clone();
+    let mut invalid = app.get("/api/config").await;
     invalid["rag"]["chunk_overlap"] = invalid["rag"]["chunk_size"].clone();
     let rejected = app
         .client
@@ -1274,7 +1275,7 @@ async fn access_controls_config_secrets_and_missing_models() {
         .unwrap();
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     assert_eq!(app.get("/api/config").await["rag"]["chunk_overlap"], 150);
-    let mut cleared = saved;
+    let mut cleared = app.get("/api/config").await;
     cleared["models"][0]["clear_api_key"] = json!(true);
     let cleared = json_response(
         app.client

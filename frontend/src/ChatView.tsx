@@ -1,5 +1,5 @@
 import { newId } from './id';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useLayoutEffect } from 'react';
 import {
   ArrowRight,
   ArrowUp,
@@ -28,9 +28,10 @@ import type {
   Status,
 } from './types';
 import { initialRetrievalMode, modeLabels, requiresEmbedding } from './types';
-import { ApiError, errorText, streamChat } from './api';
+import { ApiError, api, errorText, streamChat } from './api';
 import type { Notify } from './App';
 import {
+  Button,
   CopyButton,
   Field,
   FileBadge,
@@ -115,7 +116,11 @@ export default function ChatView({
   const [modelId, setModelId] = useState(config.default_llm_id || llms[0]?.id || '');
   const [mode, setMode] = useState<Mode>(initialRetrievalMode(config.rag));
   const [rerank, setRerank] = useState(false);
-  const [rootIds, setRootIds] = useState<string[]>([]);
+  const [rootIds, setRootIds] = useState<string[]>(initialConversation?.root_ids || []);
+  const [hasOlderMessages, setHasOlderMessages] = useState(!!initialConversation?.has_older_messages);
+  const [olderBusy, setOlderBusy] = useState(false);
+  const olderRequest = useRef<AbortController | null>(null);
+  const olderScroll = useRef<{ height: number; top: number } | null>(null);
   const [sending, setSending] = useState(false);
   const [stage, setStage] = useState('');
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -144,6 +149,7 @@ export default function ChatView({
     return () => {
       mounted.current = false;
       controller.current?.abort();
+      olderRequest.current?.abort();
     };
   }, []);
   useEffect(() => {
@@ -152,6 +158,13 @@ export default function ChatView({
       composer.current.style.height = `${Math.min(composer.current.scrollHeight, 180)}px`;
     }
   }, [draft]);
+  useLayoutEffect(() => {
+    if (scroll.current && olderScroll.current) {
+      const previous = olderScroll.current;
+      olderScroll.current = null;
+      scroll.current.scrollTop = previous.top + scroll.current.scrollHeight - previous.height;
+    }
+  }, [messages]);
   useEffect(() => {
     if (scroll.current && follow.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [messages, stage]);
@@ -311,6 +324,37 @@ export default function ChatView({
       controller.current = null;
     }
   }
+  async function loadOlderMessages() {
+    const id = conversationId.current;
+    const before = messages[0]?.id;
+    if (!id || !before || olderRequest.current || sending || !hasOlderMessages) return;
+    const request = new AbortController();
+    olderRequest.current = request;
+    setOlderBusy(true);
+    const timeout = setTimeout(() => request.abort(), 15000);
+    try {
+      const query = new URLSearchParams({ before, limit: '50' });
+      const result = await api<Conversation>(`/conversations/${encodeURIComponent(id)}?${query}`, {
+        signal: request.signal,
+      });
+      if (!mounted.current || request.signal.aborted) return;
+      if (scroll.current) olderScroll.current = { height: scroll.current.scrollHeight, top: scroll.current.scrollTop };
+      follow.current = false;
+      setMessages((current) => {
+        const existing = new Set(current.map((message) => message.id));
+        return [...result.messages.filter((message) => !existing.has(message.id)), ...current];
+      });
+      setHasOlderMessages(!!result.has_older_messages);
+    } catch (error) {
+      if (mounted.current) notify(request.signal.aborted ? '历史消息读取超时，请重试。' : errorText(error), 'error');
+    } finally {
+      clearTimeout(timeout);
+      if (olderRequest.current === request) {
+        olderRequest.current = null;
+        if (mounted.current) setOlderBusy(false);
+      }
+    }
+  }
   function choosePrompt(value: string) {
     setDraft(value);
     composer.current?.focus();
@@ -416,6 +460,12 @@ export default function ChatView({
           </div>
         ) : (
           <div className="message-list">
+            {hasOlderMessages && (
+              <div className="older-messages">
+                <Button variant="secondary" busy={olderBusy} disabled={sending}
+                  onClick={() => void loadOlderMessages()}>加载更早消息</Button>
+              </div>
+            )}
             {messages.map((message, index) => (
               <article
                 key={messageKeys.current.get(message.id) || message.id}

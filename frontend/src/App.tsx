@@ -50,6 +50,14 @@ const navigation = [
   { id: 'mcp', label: 'MCP 集成', icon: Network },
 ] as const;
 export type Notify = (message: string, type?: 'success' | 'error') => void;
+const HISTORY_PAGE_SIZE = 100;
+function historyListPath(query: string, offset = 0) {
+  if (!query && offset === 0) return '/conversations';
+  return '/conversations?' + new URLSearchParams({
+    q: query, offset: String(offset), limit: String(HISTORY_PAGE_SIZE),
+  });
+}
+
 export default function App() {
   const [page, setPage] = useState<Page>('chat');
   const [searchOpened, setSearchOpened] = useState(false);
@@ -59,6 +67,14 @@ export default function App() {
   const [roots, setRoots] = useState<SourceRoot[]>([]);
   const [jobs, setJobs] = useState<IndexJob[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [historySearch, setHistorySearch] = useState('');
+  const [activeHistorySearch, setActiveHistorySearch] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [historyMore, setHistoryMore] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const historyFilter = useRef('');
+  const historyOffset = useRef(0);
+  const historyListRequest = useRef<AbortController | null>(null);
   const [initialConversation, setInitialConversation] = useState<Conversation | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
@@ -93,6 +109,11 @@ export default function App() {
   );
   const [toast, setToast] = useState<{ message: string; type: string } | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dismissNotice = useCallback(() => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = null;
+    setToast(null);
+  }, []);
   const notify = useCallback<Notify>((message, type = 'success') => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
     setToast({ message, type });
@@ -102,21 +123,63 @@ export default function App() {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('document-indexer-theme', theme);
   }, [theme]);
-  const refreshHistory = useCallback(async () => {
+  const applyHistoryPage = useCallback((next: Conversation[], offset: number) => {
+    setConversations((current) => offset === 0 ? next :
+      [...new Map([...current, ...next].map((item) => [item.id, item])).values()]);
+    historyOffset.current = offset + next.length;
+    setHistoryMore(next.length >= HISTORY_PAGE_SIZE);
+    setHistoryError('');
+  }, []);
+  const refreshHistory = useCallback(async (append = false) => {
+    if (append && historyListRequest.current) return;
     const revision = ++historyRevision.current;
+    historyListRequest.current?.abort();
+    const controller = new AbortController();
+    historyListRequest.current = controller;
+    const offset = append ? historyOffset.current : 0;
+    setHistoryBusy(true);
+    setHistoryError('');
+    const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const next = await api<Conversation[]>('/conversations');
-      if (historyRevision.current === revision) setConversations(next);
+      const next = await api<Conversation[]>(historyListPath(historyFilter.current, offset), {
+        signal: controller.signal,
+      });
+      if (historyRevision.current === revision && !controller.signal.aborted)
+        applyHistoryPage(next, offset);
     } catch (error) {
-      if (historyRevision.current === revision) notify(errorText(error), 'error');
+      if (historyRevision.current === revision)
+        setHistoryError(controller.signal.aborted ? '历史记录读取超时，请重试。' : errorText(error));
+    } finally {
+      clearTimeout(timeout);
+      if (historyListRequest.current === controller) {
+        historyListRequest.current = null;
+        setHistoryBusy(false);
+      }
     }
-  }, [notify]);
+  }, [applyHistoryPage]);
+  function searchHistory(query: string) {
+    const next = query.trim();
+    if (next !== historyFilter.current) {
+      setConversations([]);
+      setHistoryMore(false);
+      historyOffset.current = 0;
+    }
+    historyFilter.current = next;
+    setActiveHistorySearch(next);
+    setHistorySearch(query);
+    void refreshHistory();
+  }
   const refresh = useCallback(async (full = false) => {
     const needsConfig = full || !configurationLoaded.current || !!refreshRequest.current?.full;
     refreshRequest.current?.controller.abort();
     const request = { controller: new AbortController(), full: needsConfig };
     refreshRequest.current = request;
     const options = { signal: request.controller.signal };
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      request.controller.abort();
+    }, 15000);
     const isCurrent = () => refreshRequest.current === request && !options.signal.aborted;
     try {
       const [nextStatus, nextRoots, nextJobs] = await Promise.all([
@@ -130,27 +193,31 @@ export default function App() {
       setJobs(nextJobs);
       if (needsConfig) {
         const revision = ++historyRevision.current;
+        historyListRequest.current?.abort();
+        historyListRequest.current = null;
+        setHistoryBusy(false);
         const [nextConfig, nextConversations] = await Promise.all([
           api<AppConfig>('/config', options),
-          api<Conversation[]>('/conversations', options),
+          api<Conversation[]>(historyListPath(historyFilter.current), options),
         ]);
         if (!isCurrent()) return;
         setConfig(nextConfig);
-        if (historyRevision.current === revision) setConversations(nextConversations);
+        if (historyRevision.current === revision) applyHistoryPage(nextConversations, 0);
         configurationLoaded.current = true;
       }
       setConnectionError('');
     } catch (error) {
-      if (!isCurrent()) return;
-      setConnectionError(errorText(error));
+      if (refreshRequest.current !== request || (options.signal.aborted && !timedOut)) return;
+      setConnectionError(timedOut ? '状态请求超时，正在尝试重新连接。' : errorText(error));
       if (error instanceof ApiError && error.status === 401) setAuthOpen(true);
     } finally {
-      if (isCurrent()) {
+      clearTimeout(timeout);
+      if (refreshRequest.current === request) {
         refreshRequest.current = null;
         setLoading(!configurationLoaded.current);
       }
     }
-  }, []);
+  }, [applyHistoryPage]);
   useEffect(() => {
     void refresh(true);
     const timer = setInterval(() => {
@@ -161,6 +228,8 @@ export default function App() {
       refreshRequest.current?.controller.abort();
       refreshRequest.current = null;
       historyRevision.current++;
+      historyListRequest.current?.abort();
+      historyListRequest.current = null;
     };
   }, [refresh]);
   useEffect(
@@ -316,13 +385,29 @@ export default function App() {
         </nav>
         <div className="history">
           <div className="sidebar-label">
-            最近对话 <span>{conversations.length || ''}</span>
+            {activeHistorySearch ? '搜索结果' : '最近对话'} <span>{conversations.length || ''}{historyMore ? '+' : ''}</span>
           </div>
+          <form className="history-search" onSubmit={(event) => {
+            event.preventDefault();
+            searchHistory(historySearch);
+          }}>
+            <TextInput aria-label="搜索历史对话" placeholder="搜索历史对话" maxLength={200}
+              value={historySearch} onChange={(event) => setHistorySearch(event.target.value)} />
+            <IconButton label="查找历史对话" type="submit"><Search size={15} /></IconButton>
+            {(activeHistorySearch || historySearch) && (
+              <IconButton label="清除历史搜索" type="button" onClick={() => searchHistory('')}><X size={15} /></IconButton>
+            )}
+          </form>
+          {activeHistorySearch && <p className="history-filter" title={activeHistorySearch}>关键词：{activeHistorySearch}</p>}
+          {historyError && (
+            <div className="history-error" role="alert">
+              <span>{historyError}</span>
+              <button className="text-button" onClick={() => void refreshHistory(historyOffset.current > 0 && historyMore)}>重试</button>
+            </div>
+          )}
           {conversations.length === 0 ? (
             <p className="history-empty">
-              开始一次对话，
-              <br />
-              让资料中的答案浮现。
+              {historyBusy ? '正在读取历史记录…' : historyError ? '暂时无法读取历史记录。' : activeHistorySearch ? '没有匹配的对话。' : <>开始一次对话，<br />让资料中的答案浮现。</>}
             </p>
           ) : (
             <div className="history-list">
@@ -351,6 +436,10 @@ export default function App() {
                   </IconButton>
                 </div>
               ))}
+              {historyMore && (
+                <Button variant="ghost" className="history-more" busy={historyBusy}
+                  onClick={() => void refreshHistory(true)}>加载更多对话</Button>
+              )}
             </div>
           )}
         </div>
@@ -422,7 +511,7 @@ export default function App() {
           <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
             {toast.type === 'error' ? <AlertCircle size={19} /> : <CheckCircle2 size={19} />}
             <span>{toast.message}</span>
-            <IconButton label="关闭通知" onClick={() => setToast(null)}>
+            <IconButton label="关闭通知" onClick={dismissNotice}>
               <X size={15} />
             </IconButton>
           </div>
@@ -523,6 +612,7 @@ export default function App() {
                   void refresh();
                 }}
                 notify={notify}
+                dismissNotice={dismissNotice}
               />
             )}
             {page === 'mcp' && <McpView />}

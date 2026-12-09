@@ -12,6 +12,7 @@ use std::{
         Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tantivy::{
     Index, IndexReader, IndexWriter, TantivyDocument, Term,
@@ -150,11 +151,102 @@ pub(crate) struct RootRegistration {
     pub(crate) watch: bool,
 }
 
+fn initialize_index_counts(db: &Connection) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let initialized: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index-counts-v1')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !initialized {
+        tx.execute_batch(include_str!("index_counts.sql"))?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('index-counts-v1','1')",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn index_count(db: &Connection, kind: &str, scope: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT COALESCE((SELECT value FROM index_counts WHERE kind=?1 AND scope=?2),0)",
+        params![kind, scope],
+        |row| row.get(0),
+    )
+}
+
+const DIRECTORY_SNAPSHOT_TTL: Duration = Duration::from_secs(300);
+const DIRECTORY_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+const DIRECTORY_SNAPSHOT_LIMIT: usize = 16;
+
+#[derive(Debug)]
+pub(crate) struct DirectorySnapshotExpired;
+
+impl std::fmt::Display for DirectorySnapshotExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("目录分页记录已失效，请重新读取目录")
+    }
+}
+
+impl std::error::Error for DirectorySnapshotExpired {}
+
+struct DirectorySnapshot {
+    listing: DirectoryListing,
+    root_path: PathBuf,
+    bytes: usize,
+    last_used: Instant,
+}
+
+fn directory_page(
+    listing: &DirectoryListing,
+    offset: usize,
+    limit: usize,
+    snapshot_id: Option<String>,
+) -> DirectoryListing {
+    let next = offset.saturating_add(limit);
+    DirectoryListing {
+        root_id: listing.root_id.clone(),
+        path: listing.path.clone(),
+        parent: listing.parent.clone(),
+        entries: listing
+            .entries
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect(),
+        total: listing.total,
+        offset,
+        next_offset: (next < listing.total).then_some(next),
+        snapshot_id,
+    }
+}
+
+fn directory_snapshot_bytes(listing: &DirectoryListing) -> usize {
+    listing.entries.iter().fold(
+        listing.entries.capacity() * std::mem::size_of::<DirectoryEntry>(),
+        |bytes, entry| {
+            bytes.saturating_add(
+                entry.name.capacity()
+                    + entry.path.capacity()
+                    + entry.absolute_path.capacity()
+                    + entry.kind.capacity()
+                    + entry.extension.capacity()
+                    + entry.document_id.as_ref().map_or(0, String::capacity)
+                    + entry.modified_at.as_ref().map_or(0, String::capacity),
+            )
+        },
+    )
+}
+
 pub struct Engine {
     data_dir: PathBuf,
     db: Mutex<Connection>,
     text: Mutex<TextIndex>,
     vectors: Mutex<HashMap<String, VectorCache>>,
+    directory_snapshots: Mutex<HashMap<String, DirectorySnapshot>>,
     mutation: Mutex<()>,
     file_access: RwLock<()>,
     root_access: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -172,7 +264,7 @@ impl Engine {
         let data_dir = fs::canonicalize(data_dir)?;
         let db = Connection::open(data_dir.join("document-indexer.sqlite"))?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT OR IGNORE INTO meta(key,value) VALUES('generation','0');
             CREATE TABLE IF NOT EXISTS roots (
@@ -198,6 +290,7 @@ impl Engine {
                 PRIMARY KEY(namespace,chunk_id));
             CREATE INDEX IF NOT EXISTS embeddings_chunk ON embeddings(chunk_id);
             CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, data TEXT NOT NULL, started_at TEXT NOT NULL);")?;
+        initialize_index_counts(&db)?;
         let has_visual_source: bool = db.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name='visual_source'",
             [],
@@ -221,6 +314,7 @@ impl Engine {
             data_dir,
             db: Mutex::new(db),
             vectors: Mutex::new(HashMap::new()),
+            directory_snapshots: Mutex::new(HashMap::new()),
             mutation: Mutex::new(()),
             file_access: RwLock::new(()),
             root_access: Mutex::new(HashMap::new()),
@@ -261,7 +355,7 @@ impl Engine {
     pub fn list_roots(&self) -> Result<Vec<SourceRoot>> {
         let db = lock(&self.db)?;
         let mut stmt = db.prepare("SELECT r.id,r.name,r.path,r.watch,r.status,r.last_scan,
-            (SELECT COUNT(*) FROM documents d WHERE d.root_id=r.id),r.error FROM roots r ORDER BY r.name,r.path")?;
+            COALESCE((SELECT value FROM index_counts WHERE kind='root_documents' AND scope=r.id),0),r.error FROM roots r ORDER BY r.name,r.path")?;
         let roots = stmt
             .query_map([], |r| {
                 Ok(SourceRoot {
@@ -436,10 +530,89 @@ impl Engine {
         offset: usize,
         limit: usize,
     ) -> Result<DirectoryListing> {
+        self.list_directory_snapshot(root_id, relative, offset, limit, None)
+    }
+
+    pub(crate) fn prune_directory_snapshots(&self) {
+        if let Ok(mut snapshots) = self.directory_snapshots.lock() {
+            snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+        }
+    }
+
+    pub(crate) fn list_directory_snapshot(
+        &self,
+        root_id: &str,
+        relative: &str,
+        offset: usize,
+        limit: usize,
+        snapshot_id: Option<&str>,
+    ) -> Result<DirectoryListing> {
         ensure!(
             (1..=1000).contains(&limit),
             "目录分页长度应在 1 至 1000 之间"
         );
+        let relative = normalize_directory_path(relative)?;
+        let root_path = self.registered_root_path(root_id)?;
+        if let Some(id) = snapshot_id {
+            let mut snapshots = lock(&self.directory_snapshots)?;
+            snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+            let snapshot = snapshots
+                .get_mut(id)
+                .filter(|snapshot| {
+                    snapshot.listing.root_id == root_id
+                        && snapshot.listing.path == relative
+                        && snapshot.root_path == root_path
+                })
+                .ok_or(DirectorySnapshotExpired)?;
+            snapshot.last_used = Instant::now();
+            return Ok(directory_page(
+                &snapshot.listing,
+                offset,
+                limit,
+                Some(id.to_owned()),
+            ));
+        }
+
+        let listing = self.collect_directory_listing(root_id, &relative)?;
+        let mut page = directory_page(&listing, offset, limit, None);
+        if offset == 0 && page.next_offset.is_some() {
+            let bytes = directory_snapshot_bytes(&listing);
+            if bytes <= DIRECTORY_SNAPSHOT_BYTES {
+                let mut snapshots = lock(&self.directory_snapshots)?;
+                snapshots
+                    .retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+                let mut used: usize = snapshots.values().map(|snapshot| snapshot.bytes).sum();
+                while snapshots.len() >= DIRECTORY_SNAPSHOT_LIMIT
+                    || used.saturating_add(bytes) > DIRECTORY_SNAPSHOT_BYTES
+                {
+                    let Some(oldest) = snapshots
+                        .iter()
+                        .min_by_key(|(_, snapshot)| snapshot.last_used)
+                        .map(|(id, _)| id.clone())
+                    else {
+                        break;
+                    };
+                    if let Some(removed) = snapshots.remove(&oldest) {
+                        used = used.saturating_sub(removed.bytes);
+                    }
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                snapshots.insert(
+                    id.clone(),
+                    DirectorySnapshot {
+                        listing,
+                        root_path,
+                        bytes,
+                        last_used: Instant::now(),
+                    },
+                );
+                page.snapshot_id = Some(id);
+            }
+        }
+        Ok(page)
+    }
+
+    fn collect_directory_listing(&self, root_id: &str, relative: &str) -> Result<DirectoryListing> {
         let relative = normalize_directory_path(relative)?;
         let scope = DirectoryScope {
             root_id: root_id.into(),
@@ -548,7 +721,6 @@ impl Engine {
             )
         });
         let total = entries.len();
-        let next = offset.saturating_add(limit);
         let parent = (!relative.is_empty()).then(|| {
             relative
                 .rsplit_once('/')
@@ -560,10 +732,11 @@ impl Engine {
             root_id: root_id.into(),
             path: relative,
             parent,
-            entries: entries.into_iter().skip(offset).take(limit).collect(),
+            entries,
             total,
-            offset,
-            next_offset: (next < total).then_some(next),
+            offset: 0,
+            next_offset: None,
+            snapshot_id: None,
         })
     }
 
@@ -635,20 +808,12 @@ impl Engine {
     }
 
     pub fn status(&self) -> Result<Status> {
-        self.status_with_count(|db| {
-            db.query_row("SELECT COUNT(DISTINCT chunk_id) FROM embeddings", [], |r| {
-                r.get(0)
-            })
-        })
+        self.status_with_count(|db| index_count(db, "embedded_chunks", ""))
     }
 
     pub(crate) fn status_for_embedding(&self, namespace: Option<&str>) -> Result<Status> {
         self.status_with_count(|db| match namespace {
-            Some(namespace) => db.query_row(
-                "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
-                [namespace],
-                |r| r.get(0),
-            ),
+            Some(namespace) => index_count(db, "namespace_embeddings", namespace),
             None => Ok(0),
         })
     }
@@ -660,10 +825,8 @@ impl Engine {
         let db = lock(&self.db)?;
         Ok(Status {
             version: env!("CARGO_PKG_VERSION").into(),
-            documents: db.query_row("SELECT COUNT(*) FROM documents", [], |r| r.get::<_, i64>(0))?
-                as usize,
-            chunks: db.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get::<_, i64>(0))?
-                as usize,
+            documents: index_count(&db, "documents", "")? as usize,
+            chunks: index_count(&db, "chunks", "")? as usize,
             embedded_chunks: count(&db)? as usize,
             roots: db.query_row("SELECT COUNT(*) FROM roots", [], |r| r.get::<_, i64>(0))? as usize,
             watcher_running: self.watcher_running.load(Ordering::Acquire),
@@ -1513,19 +1676,13 @@ impl Engine {
     }
 
     pub(crate) fn has_embeddings(&self, namespace: &str) -> Result<bool> {
-        Ok(lock(&self.db)?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM embeddings WHERE namespace=?1)",
-            [namespace],
-            |r| r.get(0),
-        )?)
+        let db = lock(&self.db)?;
+        Ok(index_count(&db, "namespace_embeddings", namespace)? > 0)
     }
 
     pub fn embedding_count(&self, namespace: &str) -> Result<usize> {
-        Ok(lock(&self.db)?.query_row(
-            "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
-            [namespace],
-            |r| r.get::<_, i64>(0),
-        )? as usize)
+        let db = lock(&self.db)?;
+        Ok(index_count(&db, "namespace_embeddings", namespace)? as usize)
     }
 
     pub fn clear_embeddings(&self, namespace: &str) -> Result<()> {
@@ -1702,11 +1859,7 @@ impl Engine {
                 expansion_search: 64,
                 ..Default::default()
             })?;
-            let count: usize = db.query_row(
-                "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
-                [namespace],
-                |r| r.get::<_, i64>(0),
-            )? as usize;
+            let count = index_count(&db, "namespace_embeddings", namespace)? as usize;
             drop(db);
             index.reserve(count.max(64).next_power_of_two())?;
             let mut last_key = 0i64;
@@ -2040,6 +2193,89 @@ mod tests {
         let job = engine.scan_impl(&root.id, config, None, true)?;
         assert_eq!(job.status, "completed");
         assert!(engine.status()?.chunks > 1);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_snapshot_keeps_page_order_after_file_changes() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            fs::write(folder.path().join(name), b"file")?;
+        }
+        let first = engine.list_directory(&root.id, "", 0, 1)?;
+        assert_eq!(first.entries[0].name, "a.bin");
+        let id = first.snapshot_id.as_deref().unwrap();
+        fs::remove_file(folder.path().join("a.bin"))?;
+        fs::write(folder.path().join("0.bin"), b"file")?;
+        let second = engine.list_directory_snapshot(&root.id, "", 1, 1, Some(id))?;
+        assert_eq!(second.entries[0].name, "b.bin");
+        assert_eq!(second.total, first.total);
+        let fresh = engine.list_directory(&root.id, "", 0, 1)?;
+        assert_eq!(fresh.entries[0].name, "0.bin");
+        assert_ne!(fresh.snapshot_id, first.snapshot_id);
+        assert!(
+            engine
+                .list_directory_snapshot(&root.id, "wrong", 1, 1, Some(id))
+                .unwrap_err()
+                .is::<DirectorySnapshotExpired>()
+        );
+        lock(&engine.directory_snapshots)?.clear();
+        assert!(
+            engine
+                .list_directory_snapshot(&root.id, "", 1, 1, Some(id))
+                .unwrap_err()
+                .is::<DirectorySnapshotExpired>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn index_counts_migrate_and_track_cascades_and_replacements() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
+             CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+             CREATE TABLE roots(id TEXT PRIMARY KEY);
+             CREATE TABLE documents(id TEXT PRIMARY KEY,root_id TEXT NOT NULL REFERENCES roots(id) ON DELETE CASCADE);
+             CREATE TABLE chunks(id TEXT PRIMARY KEY,document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE);
+             CREATE TABLE vector_namespaces(namespace TEXT PRIMARY KEY);
+             CREATE TABLE embeddings(namespace TEXT REFERENCES vector_namespaces(namespace) ON DELETE CASCADE,
+                 chunk_id TEXT REFERENCES chunks(id) ON DELETE CASCADE,vector BLOB,PRIMARY KEY(namespace,chunk_id));
+             CREATE INDEX embeddings_chunk ON embeddings(chunk_id);
+             INSERT INTO roots VALUES('a'),('b');
+             INSERT INTO documents VALUES('d1','a'),('d2','b');
+             INSERT INTO chunks VALUES('c1','d1'),('c2','d2');
+             INSERT INTO vector_namespaces VALUES('n1'),('n2');
+             INSERT INTO embeddings VALUES('n1','c1',X'00'),('n2','c1',X'00');",
+        )?;
+        initialize_index_counts(&db)?;
+        initialize_index_counts(&db)?;
+        assert_eq!(index_count(&db, "documents", "")?, 2);
+        assert_eq!(index_count(&db, "chunks", "")?, 2);
+        assert_eq!(index_count(&db, "embedded_chunks", "")?, 1);
+        assert_eq!(index_count(&db, "root_documents", "a")?, 1);
+        assert_eq!(index_count(&db, "namespace_embeddings", "n1")?, 1);
+        db.execute_batch(
+            "INSERT OR REPLACE INTO embeddings VALUES('n1','c1',X'01');
+             INSERT INTO embeddings VALUES('n1','c2',X'01');
+             UPDATE documents SET root_id='a' WHERE id='d2';",
+        )?;
+        assert_eq!(index_count(&db, "embedded_chunks", "")?, 2);
+        assert_eq!(index_count(&db, "root_documents", "a")?, 2);
+        assert_eq!(index_count(&db, "root_documents", "b")?, 0);
+        assert_eq!(index_count(&db, "namespace_embeddings", "n1")?, 2);
+        db.execute_batch("DELETE FROM vector_namespaces WHERE namespace='n1';")?;
+        assert_eq!(index_count(&db, "embedded_chunks", "")?, 1);
+        assert_eq!(index_count(&db, "namespace_embeddings", "n1")?, 0);
+        db.execute_batch("DELETE FROM roots WHERE id='a';")?;
+        assert_eq!(index_count(&db, "documents", "")?, 0);
+        assert_eq!(index_count(&db, "chunks", "")?, 0);
+        assert_eq!(index_count(&db, "embedded_chunks", "")?, 0);
+        assert_eq!(index_count(&db, "root_documents", "a")?, 0);
+        assert_eq!(index_count(&db, "namespace_embeddings", "n2")?, 0);
         Ok(())
     }
 

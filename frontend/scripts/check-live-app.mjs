@@ -818,14 +818,14 @@ try {
   const ocrAvailable = ocrCapabilities.image_ocr && ocrCapabilities.pdf_ocr;
   if (process.env.DOCUMENT_INDEXER_TEST_OCR) assert.equal(ocrAvailable, true, 'OCR engines must be available');
   if (ocrAvailable) {
-    const next = await api('/config');
+    let next = await api('/config');
     next.indexing.ocr = {
       enabled: true,
       languages: ocrCapabilities.languages.includes('chi_sim') ? 'chi_sim+eng' : 'eng',
       max_pages: 10,
       pdf_all_pages: false,
     };
-    await api('/config', next, 'PUT');
+    next = await api('/config', next, 'PUT');
     const ocrRoot = await api('/roots', { path: containerImage ? '/ocr-documents' : ocrFolder, name: 'OCR 文档测试', watch: false });
     await eventually(async () => (await api('/roots')).find((root) => root.id === ocrRoot.id)?.file_count === 2, 120000);
     const query = { query: 'ALPHA', mode: 'keyword', root_ids: [ocrRoot.id], top_k: 10 };
@@ -837,9 +837,9 @@ try {
     const original = { ...query, query: 'Original PDF text page' };
     assert.equal((await api('/search', original)).results.length, 1);
   }
-  const visionConfig = await api('/config');
+  let visionConfig = await api('/config');
   visionConfig.indexing.vision = { model_id: 'vision', max_images: 1 };
-  await api('/config', visionConfig, 'PUT');
+  visionConfig = await api('/config', visionConfig, 'PUT');
   const visionRoots = await api('/roots');
   let visionRoot = visionRoots.find((root) => root.name === 'OCR 文档测试');
   if (!visionRoot) {

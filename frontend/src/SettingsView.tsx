@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -18,7 +18,8 @@ import {
   Zap,
 } from 'lucide-react';
 import type { AppConfig, ModelConfig, ModelKind } from './types';
-import { api, errorText, post } from './api';
+import { ApiError, api, errorText, post } from './api';
+import { rebaseSettings } from './configMerge';
 import RecoveryPanel from './RecoveryPanel';
 import type { Notify } from './App';
 import { Button, Field, IconButton, Modal, PageHeader, Switch, TextInput } from './ui';
@@ -33,16 +34,21 @@ export default function SettingsView({
   config,
   onSaved,
   notify,
+  dismissNotice,
 }: {
   config: AppConfig;
   onSaved: (config: AppConfig) => void;
   notify: Notify;
+  dismissNotice: () => void;
 }) {
   const [tab, setTab] = useState<'models' | 'retrieval' | 'indexing' | 'recovery'>('models');
   const [draft, setDraft] = useState(config);
   const [editing, setEditing] = useState<ModelConfig | null>(null);
   const [deleting, setDeleting] = useState<ModelConfig | null>(null);
   const [saving, setSaving] = useState(false);
+  const saveLock = useRef(false);
+  const draftBase = useRef(config);
+  const [conflict, setConflict] = useState(false);
   const [testing, setTesting] = useState<string[]>([]);
   const [testEfforts, setTestEfforts] = useState<Record<string, string>>({});
   const [testResults, setTestResults] = useState<Record<string, { content?: string; reasoning?: string }>>({});
@@ -62,7 +68,13 @@ export default function SettingsView({
   } | null>(null);
   const [ocrError, setOcrError] = useState('');
   const [ocrRefresh, setOcrRefresh] = useState(0);
-  useEffect(() => setDraft(config), [config]);
+  useEffect(() => {
+    if (draftBase.current === config || editing || deleting || saving || conflict) return;
+    if (JSON.stringify(draft) === JSON.stringify(draftBase.current)) {
+      draftBase.current = config;
+      setDraft(config);
+    }
+  }, [config, draft, editing, deleting, saving, conflict]);
   useEffect(() => {
     if (tab !== 'indexing') return;
     const request = new AbortController();
@@ -73,23 +85,61 @@ export default function SettingsView({
       .catch((error) => { if (!request.signal.aborted) setOcrError(errorText(error)); });
     return () => request.abort();
   }, [tab, ocrRefresh]);
-  const dirty = JSON.stringify(draft) !== JSON.stringify(config);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(draftBase.current);
   const missingLanguages = draft.indexing.ocr.enabled && ocrCapabilities?.image_ocr
     ? draft.indexing.ocr.languages.split('+').filter((language) => !ocrCapabilities.languages.includes(language))
     : [];
   async function save(next: AppConfig, quiet = false) {
+    if (saveLock.current) throw new Error('正在保存设置，请稍后重试');
+    saveLock.current = true;
+    dismissNotice();
     setSaving(true);
     setError('');
     try {
-      const saved = await api<AppConfig>('/config', { method: 'PUT', body: JSON.stringify(next) });
+      const put = (value: AppConfig) => api<AppConfig>('/config', { method: 'PUT', body: JSON.stringify(value) });
+      let saved: AppConfig;
+      try {
+        saved = await put(next);
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 409) throw error;
+        const latest = await api<AppConfig>('/config');
+        const rebased = rebaseSettings(draftBase.current, next, latest);
+        if (!rebased) throw new ApiError('设置已在其他页面更新，当前修改仍保留。请核对后重新读取设置。', 409);
+        saved = await put(rebased);
+      }
+      draftBase.current = saved;
       setDraft(saved);
+      setConflict(false);
       onSaved(saved);
       if (!quiet) notify('设置已保存');
       return saved;
     } catch (error) {
       setError(errorText(error));
+      if (error instanceof ApiError && error.status === 409) setConflict(true);
       throw error;
     } finally {
+      saveLock.current = false;
+      setSaving(false);
+    }
+  }
+  async function reloadSettings() {
+    if (saveLock.current) return;
+    saveLock.current = true;
+    dismissNotice();
+    setSaving(true);
+    try {
+      const latest = await api<AppConfig>('/config');
+      draftBase.current = latest;
+      setDraft(latest);
+      onSaved(latest);
+      setEditing(null);
+      setDeleting(null);
+      setConflict(false);
+      setError('');
+    } catch (error) {
+      setError(errorText(error));
+    } finally {
+      saveLock.current = false;
       setSaving(false);
     }
   }
@@ -204,8 +254,8 @@ export default function SettingsView({
   async function rebuild() {
     setRebuilding(true);
     try {
-      if (dirty) await save(draft, true);
-      await post('/embeddings/rebuild', { model_id: draft.rag.embedding_model_id });
+      const current = dirty ? await save(draft, true) : draft;
+      await post('/embeddings/rebuild', { model_id: current.rag.embedding_model_id });
       setConfirmRebuild(false);
       notify('向量生成任务已开始，可在资料库查看进度');
     } catch (error) {
@@ -749,23 +799,25 @@ export default function SettingsView({
         )}
         {tab === 'recovery' && <RecoveryPanel />}
         </fieldset>
-        {error && (
-          <p className="error-card" role="alert">
-            {error}
-          </p>
-        )}
-        {(tab !== 'recovery' || dirty) && <div className={`settings-save ${dirty ? 'dirty' : ''}`}>
-          <span>{dirty ? '有尚未保存的设置' : '设置已同步'}</span>
+        {(tab !== 'recovery' || dirty || conflict || error) && <div className={`settings-save ${dirty ? 'dirty' : ''}`}>
+          {!editing && !deleting && error && (
+            <p className="settings-save-error" role="alert">{error}</p>
+          )}
+          <span>{conflict ? '设置存在保存冲突' : dirty ? '有尚未保存的设置' : '设置已同步'}</span>
           <div>
             <Button
               variant="secondary"
-              disabled={!dirty || saving}
+              disabled={(!dirty && !conflict) || saving}
               onClick={() => {
-                setDraft(config);
+                if (conflict || draftBase.current.revision !== config.revision) {
+                  void reloadSettings();
+                  return;
+                }
+                setDraft(draftBase.current);
                 setError('');
               }}
             >
-              还原未保存修改
+              {conflict ? '放弃修改并重新读取' : '还原未保存修改'}
             </Button>
             <Button
               disabled={!dirty}

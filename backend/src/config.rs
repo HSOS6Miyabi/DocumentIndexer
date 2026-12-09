@@ -13,6 +13,17 @@ use std::{
 
 const SAVED_HEADER: &str = "__SAVED_SECRET__";
 
+#[derive(Debug)]
+pub(crate) struct ConfigConflict;
+
+impl std::fmt::Display for ConfigConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "设置已在其他页面更新，请重新读取设置后再保存")
+    }
+}
+
+impl std::error::Error for ConfigConflict {}
+
 pub struct ConfigStore {
     path: PathBuf,
     pub current: std::sync::Arc<RwLock<AppConfig>>,
@@ -25,12 +36,13 @@ impl ConfigStore {
         fs::create_dir_all(data_dir)?;
         private_directory(data_dir)?;
         let path = data_dir.join("config.json");
-        let config = if path.exists() {
+        let mut config = if path.exists() {
             serde_json::from_slice(&fs::read(&path)?).context("配置文件格式无效")?
         } else {
             AppConfig::default()
         };
         validate(&config)?;
+        config.revision = Some(uuid::Uuid::new_v4().to_string());
         let (embedding_updates, _) = tokio::sync::watch::channel(0);
         Ok(Self {
             path,
@@ -75,6 +87,9 @@ impl ConfigStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("配置锁不可用"))?;
         let old = self.get();
+        if config.revision.is_some() && config.revision != old.revision {
+            return Err(ConfigConflict.into());
+        }
         for model in &mut config.models {
             if let Some(previous) = old.models.iter().find(|m| m.id == model.id) {
                 if model.api_key.is_empty() && !model.clear_api_key {
@@ -100,6 +115,7 @@ impl ConfigStore {
         validate(&config)?;
         let change = validate_change(&old, &config)?;
         let embedding_changed = selected_embedding(&old) != selected_embedding(&config);
+        config.revision = Some(uuid::Uuid::new_v4().to_string());
         atomic_write(&self.path, &serde_json::to_vec_pretty(&config)?)?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
         if embedding_changed {
@@ -327,6 +343,28 @@ mod tests {
         assert!(rejected.is_err());
         assert_eq!(store.get().rag.chunk_size, 1000);
         assert_eq!(ConfigStore::open(dir.path())?.get().rag.chunk_size, 1000);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_configuration_cannot_replace_a_concurrent_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let mut first = store.redacted();
+        let mut stale = first.clone();
+        first.rag.chunk_size = 2000;
+        let saved = store.save(first)?;
+        stale.rag.top_k = 12;
+        let error = store.save(stale).unwrap_err();
+        assert!(error.is::<ConfigConflict>());
+        assert_eq!(store.get().rag.chunk_size, 2000);
+        assert_eq!(store.get().revision, saved.revision);
+        let mut fresh = store.redacted();
+        fresh.rag.top_k = 12;
+        let updated = store.save(fresh)?;
+        assert_ne!(updated.revision, saved.revision);
+        assert_eq!(updated.rag.chunk_size, 2000);
+        assert_eq!(updated.rag.top_k, 12);
         Ok(())
     }
 

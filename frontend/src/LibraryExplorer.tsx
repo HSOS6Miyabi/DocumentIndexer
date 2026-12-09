@@ -14,7 +14,7 @@ import {
   Search,
 } from 'lucide-react';
 import type { DirectoryEntry, DirectoryEntries, DirectoryScope, DocumentReference, FileClipboard, SourceRoot } from './types';
-import { api, errorText } from './api';
+import { ApiError, api, errorText } from './api';
 import { Button, EmptyState, FileBadge, PageHeader, formatDate } from './ui';
 import FileManager, { type FileDropTarget, type FileManagerHandle } from './FileManager';
 import { FILE_DRAG_TYPE } from './fileTransfers';
@@ -86,6 +86,7 @@ export default function LibraryExplorer({
     setRetryOffset(offset);
     try {
       const query = new URLSearchParams({ path, offset: String(offset), limit: '200' });
+      if (offset > 0 && current?.snapshot_id) query.set('snapshot_id', current.snapshot_id);
       const data = await api<DirectoryEntries>(
         `/roots/${encodeURIComponent(root.id)}/entries?${query}`,
         { signal: request.signal },
@@ -109,7 +110,15 @@ export default function LibraryExplorer({
         return { ...data, entries: [...entries.values()] };
       });
     } catch (caught) {
-      if (!request.signal.aborted) setError(errorText(caught));
+      if (!request.signal.aborted) {
+        if (offset > 0 && caught instanceof ApiError && caught.status === 409) {
+          setListing(null);
+          setSelection([]);
+          selectionAnchor.current = null;
+          setRetryOffset(0);
+        }
+        setError(errorText(caught));
+      }
     } finally {
       if (!request.signal.aborted) setBusy(false);
     }
@@ -299,6 +308,9 @@ export default function LibraryExplorer({
             />
             <div className="explorer-summary">
               <span role="status">已显示 {current.entries.length.toLocaleString()} / {current.total.toLocaleString()} 项</span>
+              {current.snapshot_id === null && current.next_offset != null && (
+                <span className="muted">目录超出快照容量，文件变更后请刷新目录。</span>
+              )}
               <span className="file-drag-tip">拖入文件或文件夹上传；拖动列表项目到文件夹以移动。</span>
               <Button variant="ghost" disabled={busy || managing} aria-label="当前目录操作" onClick={(event) => {
                 const box = event.currentTarget.getBoundingClientRect();

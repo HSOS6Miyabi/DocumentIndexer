@@ -24,6 +24,8 @@
 
 模型密钥在配置读取响应中显示为空字符串，`has_api_key` 表示是否已保存。保存模型时，空密钥保留已有值；`clear_api_key: true` 清除密钥。敏感请求头返回 `__SAVED_SECRET__`，再次保存该标记时保留原值。
 
+配置读取响应包含 `revision`。保存配置时应提交读取时取得的版本标识；如果其他客户端已经修改配置，服务端返回 HTTP 409，客户端应重新读取配置后处理冲突。网页端可合并互不冲突的检索与索引设置；同一字段发生冲突或存在模型编辑时保留当前修改，等待用户处理。
+
 ## 添加目录
 
 ```json
@@ -38,7 +40,7 @@
 
 ## 浏览资料库
 
-`GET /api/roots/{id}/entries` 中的 `path` 是资料库内的相对路径，使用 `/` 分隔，空字符串表示根目录。接口返回 `root_id`、规范化后的 `path`、`parent`、`entries`、`total`、`offset` 和 `next_offset`。根目录的 `parent` 为 `null`，最后一页的 `next_offset` 为 `null`。每页默认 200 项，最大 1,000 项。
+`GET /api/roots/{id}/entries` 中的 `path` 是资料库内的相对路径，使用 `/` 分隔，空字符串表示根目录。接口返回 `root_id`、规范化后的 `path`、`parent`、`entries`、`total`、`offset`、`next_offset` 和 `snapshot_id`。根目录的 `parent` 为 `null`，最后一页的 `next_offset` 为 `null`。每页默认 200 项，最大 1,000 项。首次读取时，服务端为需要继续分页的目录生成有容量限制的快照；后续请求应同时传入 `next_offset` 和 `snapshot_id`，以保持同一次浏览中的目录顺序一致。快照空闲五分钟后失效，也可能因缓存容量限制而被清除；此时返回 HTTP 409，客户端应重新从第一页读取。对于超出快照容量的目录，`snapshot_id` 为 `null`，仍可按偏移量分页。
 
 每个条目包含 `name`、相对 `path`、`absolute_path`、`kind`、`document_id`、`extension`、`size` 和 `modified_at`。`kind` 为 `directory` 或 `file`，文件夹排列在文件前面，然后按名称排序。文件夹的 `size` 为 `null`；尚未索引的文件的 `document_id` 为 `null`。使用有效的文档 ID 调用正文接口即可阅读内容。
 
@@ -74,6 +76,12 @@
 
 `offset` 与 `limit` 按 Unicode 字符计算。默认每页 50,000 个字符，上限 100,000。响应包含文档信息、当前页 `content`、`offset`、`total_characters` 和 `next_offset`。`next_offset: null` 表示已到文档末尾。
 
+## 对话历史
+
+`GET /api/conversations` 支持 `q`、`offset` 和 `limit` 参数，默认返回最近 100 条对话，单页最多 500 条。`q` 可按标题和消息正文搜索历史对话。
+
+`GET /api/conversations/{id}` 默认返回最近 50 条消息，`limit` 最大为 100。响应中的 `has_older_messages` 表示是否还有更早的消息；将当前最早消息的 ID 作为 `before` 参数，可继续读取更早的消息。消息按时间顺序返回。
+
 ## 流式对话
 
 ```json
@@ -97,7 +105,7 @@
 
 `conversation_id` 为空时创建对话。对同一对话的生成请求串行处理；已有生成任务时返回 HTTP 409。
 
-`directory` 的格式与搜索接口相同，用于限定本次对话检索的文档范围，并随对话保存。继续已有对话时，省略该字段会沿用已保存的范围，显式传入 `null` 会清除范围。对话列表和详情均返回 `directory`，客户端可在打开历史时恢复范围设置。
+`directory` 的格式与搜索接口相同，用于限定本次对话检索的文档范围，并随对话保存。继续已有对话时，省略该字段会沿用已保存的范围，显式传入 `null` 会清除范围。对话列表和详情均返回 `directory`，客户端可在打开历史时恢复范围设置。`root_ids` 也随对话保存；继续已有对话时，省略该字段会沿用已保存的资料库范围，显式传入空数组则取消资料库筛选。
 
 | SSE 事件 | 数据 |
 | --- | --- |
