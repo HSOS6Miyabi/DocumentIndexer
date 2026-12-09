@@ -1,5 +1,5 @@
 import { newId } from './id';
-import { useEffect, useRef, useState, useLayoutEffect } from 'react';
+import { memo, useEffect, useRef, useState, useLayoutEffect } from 'react';
 import {
   ArrowRight,
   ArrowUp,
@@ -79,6 +79,87 @@ function overrideParameters(
   Object.assign(parameters, reasoningOverride(model, effort));
   return parameters;
 }
+const ChatMessage = memo(function ChatMessage({
+  message,
+  streaming,
+  stage,
+  onPreview,
+}: {
+  message: Message;
+  streaming: boolean;
+  stage: string;
+  onPreview: (hit: SearchHit) => void;
+}) {
+  return (
+    <article
+      className={`message message-${message.role}`}
+    >
+      <div className="message-avatar">
+        {message.role === 'assistant' ? <FileSearch size={19} /> : '你'}
+      </div>
+      <div className="message-main">
+        {message.role === 'assistant' && (
+          <div className="message-label">
+            DocumentIndexer
+            {streaming && <span role="status">{stage}</span>}
+          </div>
+        )}
+        {message.role === 'assistant' && <ReasoningDetails content={message.reasoning} />}
+        {message.content ? (
+          message.role === 'user' ? (
+            <div className="user-content">{message.content}</div>
+          ) : (
+            <Markdown
+              sourceCount={message.sources.length}
+              onCitation={(sourceIndex) => onPreview(message.sources[sourceIndex])}
+            >
+              {message.content}
+            </Markdown>
+          )
+        ) : streaming ? (
+          <div className="thinking-dots">
+            <span />
+            <span />
+            <span />
+          </div>
+        ) : (
+          <span className="muted">本次生成未完成</span>
+        )}
+        {message.sources.length > 0 && (
+          <div className="message-sources">
+            <div className="sources-label">
+              <BookOpen size={13} />
+              参考了 {message.sources.length} 个片段
+            </div>
+            <div className="source-chips">
+              {message.sources.map((source, sourceIndex) => (
+                <button
+                  key={`${source.chunk_id}-${sourceIndex}`}
+                  onClick={() => onPreview(source)}
+                  title={source.path}
+                >
+                  <span>{sourceIndex + 1}</span>
+                  <FileBadge extension={source.extension} />
+                  <strong>{source.title}</strong>
+                  {source.visual_source && <span title={source.visual_source}>图片语义</span>}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {message.role === 'assistant' &&
+          message.content &&
+          !streaming && (
+            <div className="message-actions">
+              <CopyButton text={message.content} label="复制回答" />
+              {message.interrupted && <span>已停止生成</span>}
+            </div>
+          )}
+      </div>
+    </article>
+  );
+});
+
 export default function ChatView({
   config,
   roots,
@@ -467,73 +548,13 @@ export default function ChatView({
               </div>
             )}
             {messages.map((message, index) => (
-              <article
+              <ChatMessage
                 key={messageKeys.current.get(message.id) || message.id}
-                className={`message message-${message.role}`}
-              >
-                <div className="message-avatar">
-                  {message.role === 'assistant' ? <FileSearch size={19} /> : '你'}
-                </div>
-                <div className="message-main">
-                  {message.role === 'assistant' && (
-                    <div className="message-label">
-                      DocumentIndexer
-                      {index === messages.length - 1 && sending && <span role="status">{stage}</span>}
-                    </div>
-                  )}
-                  {message.role === 'assistant' && <ReasoningDetails content={message.reasoning} />}
-                  {message.content ? (
-                    message.role === 'user' ? (
-                      <div className="user-content">{message.content}</div>
-                    ) : (
-                      <Markdown
-                        sourceCount={message.sources.length}
-                        onCitation={(sourceIndex) => onPreview(message.sources[sourceIndex])}
-                      >
-                        {message.content}
-                      </Markdown>
-                    )
-                  ) : index === messages.length - 1 && sending ? (
-                    <div className="thinking-dots">
-                      <span />
-                      <span />
-                      <span />
-                    </div>
-                  ) : (
-                    <span className="muted">本次生成未完成</span>
-                  )}
-                  {message.sources.length > 0 && (
-                    <div className="message-sources">
-                      <div className="sources-label">
-                        <BookOpen size={13} />
-                        参考了 {message.sources.length} 个片段
-                      </div>
-                      <div className="source-chips">
-                        {message.sources.map((source, sourceIndex) => (
-                          <button
-                            key={`${source.chunk_id}-${sourceIndex}`}
-                            onClick={() => onPreview(source)}
-                            title={source.path}
-                          >
-                            <span>{sourceIndex + 1}</span>
-                            <FileBadge extension={source.extension} />
-                            <strong>{source.title}</strong>
-                            {source.visual_source && <span title={source.visual_source}>图片语义</span>}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  {message.role === 'assistant' &&
-                    message.content &&
-                    !(sending && index === messages.length - 1) && (
-                      <div className="message-actions">
-                        <CopyButton text={message.content} label="复制回答" />
-                        {message.interrupted && <span>已停止生成</span>}
-                      </div>
-                    )}
-                </div>
-              </article>
+                message={message}
+                streaming={sending && index === messages.length - 1}
+                stage={sending && index === messages.length - 1 ? stage : ''}
+                onPreview={onPreview}
+              />
             ))}
           </div>
         )}
