@@ -42,7 +42,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
   const [pageInput, setPageInput] = useState('1');
   const [zoom, setZoom] = useState<Zoom>('page');
   const [rotation, setRotation] = useState(0);
-  const [size, setSize] = useState({ width: 900, height: 620 });
+  const [size, setSize] = useState(() => ({ width: 900, height: 620, pixelRatio: window.devicePixelRatio || 1 }));
   const [status, setStatus] = useState('正在准备版式预览…');
   const [error, setError] = useState('');
   const [password, setPassword] = useState('');
@@ -56,6 +56,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
   const url = endpoint(file);
   const renderWidth = typeof zoom === 'number' ? 0 : size.width;
   const renderHeight = zoom === 'page' ? size.height : 0;
+  const pixelRatio = size.pixelRatio;
 
   useLayoutEffect(() => {
     const element = stage.current;
@@ -63,12 +64,23 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     function measure() {
       const width = element!.clientWidth;
       const height = element!.clientHeight;
-      setSize((old) => old.width === width && old.height === height ? old : { width, height });
+      const pixelRatio = window.devicePixelRatio || 1;
+      setSize((old) => old.width === width && old.height === height && old.pixelRatio === pixelRatio ? old : { width, height, pixelRatio });
+    }
+    let resolution: MediaQueryList | undefined;
+    function watchResolution() {
+      resolution?.removeEventListener('change', watchResolution);
+      resolution = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      resolution.addEventListener('change', watchResolution);
+      measure();
     }
     const observer = new ResizeObserver(measure);
     observer.observe(element);
-    measure();
-    return () => observer.disconnect();
+    watchResolution();
+    return () => {
+      observer.disconnect();
+      resolution?.removeEventListener('change', watchResolution);
+    };
   }, []);
 
   useEffect(() => {
@@ -189,7 +201,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
         const wanted = typeof zoom === 'number' ? zoom / 100 * 96 / 72 : zoom === 'width' ? widthScale : Math.min(widthScale, heightScale);
         const scale = Math.max(.05, Math.min(8, wanted, Math.sqrt(maxPixels / Math.max(1, natural.width * natural.height))));
         const viewport = current.getViewport({ scale, rotation: angle });
-        const ratio = Math.max(.1, Math.min(window.devicePixelRatio || 1, 3, Math.sqrt(maxPixels / Math.max(1, viewport.width * viewport.height))));
+        const ratio = Math.max(.1, Math.min(pixelRatio, 3, Math.sqrt(maxPixels / Math.max(1, viewport.width * viewport.height))));
         const canvas = document.createElement('canvas');
         canvas.className = 'layout-canvas';
         canvas.width = Math.max(1, Math.floor(viewport.width * ratio));
@@ -233,7 +245,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
     }
     void draw();
     return () => { disposed = true; task?.cancel(); textLayer?.cancel(); };
-  }, [pdf, page, zoom, rotation, renderWidth, renderHeight]);
+  }, [pdf, page, zoom, rotation, renderWidth, renderHeight, pixelRatio]);
 
   function go(value: number) {
     if (!pdf) return;
