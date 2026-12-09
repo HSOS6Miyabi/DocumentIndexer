@@ -2201,6 +2201,14 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await expect(viewer.getByLabel('缩放比例')).toHaveText('125%');
   await viewer.getByRole('button', { name: '实际大小', exact: true }).click();
   await expect(viewer.getByLabel('缩放比例')).toHaveText('100%');
+  const firstCell = viewer.getByRole('button', { name: 'A1', exact: true });
+  const widths = await firstCell.evaluate((button) => ({
+    cell: button.parentElement!.getBoundingClientRect().width,
+    button: button.getBoundingClientRect().width,
+  }));
+  expect(widths.cell - widths.button).toBeLessThanOrEqual(2);
+  await firstCell.click({ position: { x: widths.button - 5, y: 10 } });
+  await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('研发预算');
   await viewer.getByRole('button', { name: 'B1', exact: true }).click();
   await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('=SUM(A1:A2)');
   await viewer.getByRole('textbox', { name: '跳转到单元格' }).fill('ZZ99999');
