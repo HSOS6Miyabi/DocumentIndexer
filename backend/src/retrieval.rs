@@ -67,9 +67,9 @@ pub async fn search(state: Arc<AppState>, mut request: SearchRequest) -> Result<
         let namespace = embedding_namespace(model);
         let engine = state.engine.clone();
         let check_namespace = namespace.clone();
-        let count =
-            tokio::task::spawn_blocking(move || engine.embedding_count(&check_namespace)).await??;
-        ensure!(count > 0, "当前 Embedding 模型的向量索引尚未就绪");
+        let ready =
+            tokio::task::spawn_blocking(move || engine.has_embeddings(&check_namespace)).await??;
+        ensure!(ready, "当前 Embedding 模型的向量索引尚未就绪");
         let mut vectors = state
             .providers
             .embed(model, &[request.query.clone()])
