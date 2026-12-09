@@ -780,9 +780,27 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
         Operation::BatchRename { entries } => {
             ensure!(!entries.is_empty(), "请选择需要重命名的文件");
             let mut seen = std::collections::HashSet::new();
-            for entry in entries {
-                if !seen.insert(entry.path.clone()) {
-                    report.record(entry.path, Err(anyhow::anyhow!("重复的源路径")));
+            let sources = entries
+                .into_iter()
+                .map(|entry| {
+                    let source = selected_entry(engine, id, &entry.path).and_then(|source| {
+                        ensure!(seen.insert(source.clone()), "重复的源路径");
+                        Ok(source)
+                    });
+                    (entry, source)
+                })
+                .collect::<Vec<_>>();
+            let mut moved_sources = std::collections::HashSet::new();
+            for (entry, source) in sources {
+                let source = match source {
+                    Ok(source) => source,
+                    Err(error) => {
+                        report.record(entry.path, Err(error));
+                        continue;
+                    }
+                };
+                if source.ancestors().any(|path| moved_sources.contains(path)) {
+                    report.record(entry.path, Err(anyhow::anyhow!("源路径已在本次操作中移动")));
                     continue;
                 }
                 let result = apply(
@@ -793,6 +811,11 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                         name: entry.name,
                     },
                 )?;
+                if !result.changed.is_empty()
+                    && result.items.iter().all(|item| item.error.is_none())
+                {
+                    moved_sources.insert(source);
+                }
                 report.items.extend(result.items);
                 report.changed.extend(result.changed);
             }

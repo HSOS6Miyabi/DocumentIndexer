@@ -724,6 +724,68 @@ async fn text_editor_preserves_unicode_bom_and_line_endings() {
 }
 
 #[tokio::test]
+async fn batch_rename_uses_only_original_sources() {
+    let app = App::new();
+    let folder = app.directory.path().join("source");
+    fs::write(folder.join("first.txt"), "original").unwrap();
+    let report = app
+        .operation(
+            &app.source,
+            json!({
+                "action": "batch_rename",
+                "entries": [
+                    {"path": "first.txt", "name": "second.txt"},
+                    {"path": "second.txt", "name": "third.txt"}
+                ]
+            }),
+        )
+        .await;
+    assert!(report["items"][0]["error"].is_null(), "{report}");
+    assert!(report["items"][1]["error"].is_string(), "{report}");
+    assert_eq!(
+        fs::read_to_string(folder.join("second.txt")).unwrap(),
+        "original"
+    );
+    assert!(!folder.join("first.txt").exists());
+    assert!(!folder.join("third.txt").exists());
+}
+
+#[tokio::test]
+async fn batch_rename_does_not_rename_children_of_a_replacement_directory() {
+    let app = App::new();
+    let folder = app.directory.path().join("source");
+    fs::create_dir(folder.join("original")).unwrap();
+    fs::create_dir(folder.join("replacement")).unwrap();
+    fs::write(folder.join("original/child.txt"), "original").unwrap();
+    fs::write(folder.join("replacement/child.txt"), "replacement").unwrap();
+    let report = app
+        .operation(
+            &app.source,
+            json!({
+                "action": "batch_rename",
+                "entries": [
+                    {"path": "original", "name": "moved"},
+                    {"path": "replacement", "name": "original"},
+                    {"path": "original/child.txt", "name": "renamed.txt"}
+                ]
+            }),
+        )
+        .await;
+    assert!(report["items"][0]["error"].is_null(), "{report}");
+    assert!(report["items"][1]["error"].is_null(), "{report}");
+    assert!(report["items"][2]["error"].is_string(), "{report}");
+    assert_eq!(
+        fs::read_to_string(folder.join("moved/child.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("original/child.txt")).unwrap(),
+        "replacement"
+    );
+    assert!(!folder.join("original/renamed.txt").exists());
+}
+
+#[tokio::test]
 async fn zip_creation_extraction_and_batch_rename() {
     let app = App::new();
     let folder = app.directory.path().join("source");

@@ -408,6 +408,41 @@ test('context menu and keyboard clipboard operations support other libraries', a
   await expect.poll(() => state.operations.at(-1)).toMatchObject({ paths: ['预算.csv'], directory: '项目', move_files: true });
 });
 
+test('a failed transfer keeps its destination dialog open for retry', async ({ page }) => {
+  const state = await setup(page);
+  const context = await menu(page, '方案.txt');
+  await context.getByRole('menuitem', { name: '移动到…', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '移动到目录', exact: true });
+  const confirm = dialog.getByRole('button', { name: '确认', exact: true });
+  await confirm.click();
+  await expect(dialog.getByRole('alert')).toContainText('目标已存在');
+  await expect(dialog).toBeVisible();
+  expect(state.entries.has('方案.txt')).toBe(true);
+  await dialog.getByLabel('目标资料库', { exact: true }).selectOption('other');
+  await confirm.click();
+  await expect(dialog).toHaveCount(0);
+  expect(state.operations.filter((operation) => operation.action === 'transfer')).toHaveLength(2);
+  expect(state.operations.at(-1)).toMatchObject({ paths: ['方案.txt'], destination_root: 'other', move_files: true });
+});
+
+test('desktop file list keeps icons aligned when metadata is missing', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const state = await setup(page);
+  const file = state.entries.get('预算.csv')!;
+  state.entries.set('预算.csv', { ...file, size: null, modified_at: null });
+  await page.getByRole('button', { name: '刷新目录' }).click();
+  await expect(row(page, '预算.csv').locator('.explorer-entry-details time')).toHaveCount(0);
+  const centers = await page.locator('.explorer-entry-arrow').evaluateAll((icons) =>
+    icons.map((icon) => {
+      const box = icon.getBoundingClientRect();
+      return box.x + box.width / 2;
+    }),
+  );
+  expect(centers.length).toBeGreaterThan(1);
+  expect(Math.max(...centers) - Math.min(...centers)).toBeLessThan(1);
+  await shot(page, info, 'aligned-file-list');
+});
+
 for (const width of [320, 768, 1440]) {
   test(`file menus remain within a ${width}px viewport in both themes`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 900 });

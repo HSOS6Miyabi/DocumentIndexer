@@ -5195,6 +5195,9 @@ fieldset.modal-body {
 }
 .explorer-entry-arrow {
   color: var(--muted);
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
 }
 .explorer-entry-details {
   display: flex;
@@ -5204,6 +5207,11 @@ fieldset.modal-body {
   color: var(--muted);
   font-size: 10px;
   flex-shrink: 0;
+}
+@media (min-width: 761px) {
+  .explorer-entry-details {
+    flex: 0 0 128px;
+  }
 }
 .explorer-pagination {
   display: flex;
