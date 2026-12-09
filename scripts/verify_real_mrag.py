@@ -285,6 +285,11 @@ class Application:
             content = response.read()
             return content if raw else (json.loads(content) if content else None)
 
+    def disable_vision(self):
+        config = self.request('/config')
+        config['indexing']['vision']['model_id'] = None
+        self.request('/config', config, 'PUT')
+
     def ready(self, documents=None, allowed_errors=()):
         deadline = time.monotonic() + 900
         stable = 0
@@ -420,8 +425,7 @@ def main():
                 check(result['results'][0]['title'] == 'sample-01.png', 'Semantic index did not survive restart')
                 check(len(models.calls) == before, 'Restart repeated vision inference')
                 report['checks'].append('semantic index persists across restart without repeated vision requests')
-                config['indexing']['vision']['model_id'] = None
-                application.request('/config', config, 'PUT')
+                application.disable_vision()
                 # Image-only PDFs have no extractable text when both OCR and vision are disabled.
                 expected_errors = {str(folder / f'sample-{subject}.pdf') + ': 未提取到文本' for subject in QUERIES}
                 application.ready(allowed_errors=expected_errors)
