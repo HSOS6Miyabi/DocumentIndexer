@@ -151,6 +151,32 @@ pub(crate) struct RootRegistration {
     pub(crate) watch: bool,
 }
 
+fn initialize_index_counts(db: &Connection) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let initialized: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index-counts-v1')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !initialized {
+        tx.execute_batch(include_str!("index_counts.sql"))?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('index-counts-v1','1')",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn index_count(db: &Connection, kind: &str, scope: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT COALESCE((SELECT value FROM index_counts WHERE kind=?1 AND scope=?2),0)",
+        params![kind, scope],
+        |row| row.get(0),
+    )
+}
+
 const DIRECTORY_SNAPSHOT_TTL: Duration = Duration::from_secs(300);
 const DIRECTORY_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 const DIRECTORY_SNAPSHOT_LIMIT: usize = 16;
@@ -232,7 +258,7 @@ impl Engine {
         let data_dir = fs::canonicalize(data_dir)?;
         let db = Connection::open(data_dir.join("document-indexer.sqlite"))?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT OR IGNORE INTO meta(key,value) VALUES('generation','0');
             CREATE TABLE IF NOT EXISTS roots (
@@ -258,6 +284,7 @@ impl Engine {
                 PRIMARY KEY(namespace,chunk_id));
             CREATE INDEX IF NOT EXISTS embeddings_chunk ON embeddings(chunk_id);
             CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, data TEXT NOT NULL, started_at TEXT NOT NULL);")?;
+        initialize_index_counts(&db)?;
         let has_visual_source: bool = db.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name='visual_source'",
             [],
@@ -322,7 +349,7 @@ impl Engine {
     pub fn list_roots(&self) -> Result<Vec<SourceRoot>> {
         let db = lock(&self.db)?;
         let mut stmt = db.prepare("SELECT r.id,r.name,r.path,r.watch,r.status,r.last_scan,
-            (SELECT COUNT(*) FROM documents d WHERE d.root_id=r.id),r.error FROM roots r ORDER BY r.name,r.path")?;
+            COALESCE((SELECT value FROM index_counts WHERE kind='root_documents' AND scope=r.id),0),r.error FROM roots r ORDER BY r.name,r.path")?;
         let roots = stmt
             .query_map([], |r| {
                 Ok(SourceRoot {
@@ -778,20 +805,12 @@ impl Engine {
     }
 
     pub fn status(&self) -> Result<Status> {
-        self.status_with_count(|db| {
-            db.query_row("SELECT COUNT(DISTINCT chunk_id) FROM embeddings", [], |r| {
-                r.get(0)
-            })
-        })
+        self.status_with_count(|db| index_count(db, "embedded_chunks", ""))
     }
 
     pub(crate) fn status_for_embedding(&self, namespace: Option<&str>) -> Result<Status> {
         self.status_with_count(|db| match namespace {
-            Some(namespace) => db.query_row(
-                "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
-                [namespace],
-                |r| r.get(0),
-            ),
+            Some(namespace) => index_count(db, "namespace_embeddings", namespace),
             None => Ok(0),
         })
     }
@@ -803,10 +822,8 @@ impl Engine {
         let db = lock(&self.db)?;
         Ok(Status {
             version: env!("CARGO_PKG_VERSION").into(),
-            documents: db.query_row("SELECT COUNT(*) FROM documents", [], |r| r.get::<_, i64>(0))?
-                as usize,
-            chunks: db.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get::<_, i64>(0))?
-                as usize,
+            documents: index_count(&db, "documents", "")? as usize,
+            chunks: index_count(&db, "chunks", "")? as usize,
             embedded_chunks: count(&db)? as usize,
             roots: db.query_row("SELECT COUNT(*) FROM roots", [], |r| r.get::<_, i64>(0))? as usize,
             watcher_running: self.watcher_running.load(Ordering::Acquire),
@@ -1656,11 +1673,8 @@ impl Engine {
     }
 
     pub fn embedding_count(&self, namespace: &str) -> Result<usize> {
-        Ok(lock(&self.db)?.query_row(
-            "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
-            [namespace],
-            |r| r.get::<_, i64>(0),
-        )? as usize)
+        let db = lock(&self.db)?;
+        Ok(index_count(&db, "namespace_embeddings", namespace)? as usize)
     }
 
     pub fn clear_embeddings(&self, namespace: &str) -> Result<()> {
@@ -1837,11 +1851,7 @@ impl Engine {
                 expansion_search: 64,
                 ..Default::default()
             })?;
-            let count: usize = db.query_row(
-                "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
-                [namespace],
-                |r| r.get::<_, i64>(0),
-            )? as usize;
+            let count = index_count(&db, "namespace_embeddings", namespace)? as usize;
             drop(db);
             index.reserve(count.max(64).next_power_of_two())?;
             let mut last_key = 0i64;
@@ -2211,6 +2221,53 @@ mod tests {
                 .unwrap_err()
                 .is::<DirectorySnapshotExpired>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn index_counts_migrate_and_track_cascades_and_replacements() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
+             CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+             CREATE TABLE roots(id TEXT PRIMARY KEY);
+             CREATE TABLE documents(id TEXT PRIMARY KEY,root_id TEXT NOT NULL REFERENCES roots(id) ON DELETE CASCADE);
+             CREATE TABLE chunks(id TEXT PRIMARY KEY,document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE);
+             CREATE TABLE vector_namespaces(namespace TEXT PRIMARY KEY);
+             CREATE TABLE embeddings(namespace TEXT REFERENCES vector_namespaces(namespace) ON DELETE CASCADE,
+                 chunk_id TEXT REFERENCES chunks(id) ON DELETE CASCADE,vector BLOB,PRIMARY KEY(namespace,chunk_id));
+             CREATE INDEX embeddings_chunk ON embeddings(chunk_id);
+             INSERT INTO roots VALUES('a'),('b');
+             INSERT INTO documents VALUES('d1','a'),('d2','b');
+             INSERT INTO chunks VALUES('c1','d1'),('c2','d2');
+             INSERT INTO vector_namespaces VALUES('n1'),('n2');
+             INSERT INTO embeddings VALUES('n1','c1',X'00'),('n2','c1',X'00');",
+        )?;
+        initialize_index_counts(&db)?;
+        initialize_index_counts(&db)?;
+        assert_eq!(index_count(&db, "documents", "")?, 2);
+        assert_eq!(index_count(&db, "chunks", "")?, 2);
+        assert_eq!(index_count(&db, "embedded_chunks", "")?, 1);
+        assert_eq!(index_count(&db, "root_documents", "a")?, 1);
+        assert_eq!(index_count(&db, "namespace_embeddings", "n1")?, 1);
+        db.execute_batch(
+            "INSERT OR REPLACE INTO embeddings VALUES('n1','c1',X'01');
+             INSERT INTO embeddings VALUES('n1','c2',X'01');
+             UPDATE documents SET root_id='a' WHERE id='d2';",
+        )?;
+        assert_eq!(index_count(&db, "embedded_chunks", "")?, 2);
+        assert_eq!(index_count(&db, "root_documents", "a")?, 2);
+        assert_eq!(index_count(&db, "root_documents", "b")?, 0);
+        assert_eq!(index_count(&db, "namespace_embeddings", "n1")?, 2);
+        db.execute_batch("DELETE FROM vector_namespaces WHERE namespace='n1';")?;
+        assert_eq!(index_count(&db, "embedded_chunks", "")?, 1);
+        assert_eq!(index_count(&db, "namespace_embeddings", "n1")?, 0);
+        db.execute_batch("DELETE FROM roots WHERE id='a';")?;
+        assert_eq!(index_count(&db, "documents", "")?, 0);
+        assert_eq!(index_count(&db, "chunks", "")?, 0);
+        assert_eq!(index_count(&db, "embedded_chunks", "")?, 0);
+        assert_eq!(index_count(&db, "root_documents", "a")?, 0);
+        assert_eq!(index_count(&db, "namespace_embeddings", "n2")?, 0);
         Ok(())
     }
 
