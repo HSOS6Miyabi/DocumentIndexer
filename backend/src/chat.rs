@@ -91,6 +91,16 @@ pub async fn chat(
             "消息长度应在 1 至 16000 个字符之间".into(),
         ));
     }
+    if request
+        .root_ids
+        .as_ref()
+        .is_some_and(|ids| ids.len() > crate::retrieval::MAX_ROOT_FILTERS)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "资料库过滤条件过多".into(),
+        ));
+    }
     if !request.parameters.is_null() && !request.parameters.is_object() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -165,6 +175,12 @@ pub async fn chat(
             conversation.root_ids.clone()
         }
     });
+    if root_ids.len() > crate::retrieval::MAX_ROOT_FILTERS {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "资料库过滤条件过多".into(),
+        ));
+    }
     if let Some(directory) = directory.clone() {
         let engine = state.engine.clone();
         blocking(move || engine.validate_directory_scope(&directory)).await?;
@@ -195,7 +211,7 @@ pub async fn chat(
         let retrieved = tokio::select! {
             _ = sender.closed() => { answer.interrupted = true; None }
             _ = state.shutdown.cancelled() => { answer.interrupted = true; None }
-            result = crate::retrieval::search(state.clone(), search_request) => Some(result)
+            result = crate::retrieval::search_with_config(state.clone(), search_request, &config) => Some(result)
         };
         if let Some(retrieved) = retrieved {
             match retrieved {

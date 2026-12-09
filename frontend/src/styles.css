@@ -5626,7 +5626,7 @@ fieldset.modal-body {
 .office-grid tbody th { position: sticky; left: 0; z-index: 2; min-width: 48px; }
 .office-grid thead th.office-grid-corner { min-width: 48px; left: 0; z-index: 4; }
 .office-grid-cell { min-width: 120px; max-width: 280px; height: 28px; }
-.office-grid-cell button { display: block; width: 100%; max-width: 280px; min-width: 120px; min-height: 28px; padding: 4px 8px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: transparent; color: inherit; }
+.office-grid-cell button { display: block; width: 100%; min-width: 120px; min-height: 28px; padding: 4px 8px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: transparent; color: inherit; }
 .office-grid-cell.number button, .office-grid-cell.date button { text-align: right; }
 .office-grid-cell.error { color: #b91c1c; }
 .office-grid-cell.active { box-shadow: inset 0 0 0 2px #168047; background: #eaf7ef; }

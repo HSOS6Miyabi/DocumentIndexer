@@ -215,14 +215,15 @@ function address(value: string) {
   return { row: Number(match[2]) - 1, column };
 }
 
-function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; onRequest: (change: Partial<Request>) => void; request: Request; busy: boolean }) {
+function WorkbookViewer({ data, onRequest, busy }: { data: OfficeData; onRequest: (change: Partial<Request>) => void; busy: boolean }) {
   const sheet = data.sheet;
+  const formatted = !!data.formatted_section;
   const [zoom, setZoom] = useState(100);
   const [selected, setSelected] = useState<{ row: number; column: number; cell: SheetCell } | null>(null);
   const [goto, setGoto] = useState('');
   const [invalid, setInvalid] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
-  useEffect(() => { setSelected(null); setGoto(''); setInvalid(false); stage.current?.scrollTo(0, 0); }, [sheet?.index, sheet?.row, sheet?.column, request.formatted]);
+  useEffect(() => { setSelected(null); setGoto(''); setInvalid(false); stage.current?.scrollTo(0, 0); }, [sheet?.index, sheet?.row, sheet?.column, data.revision, formatted]);
   if (!sheet) return <div className="office-empty">工作簿没有可显示的工作表。</div>;
   const selectSheet = (index: number) => onRequest({ sheet: index, row: 0, column: 0 });
   const rowEnd = sheet.row + sheet.rows;
@@ -234,7 +235,6 @@ function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; 
     setInvalid(false);
     onRequest(cell);
   }
-  const formatted = !!request.formatted && data.formatted_section;
   return <>
     <div className="office-view-toolbar">
       <div className="office-page-nav">
@@ -242,7 +242,7 @@ function WorkbookViewer({ data, onRequest, request, busy }: { data: OfficeData; 
         <select aria-label="选择工作表" value={sheet.index} disabled={busy} onChange={(event) => selectSheet(Number(event.target.value))}>{data.sheets.map((item, i) => <option key={i} value={i}>{item.name}{item.hidden ? '（隐藏）' : ''}</option>)}</select>
         <IconButton label="下一张工作表" disabled={busy || sheet.index + 1 >= data.sheets.length} onClick={() => selectSheet(sheet.index + 1)}><ChevronRight size={18} /></IconButton>
       </div>
-      {data.formatted_available && <Button variant={request.formatted ? 'primary' : 'secondary'} disabled={busy} onClick={() => onRequest({ formatted: !request.formatted })}><Grid3X3 size={15} />{request.formatted ? '单元格视图' : '格式视图'}</Button>}
+      {data.formatted_available && <Button variant={formatted ? 'primary' : 'secondary'} disabled={busy} onClick={() => onRequest({ formatted: !formatted })}><Grid3X3 size={15} />{formatted ? '单元格视图' : '格式视图'}</Button>}
       <ZoomControls zoom={zoom} onZoom={setZoom} />
     </div>
     {!formatted && <div className="office-sheet-tools">
@@ -353,7 +353,7 @@ function DocumentPreview({ file, onClose, onReadText }: PreviewProps) {
     };
   }, []);
   function update(change: Partial<Request>) {
-    setRequest((current) => ({ ...current, sheet: data?.sheet?.index, row: data?.sheet?.row, column: data?.sheet?.column, ...change, revision: data?.revision, attempt: current.attempt + 1 }));
+    setRequest((current) => ({ ...current, sheet: data?.sheet?.index, row: data?.sheet?.row, column: data?.sheet?.column, formatted: !!data?.formatted_section, ...change, revision: data?.revision, attempt: current.attempt + 1 }));
   }
   function reload() {
     if (mode === 'layout') { setLayoutRefresh((value) => value + 1); return; }
@@ -390,7 +390,7 @@ function DocumentPreview({ file, onClose, onReadText }: PreviewProps) {
       {mode === "structured" && loading && !data ? <div className="office-empty" role="status"><LoaderCircle className="spin" size={24} />正在解析原始 Office 文件…</div> : null}
       {mode === "structured" && data && data.kind === 'word' && <WordViewer sections={data.sections} />}
       {mode === "structured" && data && data.kind === 'slides' && <SlidesViewer sections={data.sections} />}
-      {mode === "structured" && data && data.kind === 'workbook' && <WorkbookViewer data={data} request={request} onRequest={update} busy={loading} />}
+      {mode === "structured" && data && data.kind === 'workbook' && <WorkbookViewer data={data} onRequest={update} busy={loading} />}
       {mode === "structured" && !data && error && <div className="office-empty"><FileText size={32} />无法读取原始文件。{onReadText && <Button onClick={onReadText}>查看已索引正文</Button>}</div>}
       {mode === 'layout' && (isPdf || capabilities?.office_layout) && (
         <Suspense fallback={<div className="office-empty" role="status"><LoaderCircle className="spin" size={22} />正在加载版式阅读器…</div>}>

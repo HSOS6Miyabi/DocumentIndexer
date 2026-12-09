@@ -1,12 +1,23 @@
 use crate::{
     app::AppState,
     providers::embedding_namespace,
-    types::{SearchHit, SearchRequest, SearchResponse},
+    types::{AppConfig, SearchHit, SearchRequest, SearchResponse},
 };
 use anyhow::{Result, bail, ensure};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-pub async fn search(state: Arc<AppState>, mut request: SearchRequest) -> Result<SearchResponse> {
+pub(crate) const MAX_ROOT_FILTERS: usize = 100;
+
+pub async fn search(state: Arc<AppState>, request: SearchRequest) -> Result<SearchResponse> {
+    let config = state.config.get();
+    search_with_config(state, request, &config).await
+}
+
+pub(crate) async fn search_with_config(
+    state: Arc<AppState>,
+    mut request: SearchRequest,
+    config: &AppConfig,
+) -> Result<SearchResponse> {
     let started = Instant::now();
     request.query = request.query.trim().into();
     ensure!(!request.query.is_empty(), "请输入检索内容");
@@ -23,14 +34,13 @@ pub async fn search(state: Arc<AppState>, mut request: SearchRequest) -> Result<
         "返回结果数量应在 1 至 50 之间"
     );
     ensure!(
-        request.root_ids.len() <= 100 && request.extensions.len() <= 100,
+        request.root_ids.len() <= MAX_ROOT_FILTERS && request.extensions.len() <= 100,
         "过滤条件过多"
     );
     if let Some(directory) = request.directory.clone() {
         let engine = state.engine.clone();
         tokio::task::spawn_blocking(move || engine.validate_directory_scope(&directory)).await??;
     }
-    let config = state.config.get();
     let candidate_k = config.rag.candidate_k.max(request.top_k).min(500);
     let mut warnings = vec![];
     let hybrid = request.mode == "hybrid";
@@ -221,6 +231,29 @@ mod tests {
             ..Default::default()
         }
     }
+    #[tokio::test]
+    async fn retrieval_uses_the_request_configuration_snapshot() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = AppState::open(directory.path(), None, vec![], vec![])?;
+        let mut config = state.config.get();
+        config.rag.vector_weight = 0.0;
+        state.config.save(config)?;
+        let snapshot = state.config.get();
+        let mut changed = snapshot.clone();
+        changed.rag.vector_weight = 1.0;
+        state.config.save(changed)?;
+        let request = SearchRequest {
+            query: "document".into(),
+            mode: "hybrid".into(),
+            ..Default::default()
+        };
+        let captured = search_with_config(state.clone(), request.clone(), &snapshot).await?;
+        assert!(captured.warnings.is_empty());
+        let current = search(state, request).await?;
+        assert_eq!(current.warnings.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn zero_weight_retrievers_do_not_contribute_candidates() {
         let lexical = vec![hit("lexical", 3.0)];

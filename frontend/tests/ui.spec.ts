@@ -2105,6 +2105,7 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
     return route.fulfill({ json: { root_id: 'root1', path, parent: '', entries, total: entries.length, offset: 0, next_offset: null } });
   });
   const requests: URL[] = [];
+  let failFormattedRequest = false;
   const paragraph = (text: string) => ({ type: 'paragraph', content: [{ type: 'text', text }] });
   const sampleImage = { type: 'image', format: 'png', alt_text: '内嵌示意图', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jI1sAAAAASUVORK5CYII=', display_width_emu: 952500 };
   const table = { type: 'table', rows: [{ cells: [{ content: [paragraph('表格内容')], col_span: 2, row_span: 1, background_color: [200, 220, 240] }] }] };
@@ -2127,6 +2128,8 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
     const index = Number(url.searchParams.get('sheet') || '0');
     const row = Number(url.searchParams.get('row') || '0');
     const column = Number(url.searchParams.get('column') || '0');
+    if (failFormattedRequest && url.searchParams.get('formatted') === 'true')
+      return route.fulfill({ status: 500, json: { error: '格式预览暂时不可用' } });
     return route.fulfill({ json: { ...common, kind: 'workbook', formatted_available: true,
       sheets: [{ name: '预算明细', hidden: false }, { name: '汇总表', hidden: false }],
       sheet: { index, row, column, rows: 2, columns: 2, total_rows: 200, total_columns: 30,
@@ -2198,6 +2201,14 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await expect(viewer.getByLabel('缩放比例')).toHaveText('125%');
   await viewer.getByRole('button', { name: '实际大小', exact: true }).click();
   await expect(viewer.getByLabel('缩放比例')).toHaveText('100%');
+  const firstCell = viewer.getByRole('button', { name: 'A1', exact: true });
+  const widths = await firstCell.evaluate((button) => ({
+    cell: button.parentElement!.getBoundingClientRect().width,
+    button: button.getBoundingClientRect().width,
+  }));
+  expect(widths.cell - widths.button).toBeLessThanOrEqual(2);
+  await firstCell.click({ position: { x: widths.button - 5, y: 10 } });
+  await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('研发预算');
   await viewer.getByRole('button', { name: 'B1', exact: true }).click();
   await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('=SUM(A1:A2)');
   await viewer.getByRole('textbox', { name: '跳转到单元格' }).fill('ZZ99999');
@@ -2210,6 +2221,14 @@ test('Office previews render rich Word content, explicit and automatic pages, sl
   await viewer.getByRole('button', { name: '跳转', exact: true }).click();
   await expect(viewer.getByRole('button', { name: 'Z120', exact: true })).toBeVisible();
   expect(requests.at(-1)?.searchParams.get('revision')).toBe('preview-revision');
+  await viewer.getByRole('button', { name: 'Z120', exact: true }).click();
+  await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('汇总金额');
+  failFormattedRequest = true;
+  await viewer.getByRole('button', { name: '格式视图' }).click();
+  await expect(viewer.getByRole('alert')).toContainText('格式预览暂时不可用');
+  await expect(viewer.getByRole('button', { name: '格式视图' })).toBeEnabled();
+  await expect(viewer.getByRole('textbox', { name: '单元格公式或值' })).toHaveValue('汇总金额');
+  failFormattedRequest = false;
   await viewer.getByRole('button', { name: '格式视图' }).click();
   await expect(viewer.locator('.office-formatted-sheet')).toContainText('表格内容');
   await viewer.getByRole('button', { name: '单元格视图' }).click();
@@ -2294,8 +2313,21 @@ test('PDF reader opens unindexed files, renders pages, selects text, rotates and
   await viewer.getByRole('textbox', { name: 'PDF 页码', exact: true }).press('Enter');
   await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '3');
   await expect(viewer.getByRole('button', { name: '下一 PDF 页', exact: true })).toBeDisabled();
+  const canvas = viewer.locator('.layout-canvas');
+  await canvas.evaluate((element) => element.setAttribute('data-render-test', 'fit'));
   await viewer.getByRole('combobox', { name: 'PDF 缩放' }).selectOption('150');
   await expect(viewer.getByRole('combobox', { name: 'PDF 缩放' })).toHaveValue('150');
+  await expect(canvas).not.toHaveAttribute('data-render-test', 'fit');
+  await canvas.evaluate((element) => element.setAttribute('data-render-test', 'fixed'));
+  const viewport = page.viewportSize()!;
+  const stage = viewer.locator('.layout-stage');
+  const stageWidth = await stage.evaluate((element) => element.clientWidth);
+  await page.setViewportSize({ ...viewport, width: viewport.width > 1000 ? 1000 : viewport.width + 100 });
+  await expect.poll(() => stage.evaluate((element) => element.clientWidth)).not.toBe(stageWidth);
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(viewer.locator('.layout-loading')).toHaveCount(0);
+  await expect(canvas).toHaveAttribute('data-render-test', 'fixed');
+  await page.setViewportSize(viewport);
   await viewer.getByRole('button', { name: '旋转 PDF', exact: true }).click();
   await expect(viewer).toContainText('旋转 90°');
   await viewer.getByRole('button', { name: '适应页面', exact: true }).click();
@@ -2320,7 +2352,8 @@ test('PDF reader opens unindexed files, renders pages, selects text, rotates and
 test('Office layout mode is optional and can return to structured preview', async ({ page }) => {
   await directorySetup(page);
   const fixture = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'sample.pdf'));
-  const file = { name: '复杂表格.docx', path: '项目/复杂表格.docx', absolute_path: root.path + '/项目/复杂表格.docx', kind: 'file', document_id: null, extension: 'docx', size: 2048, modified_at: null };
+  const name = '包含长文件名称的复杂表格文档.docx';
+  const file = { name, path: '项目/' + name, absolute_path: root.path + '/项目/' + name, kind: 'file', document_id: 'layout-doc', extension: 'docx', size: 2048, modified_at: null };
   await page.route('**/api/roots/root1/entries?**', (route) => {
     const path = new URL(route.request().url()).searchParams.get('path') || '';
     if (path !== '项目') return route.fallback();
@@ -2336,6 +2369,15 @@ test('Office layout mode is optional and can return to structured preview', asyn
   await page.getByRole('button', { name: '查看文档 ' + file.name, exact: true }).click();
   const viewer = page.getByRole('dialog', { name: 'Office 文档预览', exact: true });
   await expect(viewer.locator('.office-word-paper')).toBeVisible();
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 320, height: viewport.height });
+  await expect(viewer.getByRole('button', { name: '版式预览', exact: true })).toBeVisible();
+  await expect(viewer.getByRole('button', { name: '索引正文', exact: true })).toBeVisible();
+  const titleBox = await viewer.getByRole('heading', { name, exact: true }).boundingBox();
+  const closeBox = await viewer.getByRole('button', { name: '关闭 Office 预览' }).boundingBox();
+  expect(titleBox!.width).toBeGreaterThanOrEqual(80);
+  expect(closeBox!.x + closeBox!.width).toBeLessThanOrEqual(320);
+  await page.setViewportSize(viewport);
   await viewer.getByRole('button', { name: '版式预览', exact: true }).click();
   await expect(viewer.locator('.layout-canvas')).toBeVisible({ timeout: 30000 });
   await viewer.getByRole('button', { name: '结构化预览', exact: true }).click();
