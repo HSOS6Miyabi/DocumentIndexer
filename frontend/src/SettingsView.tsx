@@ -34,10 +34,12 @@ export default function SettingsView({
   config,
   onSaved,
   notify,
+  dismissNotice,
 }: {
   config: AppConfig;
   onSaved: (config: AppConfig) => void;
   notify: Notify;
+  dismissNotice: () => void;
 }) {
   const [tab, setTab] = useState<'models' | 'retrieval' | 'indexing' | 'recovery'>('models');
   const [draft, setDraft] = useState(config);
@@ -90,6 +92,7 @@ export default function SettingsView({
   async function save(next: AppConfig, quiet = false) {
     if (saveLock.current) throw new Error('正在保存设置，请稍后重试');
     saveLock.current = true;
+    dismissNotice();
     setSaving(true);
     setError('');
     try {
@@ -122,6 +125,7 @@ export default function SettingsView({
   async function reloadSettings() {
     if (saveLock.current) return;
     saveLock.current = true;
+    dismissNotice();
     setSaving(true);
     try {
       const latest = await api<AppConfig>('/config');

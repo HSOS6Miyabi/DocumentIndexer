@@ -1223,6 +1223,7 @@ test('configuration conflicts merge different fields and keep competing edits vi
   saved = { ...saved, revision: 'revision-4', rag: { ...saved.rag, top_k: 12 } };
   await page.getByRole('button', { name: '保存设置', exact: true }).click();
   await expect(page.locator('.settings-save').getByRole('alert')).toContainText('当前修改仍保留');
+  await expect(page.getByRole('status').filter({ hasText: '设置已保存' })).toHaveCount(0);
   await expect(count).toHaveValue('11');
   expect(saved.rag.top_k).toBe(12);
   await page.setViewportSize({ width: 320, height: 568 });

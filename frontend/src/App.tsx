@@ -109,6 +109,11 @@ export default function App() {
   );
   const [toast, setToast] = useState<{ message: string; type: string } | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dismissNotice = useCallback(() => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = null;
+    setToast(null);
+  }, []);
   const notify = useCallback<Notify>((message, type = 'success') => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
     setToast({ message, type });
@@ -506,7 +511,7 @@ export default function App() {
           <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
             {toast.type === 'error' ? <AlertCircle size={19} /> : <CheckCircle2 size={19} />}
             <span>{toast.message}</span>
-            <IconButton label="关闭通知" onClick={() => setToast(null)}>
+            <IconButton label="关闭通知" onClick={dismissNotice}>
               <X size={15} />
             </IconButton>
           </div>
@@ -607,6 +612,7 @@ export default function App() {
                   void refresh();
                 }}
                 notify={notify}
+                dismissNotice={dismissNotice}
               />
             )}
             {page === 'mcp' && <McpView />}
