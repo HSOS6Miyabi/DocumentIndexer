@@ -31,6 +31,7 @@ import { initialRetrievalMode, modeLabels, requiresEmbedding } from './types';
 import { ApiError, api, errorText, streamChat } from './api';
 import type { Notify } from './App';
 import {
+  Button,
   CopyButton,
   Field,
   FileBadge,
