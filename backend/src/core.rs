@@ -144,6 +144,12 @@ pub(crate) struct EmbeddingBatch {
     pub(crate) rows: Vec<(String, String)>,
 }
 
+pub(crate) struct RootRegistration {
+    pub(crate) id: String,
+    pub(crate) path: String,
+    pub(crate) watch: bool,
+}
+
 pub struct Engine {
     data_dir: PathBuf,
     db: Mutex<Connection>,
@@ -235,6 +241,21 @@ impl Engine {
 
     pub(crate) fn ocr_capabilities(&self) -> crate::ocr::Capabilities {
         crate::ocr::OcrRuntime::discover().capabilities(&self.data_dir, &self.shutdown)
+    }
+
+    pub(crate) fn list_root_registrations(&self) -> Result<Vec<RootRegistration>> {
+        let db = lock(&self.db)?;
+        let mut stmt = db.prepare("SELECT id,path,watch FROM roots ORDER BY id")?;
+        let registrations = stmt
+            .query_map([], |row| {
+                Ok(RootRegistration {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    watch: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(registrations)
     }
 
     pub fn list_roots(&self) -> Result<Vec<SourceRoot>> {
@@ -712,11 +733,11 @@ impl Engine {
     }
 
     pub fn scan(&self, root_id: &str, config: &AppConfig) -> Result<IndexJob> {
-        self.scan_impl(root_id, config, None, true)
+        self.scan_impl(root_id, || config.clone(), None, true)
     }
 
     pub fn reconcile(&self, root_id: &str, config: &AppConfig) -> Result<IndexJob> {
-        self.scan_impl(root_id, config, None, false)
+        self.scan_impl(root_id, || config.clone(), None, false)
     }
 
     pub fn scan_paths(
@@ -725,19 +746,35 @@ impl Engine {
         paths: &[PathBuf],
         config: &AppConfig,
     ) -> Result<IndexJob> {
-        self.scan_impl(root_id, config, Some(paths), true)
+        self.scan_impl(root_id, || config.clone(), Some(paths), true)
+    }
+
+    pub(crate) fn scan_current(
+        &self,
+        root_id: &str,
+        config: &RwLock<AppConfig>,
+        paths: Option<&[PathBuf]>,
+        force_hash: bool,
+    ) -> Result<IndexJob> {
+        self.scan_impl(
+            root_id,
+            || config.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            paths,
+            force_hash,
+        )
     }
 
     fn scan_impl(
         &self,
         root_id: &str,
-        config: &AppConfig,
+        settings: impl FnOnce() -> AppConfig,
         paths: Option<&[PathBuf]>,
         force_hash: bool,
     ) -> Result<IndexJob> {
         let _mutation = lock(&self.mutation)?;
+        let config = settings();
         let root = self
-            .list_roots()?
+            .list_root_registrations()?
             .into_iter()
             .find(|r| r.id == root_id)
             .ok_or_else(|| anyhow!("索引目录不存在"))?;
@@ -755,7 +792,7 @@ impl Engine {
             "UPDATE roots SET status='indexing',error=NULL WHERE id=?1",
             [root_id],
         )?;
-        let result = self.scan_inner(&root, config, &mut job, paths, force_hash);
+        let result = self.scan_inner(&root, &config, &mut job, paths, force_hash);
         if let Err(error) = &result {
             job.errors.push(format!("{error:#}"));
         }
@@ -791,7 +828,7 @@ impl Engine {
 
     fn scan_inner(
         &self,
-        root: &SourceRoot,
+        root: &RootRegistration,
         config: &AppConfig,
         job: &mut IndexJob,
         paths: Option<&[PathBuf]>,
@@ -1475,6 +1512,14 @@ impl Engine {
         Ok(EmbeddingBatch { cursor, rows })
     }
 
+    pub(crate) fn has_embeddings(&self, namespace: &str) -> Result<bool> {
+        Ok(lock(&self.db)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM embeddings WHERE namespace=?1)",
+            [namespace],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn embedding_count(&self, namespace: &str) -> Result<usize> {
         Ok(lock(&self.db)?.query_row(
             "SELECT COUNT(*) FROM embeddings WHERE namespace=?1",
@@ -1975,6 +2020,51 @@ mod tests {
     }
 
     #[test]
+    fn scan_selects_configuration_under_the_mutation_lock() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let content = "indexed document ".repeat(30);
+        fs::write(folder.path().join("notes.txt"), content)?;
+        let config = || {
+            assert!(matches!(
+                engine.mutation.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            let mut config = AppConfig::default();
+            config.rag.chunk_size = 100;
+            config.rag.chunk_overlap = 0;
+            config
+        };
+        let job = engine.scan_impl(&root.id, config, None, true)?;
+        assert_eq!(job.status, "completed");
+        assert!(engine.status()?.chunks > 1);
+        Ok(())
+    }
+
+    #[test]
+    fn root_registrations_do_not_depend_on_document_counts() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+        fs::write(folder.path().join("document.txt"), "Indexed document")?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let registrations = engine.list_root_registrations()?;
+        assert_eq!(registrations.len(), 1);
+        assert_eq!(registrations[0].id, root.id);
+        assert_eq!(registrations[0].path, root.path);
+        assert!(registrations[0].watch);
+        assert_eq!(engine.list_roots()?[0].file_count, 1);
+        engine.set_root_watch(&root.id, false)?;
+        assert!(!engine.list_root_registrations()?[0].watch);
+        engine.remove_root(&root.id)?;
+        assert!(engine.list_root_registrations()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn embedding_batches_advance_past_completed_chunks_and_include_new_documents() -> Result<()> {
         let data = TempDir::new()?;
         let folder = TempDir::new()?;
@@ -2190,9 +2280,13 @@ mod tests {
                 .collect(),
         )?;
         assert_eq!(engine.embedding_count("model-a")?, 2);
+        assert!(engine.has_embeddings("model-a")?);
+        assert!(!engine.has_embeddings("missing")?);
+        assert!(!engine.has_embeddings("model-b")?);
         assert!(engine.pending_embeddings("model-a", 20)?.is_empty());
         assert_eq!(engine.pending_embeddings("model-b", 20)?.len(), 2);
         engine.save_embeddings("model-b", vec![(chunks[0].0.clone(), vec![1.0, 0.0])])?;
+        assert!(engine.has_embeddings("model-b")?);
         assert_eq!(engine.status()?.embedded_chunks, 2);
         assert_eq!(
             engine
@@ -2247,8 +2341,11 @@ mod tests {
                 .vector_search(&query, "model-a", &[1.0, 0.0], 20)?
                 .is_empty()
         );
+        let other_ready = engine.has_embeddings("model-b")?;
         engine.clear_embeddings("model-a")?;
         assert_eq!(engine.embedding_count("model-a")?, 0);
+        assert!(!engine.has_embeddings("model-a")?);
+        assert_eq!(engine.has_embeddings("model-b")?, other_ready);
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -50,14 +50,17 @@ export default function LibraryView({
   const [name, setName] = useState('');
   const [watch, setWatch] = useState(true);
   const [busy, setBusy] = useState(false);
+  const mutationPending = useRef(false);
   const [error, setError] = useState('');
   const [deleting, setDeleting] = useState<SourceRoot | null>(null);
   const [pending, setPending] = useState<string[]>([]);
   async function addRoot() {
+    if (mutationPending.current) return;
     if (!path.trim()) {
       setError('请输入文件夹路径。');
       return;
     }
+    mutationPending.current = true;
     setBusy(true);
     setError('');
     try {
@@ -75,6 +78,7 @@ export default function LibraryView({
     } catch (error) {
       setError(errorText(error));
     } finally {
+      mutationPending.current = false;
       setBusy(false);
     }
   }
@@ -91,16 +95,19 @@ export default function LibraryView({
     }
   }
   async function removeRoot() {
-    if (!deleting) return;
+    if (!deleting || mutationPending.current) return;
+    mutationPending.current = true;
     setBusy(true);
+    setError('');
     try {
       await api(`/roots/${encodeURIComponent(deleting.id)}`, { method: 'DELETE' });
       setDeleting(null);
       await refresh();
       notify('资料库已移除');
     } catch (error) {
-      notify(errorText(error), 'error');
+      setError(errorText(error));
     } finally {
+      mutationPending.current = false;
       setBusy(false);
     }
   }
@@ -216,7 +223,10 @@ export default function LibraryView({
                     >
                       <RefreshCw size={17} className={pending.includes(root.id) ? 'spin' : ''} />
                     </IconButton>
-                    <IconButton label={`移除 ${root.name}`} onClick={() => setDeleting(root)}>
+                    <IconButton label={`移除 ${root.name}`} onClick={() => {
+                      setError('');
+                      setDeleting(root);
+                    }}>
                       <Trash2 size={16} />
                     </IconButton>
                   </div>
@@ -345,7 +355,7 @@ export default function LibraryView({
           title="添加资料文件夹"
           description="输入后端所在计算机上的目录路径，包括已挂载的网络目录。"
           onClose={() => {
-            if (!busy) setAdding(false);
+            if (!mutationPending.current) setAdding(false);
           }}
         >
           <form
@@ -354,7 +364,7 @@ export default function LibraryView({
               void addRoot();
             }}
           >
-            <div className="modal-body">
+            <fieldset className="modal-body" disabled={busy}>
               <Field
                 label="文件夹路径"
                 hint="例如 C:\Users\你的用户名\Documents 或 /home/user/Documents"
@@ -396,7 +406,7 @@ export default function LibraryView({
                   {error}
                 </p>
               )}
-            </div>
+            </fieldset>
             <div className="modal-actions">
               <Button
                 type="button"
@@ -419,12 +429,13 @@ export default function LibraryView({
           title="移除这个资料库？"
           description="将删除这个目录的索引和向量，原始文件会继续保留。"
           onClose={() => {
-            if (!busy) setDeleting(null);
+            if (!mutationPending.current) setDeleting(null);
           }}
         >
           <div className="modal-body">
             <p className="delete-name">{deleting.name}</p>
             <p className="source-path">{deleting.path}</p>
+            {error && <p className="inline-error" role="alert">{error}</p>}
           </div>
           <div className="modal-actions">
             <Button variant="secondary" disabled={busy} onClick={() => setDeleting(null)}>

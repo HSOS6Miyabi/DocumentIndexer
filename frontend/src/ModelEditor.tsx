@@ -1,5 +1,5 @@
 import { newId } from './id';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ChevronDown, KeyRound, SlidersHorizontal } from 'lucide-react';
 import type { ModelConfig, ModelKind } from './types';
 import { Button, Field, Modal, Switch, TextInput } from './ui';
@@ -101,6 +101,7 @@ export default function ModelEditor({
   );
   const [responsePath, setResponsePath] = useState(initial.response_path || '');
   const [busy, setBusy] = useState(false);
+  const savePending = useRef(false);
   const [error, setError] = useState('');
   function update<K extends keyof ModelConfig>(key: K, value: ModelConfig[K]) {
     setModel((current) => ({ ...current, [key]: value }));
@@ -241,6 +242,8 @@ export default function ModelEditor({
     setModel((item) => ({ ...item, protocol: next.value, endpoint }));
   }
   async function save() {
+    if (savePending.current) return;
+    savePending.current = true;
     setError('');
     try {
       const url = new URL(model.endpoint);
@@ -273,6 +276,7 @@ export default function ModelEditor({
     } catch (error) {
       setError((error as Error).message);
     } finally {
+      savePending.current = false;
       setBusy(false);
     }
   }
@@ -289,7 +293,7 @@ export default function ModelEditor({
       title={`${existing ? '编辑' : '添加'}${kindLabels[model.kind]}`}
       description="连接云端服务或本地模型，使用完整的 API 地址。"
       onClose={() => {
-        if (!busy) onClose();
+        if (!savePending.current) onClose();
       }}
     >
       <form
@@ -298,7 +302,7 @@ export default function ModelEditor({
           void save();
         }}
       >
-        <div className="modal-body model-editor">
+        <fieldset className="modal-body model-editor" disabled={busy}>
           <div className="form-grid">
             <Field label="显示名称">
               <TextInput
@@ -348,7 +352,7 @@ export default function ModelEditor({
                 required
                 aria-label="请求超时"
                 type="number"
-                min="5"
+                min="1"
                 max="1800"
                 value={model.timeout_secs}
                 onChange={(e) => update('timeout_secs', Number(e.target.value))}
@@ -514,7 +518,7 @@ export default function ModelEditor({
               {error}
             </p>
           )}
-        </div>
+        </fieldset>
         <div className="modal-actions">
           <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
             取消
