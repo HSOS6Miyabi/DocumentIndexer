@@ -91,6 +91,16 @@ export default function LibraryExplorer({
         { signal: request.signal },
       );
       if (request.signal.aborted || controller.current !== request) return;
+      if (data.path !== path) {
+        setListing(data);
+        onNavigate(data.path);
+        return;
+      }
+      if (offset === 0) {
+        const visible = new Set(data.entries.map((entry) => entry.path));
+        setSelection((previous) => previous.filter((selected) => visible.has(selected)));
+        if (selectionAnchor.current && !visible.has(selectionAnchor.current)) selectionAnchor.current = null;
+      }
       setListing((previous) => {
         if (offset === 0 || previous?.path !== data.path || previous.root_id !== data.root_id)
           return data;

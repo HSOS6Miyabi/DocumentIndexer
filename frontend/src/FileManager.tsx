@@ -545,10 +545,14 @@ export default function FileManager(props: Props) {
     ] : [],
     single && menu?.entry ? [
       { label: '创建链接', icon: <Link2 size={16} />, action: () => open('link') },
-      { label: '复制路径', icon: <Copy size={16} />, action: () => {
-        void navigator.clipboard.writeText(single.absolute_path)
-          .then(() => setMessage('已复制文件路径'))
-          .catch(() => setIssues(['无法访问系统剪贴板，请在文件属性中复制路径。']));
+      { label: '复制路径', icon: <Copy size={16} />, action: async () => {
+        try {
+          await navigator.clipboard.writeText(single.absolute_path);
+          setMessage('已复制文件路径');
+          setIssues([]);
+        } catch {
+          setIssues(['无法访问系统剪贴板，请在文件属性中复制路径。']);
+        }
       } },
       { label: '属性与权限', icon: <Info size={16} />, action: () => open('properties') },
     ] : [],

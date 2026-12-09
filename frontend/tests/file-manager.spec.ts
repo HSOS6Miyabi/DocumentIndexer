@@ -129,6 +129,52 @@ test('file and directory menus preserve selection and support keyboard navigatio
   await shot(page, info, 'folder-menu');
 });
 
+test('copying a file path reports unavailable clipboard access', async ({ page }) => {
+  await setup(page);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }));
+  const context = await menu(page, '方案.txt');
+  await context.getByRole('menuitem', { name: '复制路径', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('无法访问系统剪贴板');
+  expect(errors).toEqual([]);
+});
+
+test('refreshing a directory drops selections of files that no longer exist', async ({ page }) => {
+  const state = await setup(page);
+  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
+  await page.getByRole('checkbox', { name: '选择 预算.csv', exact: true }).check();
+  state.entries.delete('方案.txt');
+  await page.getByRole('button', { name: '刷新目录', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: '选择 方案.txt', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('checkbox', { name: '选择 预算.csv', exact: true })).toBeChecked();
+  await expect(page.getByRole('checkbox', { name: /选择已显示的文件/ })).not.toBeChecked();
+  state.entries.set('方案.txt', entry('方案.txt'));
+  await page.getByRole('button', { name: '刷新目录', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: '选择 方案.txt', exact: true })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: '选择 方案.txt', exact: true })).not.toBeChecked();
+});
+
+test('directory browsing uses the canonical path returned by the server', async ({ page }) => {
+  await setup(page);
+  await page.route('**/api/roots/files/entries?**', (route) => {
+    const path = new URL(route.request().url()).searchParams.get('path') || '';
+    if (path === '') return route.fulfill({ json: {
+      root_id: root.id, path: '', parent: null,
+      entries: [entry('reports', 'directory')], total: 1, offset: 0, next_offset: null,
+    } });
+    if (path === 'reports' || path === 'Reports') return route.fulfill({ json: {
+      root_id: root.id, path: 'Reports', parent: '',
+      entries: [entry('Reports/notes.txt')], total: 1, offset: 0, next_offset: null,
+    } });
+    return route.fallback();
+  });
+  await page.getByRole('button', { name: '刷新目录', exact: true }).click();
+  await page.getByRole('button', { name: '打开目录 reports', exact: true }).click();
+  await expect(page.getByRole('navigation', { name: '目录路径' }).getByRole('button', { name: 'Reports', exact: true })).toHaveAttribute('aria-current', 'location');
+  await expect(page.getByRole('checkbox', { name: '选择 notes.txt' })).toBeVisible();
+});
+
 test('internal dragging moves multiple selected files into the highlighted folder', async ({ page }, info) => {
   const state = await setup(page);
   await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();

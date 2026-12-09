@@ -99,6 +99,33 @@ test('keyword-only hybrid retrieval works in search and chat without an embeddin
   await expect(page.getByText('配置嵌入模型后，即可按语义检索资料。')).toBeVisible();
 });
 
+test('deleting the active conversation from another page preserves navigation', async ({ page }) => {
+  await setup(page);
+  const conversation = { id: 'saved', title: '历史研究对话', updated_at: '2026-11-27T10:00:00Z', messages: [] };
+  let deleted = false;
+  await page.route('**/api/conversations', (route) => route.fulfill({ json: deleted ? [] : [conversation] }));
+  await page.route('**/api/conversations/saved', (route) => {
+    if (route.request().method() === 'DELETE') {
+      deleted = true;
+      return route.fulfill({ status: 204 });
+    }
+    return route.fulfill({ json: conversation });
+  });
+  await page.reload();
+  const toggle = page.getByRole('button', { name: '打开导航' });
+  if (await toggle.isVisible()) await toggle.click();
+  await page.getByRole('button', { name: conversation.title, exact: true }).click();
+  await expect(page.locator('.history-item.selected')).toContainText(conversation.title);
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('保留搜索草稿');
+  if (await toggle.isVisible()) await toggle.click();
+  await page.getByRole('button', { name: '删除对话 ' + conversation.title }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '删除对话', exact: true }).click();
+  await expect(page.getByRole('button', { name: conversation.title, exact: true })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: '搜索内容' })).toHaveValue('保留搜索草稿');
+  await expect(page.getByRole('textbox', { name: '搜索内容' })).toBeVisible();
+});
+
 test('a superseded authentication refresh cannot reopen the connection dialog', async ({ page }) => {
   await setup(page);
   await page.evaluate(() => {

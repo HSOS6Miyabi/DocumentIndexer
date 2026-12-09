@@ -6008,6 +6008,18 @@ select {
   overflow: auto;
 }
 @media (max-width: 480px) {
+  .office-dialog-header {
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .office-document-name {
+    flex: 1 1 100%;
+  }
+  .office-header-actions {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
   .composer-effort {
     font-size: 10px;
   }

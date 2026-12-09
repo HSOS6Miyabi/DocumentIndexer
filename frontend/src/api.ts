@@ -31,14 +31,10 @@ export async function requireOk(response: Response) {
   }
 }
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(`/api${path}`, {
-    ...options,
-    headers: {
-      ...authHeaders(),
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...options.headers,
-    },
-  });
+  const headers = new Headers(authHeaders());
+  if (options.body) headers.set('Content-Type', 'application/json');
+  new Headers(options.headers).forEach((value, key) => headers.set(key, value));
+  const response = await fetch(`/api${path}`, { ...options, headers });
   await requireOk(response);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;

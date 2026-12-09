@@ -474,15 +474,7 @@ pub(crate) async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json
         .as_ref()
         .and_then(|id| config.models.iter().find(|m| &m.id == id))
         .map(embedding_namespace);
-    let mut status = blocking(move || {
-        let mut status = engine.status()?;
-        status.embedded_chunks = match namespace {
-            Some(ns) => engine.embedding_count(&ns)?,
-            None => 0,
-        };
-        Ok(status)
-    })
-    .await?;
+    let mut status = blocking(move || engine.status_for_embedding(namespace.as_deref())).await?;
     status.version = env!("CARGO_PKG_VERSION").into();
     if let Some(error) = state
         .embedding_error

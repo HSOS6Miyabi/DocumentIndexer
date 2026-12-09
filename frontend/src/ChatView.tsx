@@ -160,6 +160,11 @@ export default function ChatView({
       setModelId(config.default_llm_id || llms[0]?.id || '');
   }, [config, llms, modelId]);
   const hasEmbedding = !!config.rag.embedding_model_id;
+  useEffect(() => {
+    if (!hasEmbedding) {
+      setMode((current) => requiresEmbedding(current, config.rag.vector_weight) ? 'keyword' : current);
+    }
+  }, [hasEmbedding, config.rag.vector_weight]);
   const hasReranker = !!config.rag.reranker_model_id;
   const removedRoots = rootIds.some((id) => !roots.some((root) => root.id === id));
   const removedDirectory = !!directory && !roots.some((root) => root.id === directory.root_id);
