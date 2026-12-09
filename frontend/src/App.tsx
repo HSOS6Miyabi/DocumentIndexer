@@ -28,6 +28,7 @@ import type {
   FileClipboard,
   IndexJob,
   PreviewTarget,
+  SearchHit,
   SourceRoot,
   Status,
 } from './types';
@@ -86,6 +87,7 @@ export default function App() {
   const historyRequest = useRef<{ controller: AbortController; id: string } | null>(null);
   const [chatKey, setChatKey] = useState(0);
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const previewSource = useCallback((hit: SearchHit) => setPreview({ type: 'source', hit }), []);
   const fileOperationActive = useRef(false);
   const [directoryLocation, setDirectoryLocation] = useState<{
     rootId: string;
@@ -533,7 +535,7 @@ export default function App() {
                 directory={chatDirectory}
                 onDirectoryChange={setChatDirectory}
                 onBrowseDirectory={browseDirectory}
-                onPreview={(hit) => setPreview({ type: 'source', hit })}
+                onPreview={previewSource}
                 onSettings={() => navigate('settings')}
                 onLibrary={() => navigate('library')}
                 onCreated={(id) => {
@@ -553,7 +555,7 @@ export default function App() {
                   directory={searchDirectory}
                   onDirectoryChange={setSearchDirectory}
                   onBrowseDirectory={browseDirectory}
-                  onPreview={(hit) => setPreview({ type: 'source', hit })}
+                  onPreview={previewSource}
                   onLibrary={() => navigate('library')}
                   onSettings={() => navigate('settings')}
                   notify={notify}

@@ -99,6 +99,55 @@ test('keyword-only hybrid retrieval works in search and chat without an embeddin
   await expect(page.getByText('配置嵌入模型后，即可按语义检索资料。')).toBeVisible();
 });
 
+test('earlier messages preserve expanded reasoning and citation targets after a follow-up', async ({ page }) => {
+  await setup(page);
+  const olderMessage = {
+    id: 'old-answer', role: 'assistant', content: '已有回答 [1]', reasoning: '已有思考过程',
+    sources: [hit], created_at: '2026-11-27T10:00:00Z', interrupted: false,
+  };
+  const conversation = {
+    id: 'saved-follow-up', title: '保留引用的对话', updated_at: '2026-11-27T10:00:00Z',
+    messages: [olderMessage], root_ids: [], directory: null, has_older_messages: false,
+  };
+  const newHit = { ...hit, chunk_id: 'new-chunk', document_id: 'other-doc', title: '另一份文档.docx',
+    text: '新的来源内容', snippet: '新的来源内容' };
+  await page.route('**/api/conversations', (route) => route.fulfill({ json: [conversation] }));
+  await page.route('**/api/conversations/saved-follow-up', (route) => route.fulfill({ json: conversation }));
+  await page.route('**/api/documents/other-doc?**', (route) => route.fulfill({ json: {
+    ...newHit, content: newHit.text, offset: 0, total_characters: newHit.text.length, next_offset: null, modified_at: null,
+  } }));
+  await page.route('**/api/chat', (route) => route.fulfill({
+    contentType: 'text/event-stream',
+    body: 'event: start\ndata: {"conversation_id":"saved-follow-up"}\n\n' +
+      'event: sources\ndata: ' + JSON.stringify({ results: [newHit], mode: 'hybrid', took_ms: 1, warnings: [] }) + '\n\n' +
+      'event: delta\ndata: {"content":"后续回答 [1]"}\n\n' +
+      'event: done\ndata: ' + JSON.stringify({ message: {
+        id: 'new-answer', role: 'assistant', content: '后续回答 [1]', reasoning: '',
+        sources: [newHit], created_at: '2026-11-27T10:01:00Z', interrupted: false,
+      } }) + '\n\n',
+  }));
+  await page.reload();
+  const toggle = page.getByRole('button', { name: '打开导航' });
+  if (await toggle.isVisible()) await toggle.click();
+  await page.getByRole('button', { name: conversation.title, exact: true }).click();
+  const older = page.locator('.message-assistant').first();
+  const reasoning = older.locator('details.reasoning');
+  await reasoning.locator('summary').click();
+  await expect(reasoning.locator('p')).toHaveText(olderMessage.reasoning);
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('继续查询');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  const newer = page.locator('.message-assistant').last();
+  await expect(newer.getByRole('button', { name: '复制回答' })).toBeVisible();
+  await expect(newer.locator('.markdown')).toContainText('后续回答');
+  await expect(reasoning).toHaveAttribute('open', '');
+  await older.getByRole('button', { name: '查看来源 1' }).click();
+  const preview = page.getByRole('complementary', { name: '来源预览' });
+  await expect(preview.getByRole('heading', { name: hit.title, exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '关闭来源预览' }).click();
+  await newer.getByRole('button', { name: '查看来源 1' }).click();
+  await expect(preview.getByRole('heading', { name: newHit.title, exact: true })).toBeVisible();
+});
+
 test('deleting the active conversation from another page preserves navigation', async ({ page }) => {
   await setup(page);
   const conversation = { id: 'saved', title: '历史研究对话', updated_at: '2026-11-27T10:00:00Z', messages: [] };

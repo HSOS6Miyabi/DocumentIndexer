@@ -895,6 +895,14 @@ impl Engine {
         Ok(())
     }
 
+    fn save_scan_progress(&self, job: &IndexJob, last_saved: &mut Instant) -> Result<()> {
+        if last_saved.elapsed() >= Duration::from_secs(1) {
+            self.save_job(job)?;
+            *last_saved = Instant::now();
+        }
+        Ok(())
+    }
+
     pub fn scan(&self, root_id: &str, config: &AppConfig) -> Result<IndexJob> {
         self.scan_impl(root_id, || config.clone(), None, true)
     }
@@ -1044,8 +1052,10 @@ impl Engine {
                                 && !excluded(entry, root_path, &exclusions)
                     })
             });
+        let mut last_progress = Instant::now();
         'files: for entry in entries {
             ensure!(!self.shutdown.is_cancelled(), "服务正在停止");
+            self.save_scan_progress(job, &mut last_progress)?;
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -1406,9 +1416,6 @@ impl Engine {
             if job.indexed.is_multiple_of(128) {
                 lock(&self.text)?.commit()?;
                 self.mark_text_current()?;
-            }
-            if job.scanned.is_multiple_of(16) {
-                self.save_job(job)?;
             }
         }
         if complete_walk || !invalidated.is_empty() {
@@ -2582,6 +2589,32 @@ mod tests {
         assert_eq!(engine.embedding_count("model-a")?, 0);
         assert!(!engine.has_embeddings("model-a")?);
         assert_eq!(engine.has_embeddings("model-b")?, other_ready);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_progress_persists_skipped_files_without_new_index_entries() -> Result<()> {
+        let data = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let mut job = IndexJob {
+            id: "progress".into(),
+            root_id: "root".into(),
+            status: "running".into(),
+            started_at: now(),
+            ..Default::default()
+        };
+        engine.save_job(&job)?;
+        job.scanned = 400;
+        job.skipped = 400;
+        let mut last_saved = Instant::now() - Duration::from_secs(2);
+        engine.save_scan_progress(&job, &mut last_saved)?;
+        let jobs = engine.list_jobs()?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "running");
+        assert_eq!(
+            (jobs[0].scanned, jobs[0].indexed, jobs[0].skipped),
+            (400, 0, 400)
+        );
         Ok(())
     }
 
