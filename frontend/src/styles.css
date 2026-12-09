@@ -410,8 +410,10 @@ select {
 }
 .history-item > button:first-child svg {
   color: var(--muted);
+  flex-shrink: 0;
 }
 .history-item > button:first-child span {
+  min-width: 0;
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;

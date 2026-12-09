@@ -282,6 +282,11 @@ export default function App() {
     historyRequest.current = request;
     setOpeningId(conversation.id);
     setSidebarOpen(false);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      request.controller.abort();
+    }, 15000);
     try {
       const item = await api<Conversation>(
         `/conversations/${encodeURIComponent(conversation.id)}`,
@@ -296,8 +301,11 @@ export default function App() {
       setChatKey((key) => key + 1);
       navigate('chat');
     } catch (error) {
-      if (!request.controller.signal.aborted) notify(errorText(error), 'error');
+      if (historyRequest.current === request && (!request.controller.signal.aborted || timedOut)) {
+        notify(timedOut ? '对话读取超时，请重试。' : errorText(error), 'error');
+      }
     } finally {
+      clearTimeout(timeout);
       if (historyRequest.current === request) {
         historyRequest.current = null;
         setOpeningId(null);
