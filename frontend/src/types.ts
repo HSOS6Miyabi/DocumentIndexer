@@ -160,6 +160,8 @@ export interface Conversation {
   updated_at: string;
   messages: Message[];
   directory?: DirectoryScope | null;
+  root_ids?: string[];
+  has_older_messages?: boolean;
 }
 export function requiresEmbedding(mode: Mode, vectorWeight: number): boolean {
   return mode === 'vector' || (mode === 'hybrid' && vectorWeight > 0);

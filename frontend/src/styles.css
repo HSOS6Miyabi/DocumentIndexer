@@ -341,9 +341,33 @@ select {
   color: var(--muted);
   margin: 4px 12px;
 }
+.history-search {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px 8px;
+  flex-shrink: 0;
+}
+.history-search .input {
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+}
+.history-search .icon-button {
+  flex-shrink: 0;
+}
 .history-list {
   overflow: auto;
   min-height: 0;
+}
+.history-more {
+  width: 100%;
+  margin-top: 4px;
+}
+.older-messages {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 18px;
 }
 .history-item {
   display: flex;

@@ -128,8 +128,13 @@ async function setup(page: Page, populated = true, reasoning = '') {
     }
     if (path.endsWith('/scan')) return json({ accepted: true });
     if (path === '/api/jobs') return json([]);
-    if (path === '/api/conversations')
-      return json(conversations.map((item) => ({ ...item, messages: [] })));
+    if (path === '/api/conversations') {
+      const q = url.searchParams.get('q') || '';
+      const offset = Number(url.searchParams.get('offset') || 0);
+      const limit = Number(url.searchParams.get('limit') || 100);
+      const matching = conversations.filter((item) => item.title.includes(q) || item.messages.some((message) => message.content.includes(q)));
+      return json(matching.slice(offset, offset + limit).map((item) => ({ ...item, messages: [] })));
+    }
     if (path.startsWith('/api/conversations/')) {
       const id = path.split('/').at(-1);
       if (method === 'DELETE') {
@@ -137,7 +142,11 @@ async function setup(page: Page, populated = true, reasoning = '') {
         return route.fulfill({ status: 204 });
       }
       const conversation = conversations.find((item) => item.id === id);
-      return conversation ? json(conversation) : json({ error: '对话不存在' }, 404);
+      if (!conversation) return json({ error: '对话不存在' }, 404);
+      const before = url.searchParams.get('before');
+      const end = before ? conversation.messages.findIndex((message) => message.id === before) : conversation.messages.length;
+      const start = Math.max(0, end - Number(url.searchParams.get('limit') || 50));
+      return json({ ...conversation, messages: conversation.messages.slice(start, end), has_older_messages: start > 0 });
     }
     if (path === '/api/search') {
       lastSearch = body;
@@ -194,6 +203,7 @@ async function setup(page: Page, populated = true, reasoning = '') {
         message,
       );
       if ('directory' in body) conversation.directory = body.directory;
+      if ('root_ids' in body) conversation.root_ids = body.root_ids;
       const events = [
         ['start', { conversation_id: conversation.id }],
         ['sources', { results: [hit], mode: body.mode, took_ms: 8, warnings: [] }],
@@ -1064,6 +1074,40 @@ test('saved history reopens after a reload and follow-up questions keep the conv
   await page.getByRole('dialog').getByRole('button', { name: '删除对话', exact: true }).click();
   await expect(page.locator('.message-user')).toHaveCount(0);
   await expect(page.getByRole('heading', { name: /从你的文件里/ })).toBeVisible();
+});
+
+test('history search and older messages preserve the selected libraries', async ({ page }) => {
+  const state = await setup(page);
+  const messages = Array.from({ length: 60 }, (_, index) => ({
+    id: 'saved-' + index, role: 'user', content: '历史消息 ' + index,
+    reasoning: '', sources: [], created_at: '2026-11-27T10:00:00Z', interrupted: false,
+  }));
+  const saved = {
+    id: 'conversation1', title: '历史范围测试', updated_at: '2026-11-27T10:00:00Z',
+    root_ids: ['root1'], directory: null,
+  };
+  await page.route(/\/api\/conversations(?:\?.*)?$/, (route) => route.fulfill({
+    json: new URL(route.request().url()).searchParams.get('q') === '历史' ? [{ ...saved, messages: [] }] : [],
+  }));
+  await page.route(/\/api\/conversations\/conversation1(?:\?.*)?$/, (route) => {
+    const before = new URL(route.request().url()).searchParams.get('before');
+    return route.fulfill({ json: {
+      ...saved, messages: before ? messages.slice(0, 10) : messages.slice(10),
+      has_older_messages: !before,
+    } });
+  });
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('textbox', { name: '搜索历史对话' }).fill('历史');
+  await page.getByRole('button', { name: '查找历史对话' }).click();
+  await page.getByRole('button', { name: '历史范围测试', exact: true }).click();
+  await expect(page.locator('.message-user')).toHaveCount(50);
+  await page.getByRole('button', { name: '加载更早消息' }).click();
+  await expect(page.locator('.message-user')).toHaveCount(60);
+  await expect(page.getByRole('button', { name: '加载更早消息' })).toHaveCount(0);
+  await page.getByRole('textbox', { name: '向资料库提问' }).fill('保留资料库范围');
+  await page.getByRole('button', { name: '发送问题' }).click();
+  await expect.poll(() => state.chat().root_ids).toEqual(['root1']);
 });
 
 test('folder creation can be retried without losing the path and watcher setting', async ({
