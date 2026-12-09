@@ -1118,6 +1118,58 @@ test('history search and older messages preserve the selected libraries', async 
   await expect(page.getByText('关键词：历史', { exact: true })).toHaveCount(0);
 });
 
+test('history retries the failed page without replacing or skipping other pages', async ({ page }) => {
+  await setup(page);
+  const entries = Array.from({ length: 101 }, (_, index) => ({
+    id: 'history-' + index, title: '历史对话 ' + index,
+    updated_at: '2026-11-27T10:00:00Z', messages: [],
+    root_ids: [], directory: null, has_older_messages: false,
+  }));
+  const offsets: number[] = [];
+  let failRefresh = false;
+  let failAppend = true;
+  await page.route(/\/api\/conversations(?:\?.*)?$/, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('q') !== '历史') return route.fallback();
+    const offset = Number(params.get('offset') || 0);
+    offsets.push(offset);
+    if (offset === 0 && failRefresh) {
+      failRefresh = false;
+      return route.fulfill({ status: 503, json: { error: '首页读取失败' } });
+    }
+    if (offset === 100 && failAppend) {
+      failAppend = false;
+      return route.fulfill({ status: 503, json: { error: '下一页读取失败' } });
+    }
+    return route.fulfill({ json: entries.slice(offset, offset + 100) });
+  });
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('textbox', { name: '搜索历史对话' }).fill('历史');
+  const search = page.getByRole('button', { name: '查找历史对话' });
+  const error = page.locator('.history-error');
+  const rows = page.locator('.history-item');
+  await search.click();
+  await expect(rows).toHaveCount(100);
+  failRefresh = true;
+  entries[0] = { ...entries[0], title: '已更新的历史对话' };
+  await search.click();
+  await expect(error).toContainText('首页读取失败');
+  await expect(rows).toHaveCount(100);
+  await error.getByRole('button', { name: '重试', exact: true }).click();
+  await expect(rows.first()).toContainText('已更新的历史对话');
+  expect(offsets).toEqual([0, 0, 0]);
+
+  await page.getByRole('button', { name: '加载更多对话' }).click();
+  await expect(error).toContainText('下一页读取失败');
+  await expect(rows).toHaveCount(100);
+  await error.getByRole('button', { name: '重试', exact: true }).click();
+  await expect(rows).toHaveCount(101);
+  await expect(rows.first()).toContainText('已更新的历史对话');
+  await expect(rows.last()).toContainText('历史对话 100');
+  expect(offsets).toEqual([0, 0, 0, 100, 100]);
+});
+
 test('folder creation can be retried without losing the path and watcher setting', async ({
   page,
 }) => {

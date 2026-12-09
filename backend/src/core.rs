@@ -262,7 +262,7 @@ impl Engine {
     pub fn open(data_dir: &Path) -> Result<Self> {
         fs::create_dir_all(data_dir)?;
         let data_dir = fs::canonicalize(data_dir)?;
-        let db = Connection::open(data_dir.join("document-indexer.sqlite"))?;
+        let mut db = Connection::open(data_dir.join("document-indexer.sqlite"))?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -299,10 +299,17 @@ impl Engine {
         if !has_visual_source {
             db.execute("ALTER TABLE chunks ADD COLUMN visual_source TEXT", [])?;
         }
-        db.execute(
+        let recovery = db.transaction()?;
+        recovery.execute(
             "UPDATE roots SET status='pending',error=NULL WHERE status='indexing'",
             [],
         )?;
+        recovery.execute(
+            "UPDATE jobs SET data=json_set(data,'$.status','failed','$.finished_at',?1,'$.errors[#]',?2)
+             WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.status') END='running'",
+            params![now(), "服务已重启，索引任务已中断"],
+        )?;
+        recovery.commit()?;
         let generation: String =
             db.query_row("SELECT value FROM meta WHERE key='generation'", [], |r| {
                 r.get(0)
@@ -2460,6 +2467,67 @@ mod tests {
         assert_eq!(engine.scan(&root.id, &AppConfig::default())?.removed, 1);
         assert_eq!(engine.status()?.chunks, 0);
         assert!(engine.keyword_search(&request("语义查询"), 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restarting_marks_interrupted_index_jobs_as_failed() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("document.txt"), "Indexed content")?;
+        let root_id;
+        let completed_id;
+        {
+            let engine = Engine::open(data.path())?;
+            let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+            root_id = root.id;
+            let completed = engine.scan(&root_id, &AppConfig::default())?;
+            assert_eq!(completed.status, "completed");
+            completed_id = completed.id;
+            let interrupted = IndexJob {
+                id: "interrupted".into(),
+                root_id: root_id.clone(),
+                status: "running".into(),
+                started_at: now(),
+                scanned: 17,
+                indexed: 3,
+                skipped: 14,
+                errors: vec!["已有错误".into()],
+                ..Default::default()
+            };
+            engine.save_job(&interrupted)?;
+            lock(&engine.db)?.execute(
+                "UPDATE roots SET status='indexing' WHERE id=?1",
+                [&root_id],
+            )?;
+        }
+
+        let engine = Engine::open(data.path())?;
+        assert_eq!(engine.list_roots()?[0].status, "pending");
+        assert!(!engine.status()?.indexing);
+        let jobs = engine.list_jobs()?;
+        let interrupted = jobs.iter().find(|job| job.id == "interrupted").unwrap();
+        assert_eq!(interrupted.status, "failed");
+        assert_eq!(
+            (interrupted.scanned, interrupted.indexed, interrupted.skipped),
+            (17, 3, 14)
+        );
+        assert_eq!(
+            interrupted.errors,
+            ["已有错误", "服务已重启，索引任务已中断"]
+        );
+        let finished = interrupted.finished_at.clone().unwrap();
+        let completed = jobs.iter().find(|job| job.id == completed_id).unwrap();
+        assert_eq!(completed.status, "completed");
+        assert!(completed.errors.is_empty());
+        assert_eq!(completed.indexed, 1);
+        drop(engine);
+
+        let engine = Engine::open(data.path())?;
+        let jobs = engine.list_jobs()?;
+        let interrupted = jobs.iter().find(|job| job.id == "interrupted").unwrap();
+        assert_eq!(interrupted.finished_at.as_deref(), Some(finished.as_str()));
+        assert_eq!(interrupted.errors.len(), 2);
         Ok(())
     }
 
