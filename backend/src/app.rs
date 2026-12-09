@@ -525,7 +525,7 @@ async fn put_config(
         || crate::vision::settings_changed(&previous, &state.config.get())
     {
         let engine = state.engine.clone();
-        for root in blocking(move || engine.list_roots()).await? {
+        for root in blocking(move || engine.list_root_registrations()).await? {
             state.monitor.request_scan(&root.id)?;
         }
     }

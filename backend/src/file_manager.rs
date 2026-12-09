@@ -302,7 +302,7 @@ fn protect_registered_roots(engine: &Engine, path: &FsPath) -> Result<()> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Ok(());
     }
-    for root in engine.list_roots()? {
+    for root in engine.list_root_registrations()? {
         let stored = PathBuf::from(root.path);
         let canonical = fs::canonicalize(&stored).unwrap_or(stored);
         ensure!(
@@ -975,7 +975,7 @@ pub(crate) async fn properties(
 
 fn update_indexes(state: &AppState, report: &mut Report) -> Result<()> {
     let config = state.config.get();
-    for root in state.engine.list_roots()? {
+    for root in state.engine.list_root_registrations()? {
         let stored = PathBuf::from(&root.path);
         let paths: Vec<_> = report
             .changed

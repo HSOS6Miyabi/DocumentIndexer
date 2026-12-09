@@ -1,6 +1,6 @@
 use crate::{
-    core::Engine,
-    types::{AppConfig, SourceRoot},
+    core::{Engine, RootRegistration},
+    types::AppConfig,
 };
 use anyhow::{Result, anyhow};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -150,7 +150,7 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
                     watches.next_refresh = now;
                 }
                 if now >= watches.next_refresh {
-                    match engine.list_roots() {
+                    match engine.list_root_registrations() {
                         Ok(current) => roots = current,
                         Err(error) => {
                             engine.set_error(Some(format!("无法读取索引目录: {error:#}")))
@@ -279,7 +279,7 @@ pub fn spawn_monitor(engine: Arc<Engine>, config: Arc<RwLock<AppConfig>>) -> Res
 
 fn enqueue_periodic(
     pending: &mut HashMap<String, Pending>,
-    roots: &[SourceRoot],
+    roots: &[RootRegistration],
     settings: &AppConfig,
     last_full: &HashMap<String, Instant>,
     now: Instant,
@@ -306,7 +306,7 @@ fn handle_command(
     command: Command,
     engine: &Engine,
     settings: &AppConfig,
-    roots: &[SourceRoot],
+    roots: &[RootRegistration],
     pending: &mut HashMap<String, Pending>,
     watches: &mut WatchState,
 ) {
@@ -447,15 +447,10 @@ mod tests {
     fn polling_waits_after_completion_for_each_root() {
         let roots: Vec<_> = ["large", "small"]
             .into_iter()
-            .map(|id| SourceRoot {
+            .map(|id| RootRegistration {
                 id: id.into(),
-                name: id.into(),
                 path: id.into(),
                 watch: true,
-                status: "ready".into(),
-                last_scan: None,
-                file_count: 0,
-                error: None,
             })
             .collect();
         let mut settings = AppConfig::default();

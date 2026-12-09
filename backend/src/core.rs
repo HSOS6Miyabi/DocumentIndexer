@@ -144,6 +144,12 @@ pub(crate) struct EmbeddingBatch {
     pub(crate) rows: Vec<(String, String)>,
 }
 
+pub(crate) struct RootRegistration {
+    pub(crate) id: String,
+    pub(crate) path: String,
+    pub(crate) watch: bool,
+}
+
 pub struct Engine {
     data_dir: PathBuf,
     db: Mutex<Connection>,
@@ -235,6 +241,21 @@ impl Engine {
 
     pub(crate) fn ocr_capabilities(&self) -> crate::ocr::Capabilities {
         crate::ocr::OcrRuntime::discover().capabilities(&self.data_dir, &self.shutdown)
+    }
+
+    pub(crate) fn list_root_registrations(&self) -> Result<Vec<RootRegistration>> {
+        let db = lock(&self.db)?;
+        let mut stmt = db.prepare("SELECT id,path,watch FROM roots ORDER BY id")?;
+        let registrations = stmt
+            .query_map([], |row| {
+                Ok(RootRegistration {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    watch: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(registrations)
     }
 
     pub fn list_roots(&self) -> Result<Vec<SourceRoot>> {
@@ -737,7 +758,7 @@ impl Engine {
     ) -> Result<IndexJob> {
         let _mutation = lock(&self.mutation)?;
         let root = self
-            .list_roots()?
+            .list_root_registrations()?
             .into_iter()
             .find(|r| r.id == root_id)
             .ok_or_else(|| anyhow!("索引目录不存在"))?;
@@ -791,7 +812,7 @@ impl Engine {
 
     fn scan_inner(
         &self,
-        root: &SourceRoot,
+        root: &RootRegistration,
         config: &AppConfig,
         job: &mut IndexJob,
         paths: Option<&[PathBuf]>,
@@ -1972,6 +1993,27 @@ mod tests {
             query: query.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn root_registrations_do_not_depend_on_document_counts() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+        fs::write(folder.path().join("document.txt"), "Indexed document")?;
+        engine.scan(&root.id, &AppConfig::default())?;
+        let registrations = engine.list_root_registrations()?;
+        assert_eq!(registrations.len(), 1);
+        assert_eq!(registrations[0].id, root.id);
+        assert_eq!(registrations[0].path, root.path);
+        assert!(registrations[0].watch);
+        assert_eq!(engine.list_roots()?[0].file_count, 1);
+        engine.set_root_watch(&root.id, false)?;
+        assert!(!engine.list_root_registrations()?[0].watch);
+        engine.remove_root(&root.id)?;
+        assert!(engine.list_root_registrations()?.is_empty());
+        Ok(())
     }
 
     #[test]

@@ -1099,6 +1099,124 @@ test('folder creation can be retried without losing the path and watcher setting
   });
 });
 
+test('adding a library locks its form until the server replies', async ({ page }) => {
+  const state = await setup(page, false);
+  let release!: () => void;
+  let attempts = 0;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/roots', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    attempts++;
+    await pending;
+    return route.fallback();
+  });
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '添加文件夹', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '添加资料文件夹' });
+  await dialog.getByRole('textbox', { name: '文件夹路径' }).fill('/documents/research');
+  await dialog.getByRole('textbox', { name: '资料库名称' }).fill('待保存的资料库');
+  await dialog.getByRole('button', { name: '添加并建立索引' }).click();
+  await expect.poll(() => attempts).toBe(1);
+  await expect(dialog.getByRole('textbox', { name: '文件夹路径' })).toBeDisabled();
+  await expect(dialog.getByRole('textbox', { name: '资料库名称' })).toBeDisabled();
+  await expect(dialog.getByRole('button', { name: '浏览服务器目录' })).toBeDisabled();
+  await expect(dialog.getByRole('switch', { name: '自动监听文件变更' })).toBeDisabled();
+  await dialog.locator('form').dispatchEvent('submit');
+  release();
+  await expect(page.getByRole('heading', { name: /待保存的资料库/ })).toBeVisible();
+  expect(attempts).toBe(1);
+  expect(state.created).toHaveLength(1);
+});
+
+test('a failed library removal shows the server error and supports retry', async ({ page }) => {
+  await setup(page);
+  let attempts = 0;
+  await page.route('**/api/roots/root1', (route) => {
+    if (route.request().method() !== 'DELETE' || attempts++ > 0) return route.fallback();
+    return route.fulfill({ status: 503, json: { error: '资料库暂时无法移除' } });
+  });
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '移除 研究资料' }).click();
+  const dialog = page.getByRole('dialog', { name: '移除这个资料库？' });
+  await dialog.getByRole('button', { name: '移除资料库', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toHaveText('资料库暂时无法移除');
+  await expect(dialog.getByRole('button', { name: '移除资料库', exact: true })).toBeEnabled();
+  await dialog.getByRole('button', { name: '移除资料库', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '从一个文件夹开始' })).toBeVisible();
+  expect(attempts).toBe(2);
+});
+
+test('saving a model prevents edits and duplicate submissions during the request', async ({ page }) => {
+  const state = await setup(page);
+  let release!: () => void;
+  let attempts = 0;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/config', async (route) => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    attempts++;
+    await pending;
+    return route.fallback();
+  });
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试对话模型' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('spinbutton', { name: '请求超时' }).fill('1');
+  await dialog.getByRole('textbox', { name: '模型标识' }).fill('updated-model');
+  await dialog.getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect.poll(() => attempts).toBe(1);
+  await expect(dialog.getByRole('textbox', { name: '模型标识' })).toBeDisabled();
+  await expect(dialog.getByLabel('接口协议')).toBeDisabled();
+  await dialog.locator('form').dispatchEvent('submit');
+  release();
+  await expect(dialog).toHaveCount(0);
+  expect(attempts).toBe(1);
+  expect(state.config().models.find((model) => model.id === 'llm1')?.model).toBe('updated-model');
+  expect(state.config().models.find((model) => model.id === 'llm1')?.timeout_secs).toBe(1);
+});
+
+test('search results are cleared after changing the configured model without changing its id', async ({ page }) => {
+  await setup(page);
+  await navigate(page, '搜索文件');
+  await page.getByRole('button', { name: '向量检索', exact: true }).click();
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('项目计划');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(page.getByRole('heading', { name: hit.title, exact: true })).toBeVisible();
+  await navigate(page, '模型与设置');
+  await page.getByRole('button', { name: '编辑模型 测试嵌入模型' }).click();
+  await page.getByRole('dialog').getByRole('textbox', { name: '模型标识' }).fill('different-embedding-model');
+  await page.getByRole('dialog').getByRole('button', { name: '保存模型', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await navigate(page, '搜索文件');
+  await expect(page.getByRole('heading', { name: hit.title, exact: true })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: '搜索内容' })).toHaveValue('项目计划');
+});
+
+test('removing a selected library cancels an in-flight search', async ({ page }) => {
+  await setup(page);
+  let release!: () => void;
+  let requested = false;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/search', async (route) => {
+    requested = true;
+    await pending;
+    await route.fulfill({ json: { results: [hit], mode: 'keyword', took_ms: 10, warnings: [] } }).catch(() => {});
+  });
+  await navigate(page, '搜索文件');
+  await page.getByLabel('资料库筛选').selectOption('root1');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('项目计划');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect.poll(() => requested).toBe(true);
+  await navigate(page, '资料库');
+  await page.getByRole('button', { name: '移除 研究资料' }).click();
+  await page.getByRole('button', { name: '移除资料库', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '从一个文件夹开始' })).toBeVisible();
+  release();
+  await navigate(page, '搜索文件');
+  await expect(page.getByLabel('资料库筛选').locator('option:checked')).toHaveText('已移除的资料库');
+  await expect(page.getByRole('heading', { name: hit.title, exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '搜索', exact: true })).toBeEnabled();
+});
+
 test('a deleted search scope is visible and must be replaced before submitting', async ({
   page,
 }) => {

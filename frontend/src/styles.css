@@ -2904,6 +2904,11 @@ select {
   overflow: auto;
   min-height: 0;
 }
+fieldset.modal-body {
+  border: 0;
+  margin: 0;
+  min-inline-size: 0;
+}
 .modal-body > .field:last-child {
   margin: 0;
 }

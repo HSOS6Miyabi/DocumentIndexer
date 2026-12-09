@@ -83,7 +83,13 @@ export default function SearchView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const controller = useRef<AbortController | null>(null);
-  const removedRoot = !!rootId && !roots.some((root) => root.id === rootId);
+  const scopeRoot = directory?.root_id || rootId;
+  const removedRoot = !!scopeRoot && !roots.some((root) => root.id === scopeRoot);
+  const scopeKey = JSON.stringify(
+    scopeRoot ? (removedRoot ? [] : [scopeRoot]) : roots.map((root) => root.id).sort(),
+  );
+  const embeddingKey = JSON.stringify(config.models.find((model) => model.id === config.rag.embedding_model_id));
+  const rerankerKey = JSON.stringify(config.models.find((model) => model.id === config.rag.reranker_model_id));
   useEffect(() => () => controller.current?.abort(), []);
   useEffect(() => {
     if (directory) setRootId(directory.root_id);
@@ -97,7 +103,7 @@ export default function SearchView({
     setBusy(false);
     setResult(null);
     setError('');
-  }, [mode, rootId, extensions, topK, rerank, config.rag.embedding_model_id, config.rag.reranker_model_id, config.rag.vector_weight, config.rag.rrf_k, config.rag.candidate_k]);
+  }, [mode, rootId, scopeKey, extensions, topK, rerank, embeddingKey, rerankerKey, config.rag.embedding_model_id, config.rag.reranker_model_id, config.rag.vector_weight, config.rag.rrf_k, config.rag.candidate_k]);
   useEffect(() => {
     if (!config.rag.embedding_model_id) {
       setMode((current) => requiresEmbedding(current, config.rag.vector_weight) ? 'keyword' : current);
