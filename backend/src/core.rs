@@ -2508,14 +2508,12 @@ mod tests {
         let jobs = engine.list_jobs()?;
         let interrupted = jobs.iter().find(|job| job.id == "interrupted").unwrap();
         assert_eq!(interrupted.status, "failed");
-        assert_eq!(
-            (interrupted.scanned, interrupted.indexed, interrupted.skipped),
-            (17, 3, 14)
-        );
-        assert_eq!(
-            interrupted.errors,
-            ["已有错误", "服务已重启，索引任务已中断"]
-        );
+        assert_eq!(interrupted.scanned, 17);
+        assert_eq!(interrupted.indexed, 3);
+        assert_eq!(interrupted.skipped, 14);
+        assert_eq!(interrupted.errors.len(), 2);
+        assert_eq!(interrupted.errors[0], "已有错误");
+        assert_eq!(interrupted.errors[1], "服务已重启，索引任务已中断");
         let finished = interrupted.finished_at.clone().unwrap();
         let completed = jobs.iter().find(|job| job.id == completed_id).unwrap();
         assert_eq!(completed.status, "completed");
