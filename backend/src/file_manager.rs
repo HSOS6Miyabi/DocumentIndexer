@@ -811,7 +811,8 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                         name: entry.name,
                     },
                 )?;
-                if !result.changed.is_empty() && result.items.iter().all(|item| item.error.is_none())
+                if !result.changed.is_empty()
+                    && result.items.iter().all(|item| item.error.is_none())
                 {
                     moved_sources.insert(source);
                 }
