@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use calamine::Reader;
-use quick_xml::{Reader as XmlReader, events::Event};
+use quick_xml::{
+    Reader as XmlReader,
+    events::{BytesStart, Event},
+};
 use std::{
     io::{Cursor, Read},
     path::Path,
@@ -176,33 +179,169 @@ fn extract_office(bytes: &[u8], extension: &str) -> Result<String> {
     Ok(text)
 }
 
+fn archive_text(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    total: &mut u64,
+) -> Result<String> {
+    let file = archive.by_name(name)?;
+    let remaining = (MAX_EXTRACTED_BYTES as u64).saturating_sub(*total);
+    ensure!(
+        file.size() <= remaining,
+        "文档解压后的文本数据超过 32 MiB 限制"
+    );
+    let mut bytes = Vec::new();
+    file.take(remaining + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= remaining,
+        "文档解压后的文本数据超过 32 MiB 限制"
+    );
+    *total += bytes.len() as u64;
+    let text = decode_text(&bytes)?;
+    ensure_size(&text)?;
+    Ok(text)
+}
+
+fn xml_attribute(
+    node: &BytesStart<'_>,
+    reader: &XmlReader<&[u8]>,
+    name: &[u8],
+) -> Result<Option<String>> {
+    for attribute in node.attributes() {
+        let attribute = attribute?;
+        if attribute.key.as_ref() == name {
+            return Ok(Some(
+                attribute
+                    .decode_and_unescape_value(reader.decoder())?
+                    .into_owned(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+fn epub_chapter_path(package: &str, href: &str) -> Result<String> {
+    let href = href.split(['?', '#']).next().unwrap_or("");
+    let mut decoded = Vec::new();
+    let mut bytes = href.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes
+                .next()
+                .and_then(|byte| (byte as char).to_digit(16))
+                .context("EPUB 资源路径编码无效")?;
+            let low = bytes
+                .next()
+                .and_then(|byte| (byte as char).to_digit(16))
+                .context("EPUB 资源路径编码无效")?;
+            decoded.push((high * 16 + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    let href = String::from_utf8(decoded).context("EPUB 资源路径编码无效")?;
+    ensure!(
+        !href.is_empty() && !href.starts_with('/') && !href.contains(['\\', '\0', ':']),
+        "EPUB 章节路径无效"
+    );
+    let mut parts: Vec<&str> = package.split('/').collect();
+    parts.pop();
+    for part in href.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                ensure!(parts.pop().is_some(), "EPUB 章节路径无效");
+            }
+            part => parts.push(part),
+        }
+    }
+    ensure!(!parts.is_empty(), "EPUB 章节路径无效");
+    Ok(parts.join("/"))
+}
+
+fn epub_chapters(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    total: &mut u64,
+) -> Result<Option<Vec<String>>> {
+    if !archive.file_names().any(|name| name == "META-INF/container.xml") {
+        return Ok(None);
+    }
+    let container = archive_text(archive, "META-INF/container.xml", total)?;
+    let mut reader = XmlReader::from_str(&container);
+    let package = loop {
+        match reader.read_event()? {
+            Event::Start(node) | Event::Empty(node) if node.local_name().as_ref() == b"rootfile" => {
+                if let Some(path) = xml_attribute(&node, &reader, b"full-path")? {
+                    break path;
+                }
+            }
+            Event::Eof => bail!("EPUB 缺少 OPF 文件路径"),
+            _ => {}
+        }
+    };
+    let opf = archive_text(archive, &package, total)?;
+    let mut reader = XmlReader::from_str(&opf);
+    let mut manifest = std::collections::HashMap::new();
+    let mut spine = Vec::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(node) | Event::Empty(node) => match node.local_name().as_ref() {
+                b"item" => {
+                    let id = xml_attribute(&node, &reader, b"id")?.context("EPUB 资源缺少 ID")?;
+                    let href = xml_attribute(&node, &reader, b"href")?
+                        .context("EPUB 资源缺少路径")?;
+                    let media = xml_attribute(&node, &reader, b"media-type")?.unwrap_or_default();
+                    let text = matches!(media.as_str(), "application/xhtml+xml" | "text/html");
+                    manifest.insert(id, (href, text));
+                }
+                b"itemref" => {
+                    let id = xml_attribute(&node, &reader, b"idref")?
+                        .context("EPUB 阅读顺序缺少资源 ID")?;
+                    spine.push(id);
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let mut chapters = Vec::new();
+    for id in spine {
+        let (href, text) = manifest.get(&id).context("EPUB 阅读顺序引用的资源不存在")?;
+        if *text {
+            chapters.push(epub_chapter_path(&package, href)?);
+        }
+    }
+    Ok(Some(chapters))
+}
+
 fn extract_archive(bytes: &[u8], kind: &str) -> Result<String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("无法读取文档容器")?;
-    let mut names: Vec<String> = archive
-        .file_names()
-        .filter(|name| match kind {
-            "odt" | "odp" => *name == "content.xml",
-            "epub" => name.ends_with(".html") || name.ends_with(".xhtml") || name.ends_with(".htm"),
-            _ => false,
-        })
-        .map(str::to_owned)
-        .collect();
-    names.sort_by_key(|name| {
-        let digits: String = name.chars().filter(char::is_ascii_digit).collect();
-        (digits.parse::<u32>().unwrap_or(0), name.clone())
-    });
     let mut total = 0u64;
+    let chapters = if kind == "epub" {
+        epub_chapters(&mut archive, &mut total)?
+    } else {
+        None
+    };
+    let names = chapters.unwrap_or_else(|| {
+        let mut names: Vec<String> = archive
+            .file_names()
+            .filter(|name| match kind {
+                "odt" | "odp" => *name == "content.xml",
+                "epub" => name.ends_with(".html") || name.ends_with(".xhtml") || name.ends_with(".htm"),
+                _ => false,
+            })
+            .map(str::to_owned)
+            .collect();
+        names.sort_by_key(|name| {
+            let digits: String = name.chars().filter(char::is_ascii_digit).collect();
+            (digits.parse::<u32>().unwrap_or(0), name.clone())
+        });
+        names
+    });
     let mut text = String::new();
     for name in names {
-        let file = archive.by_name(&name)?;
-        total = total.saturating_add(file.size());
-        if total > MAX_EXTRACTED_BYTES as u64 {
-            bail!("文档解压后的文本数据超过 32 MiB 限制");
-        }
-        let mut xml = String::new();
-        file.take(MAX_EXTRACTED_BYTES as u64 + 1)
-            .read_to_string(&mut xml)?;
-        ensure_size(&xml)?;
+        let xml = archive_text(&mut archive, &name, &mut total)?;
         text.push_str(&if kind == "epub" {
             html_text(&xml)
         } else {
@@ -622,6 +761,38 @@ mod tests {
         let encoded = encoding_rs::GBK.encode("中文编码").0.into_owned();
         assert_eq!(decode_text(&encoded).unwrap(), "中文编码");
         assert!(decode_text(&[0, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn epub_extraction_follows_spine_and_resolves_encoded_relative_paths() -> Result<()> {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, content) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="OPS/package.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "OPS/package.opf",
+                r#"<package><manifest>
+                <item id="second" href="text/001.xhtml" media-type="application/xhtml+xml"/>
+                <item id="first" href="../chapters/Opening%20chapter.xhtml" media-type="application/xhtml+xml"/>
+                <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml"/>
+                </manifest><spine><itemref idref="first"/><itemref idref="second"/></spine></package>"#,
+            ),
+            ("OPS/text/001.xhtml", "<p>第二章</p>"),
+            ("chapters/Opening chapter.xhtml", "<p>第一章</p>"),
+            ("OPS/nav.xhtml", "<p>目录内容</p>"),
+        ] {
+            archive.start_file(name, options)?;
+            archive.write_all(content.as_bytes())?;
+        }
+        let bytes = archive.finish()?.into_inner();
+        let text = extract(Path::new("book.epub"), &bytes)?;
+        assert!(text.find("第一章").unwrap() < text.find("第二章").unwrap());
+        assert!(!text.contains("目录内容"));
+        Ok(())
     }
 
     #[test]

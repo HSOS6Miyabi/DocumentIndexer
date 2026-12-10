@@ -1161,7 +1161,9 @@ impl Engine {
             }
             let chunk_spec = if use_ocr {
                 crate::ocr::OcrRuntime::chunk_spec(&base_chunk_spec, &config.indexing.ocr)
-            } else if matches!(extension.as_str(), "html" | "htm" | "xhtml" | "epub") {
+            } else if extension == "epub" {
+                format!("{base_chunk_spec}:epub-v3")
+            } else if matches!(extension.as_str(), "html" | "htm" | "xhtml") {
                 format!("{base_chunk_spec}:html-v2")
             } else {
                 base_chunk_spec.clone()
