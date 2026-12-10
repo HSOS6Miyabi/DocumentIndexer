@@ -709,7 +709,7 @@ async fn document(
             engine.get_document_page_checked(&id, offset, limit, request.revision.as_deref())
         })
         .await?
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "文件不存在或已移出索引".into()))?,
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "文件不存在或已移出索引".into()))?,
     ))
 }
 #[derive(Deserialize)]

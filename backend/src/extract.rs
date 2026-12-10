@@ -263,14 +263,19 @@ fn epub_chapters(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     total: &mut u64,
 ) -> Result<Option<Vec<String>>> {
-    if !archive.file_names().any(|name| name == "META-INF/container.xml") {
+    if !archive
+        .file_names()
+        .any(|name| name == "META-INF/container.xml")
+    {
         return Ok(None);
     }
     let container = archive_text(archive, "META-INF/container.xml", total)?;
     let mut reader = XmlReader::from_str(&container);
     let package = loop {
         match reader.read_event()? {
-            Event::Start(node) | Event::Empty(node) if node.local_name().as_ref() == b"rootfile" => {
+            Event::Start(node) | Event::Empty(node)
+                if node.local_name().as_ref() == b"rootfile" =>
+            {
                 if let Some(path) = xml_attribute(&node, &reader, b"full-path")? {
                     break path;
                 }
@@ -288,8 +293,8 @@ fn epub_chapters(
             Event::Start(node) | Event::Empty(node) => match node.local_name().as_ref() {
                 b"item" => {
                     let id = xml_attribute(&node, &reader, b"id")?.context("EPUB 资源缺少 ID")?;
-                    let href = xml_attribute(&node, &reader, b"href")?
-                        .context("EPUB 资源缺少路径")?;
+                    let href =
+                        xml_attribute(&node, &reader, b"href")?.context("EPUB 资源缺少路径")?;
                     let media = xml_attribute(&node, &reader, b"media-type")?.unwrap_or_default();
                     let text = matches!(media.as_str(), "application/xhtml+xml" | "text/html");
                     manifest.insert(id, (href, text));
@@ -328,7 +333,9 @@ fn extract_archive(bytes: &[u8], kind: &str) -> Result<String> {
             .file_names()
             .filter(|name| match kind {
                 "odt" | "odp" => *name == "content.xml",
-                "epub" => name.ends_with(".html") || name.ends_with(".xhtml") || name.ends_with(".htm"),
+                "epub" => {
+                    name.ends_with(".html") || name.ends_with(".xhtml") || name.ends_with(".htm")
+                }
                 _ => false,
             })
             .map(str::to_owned)
