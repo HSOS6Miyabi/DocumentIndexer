@@ -258,6 +258,44 @@ test('transfer destinations preserve directory snapshots, canonical paths and lo
   });
 });
 
+test('transfer destination pagination retries the failed page without discarding loaded directories', async ({ page }) => {
+  await setup(page);
+  const offsets: number[] = [];
+  let failed = false;
+  await page.route('**/api/roots/other/entries?**', (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get('offset') || 0);
+    offsets.push(offset);
+    if (offset && query.get('snapshot_id') !== 'destination-snapshot') {
+      return route.fulfill({ status: 400, json: { error: '目录快照无效' } });
+    }
+    if (offset === 400 && !failed) {
+      failed = true;
+      return route.fulfill({ status: 503, json: { error: '暂时无法读取目录' } });
+    }
+    return route.fulfill({ json: {
+      root_id: other.id, path: '', parent: null,
+      entries: [entry('folder-' + offset, 'directory')],
+      total: 401, offset, next_offset: offset < 400 ? offset + 200 : null,
+      snapshot_id: 'destination-snapshot',
+    } });
+  });
+  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
+  await page.getByRole('button', { name: '移动到…', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '移动到目录' });
+  await dialog.getByRole('combobox', { name: '目标资料库' }).selectOption(other.id);
+  await expect(dialog.getByRole('button', { name: 'folder-0', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: '加载更多目标目录' }).click();
+  await expect(dialog.getByRole('button', { name: 'folder-200', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: '加载更多目标目录' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('暂时无法读取目录');
+  await dialog.getByRole('button', { name: '重试加载目标目录' }).click();
+  await expect(dialog.getByRole('button', { name: 'folder-400', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'folder-0', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'folder-200', exact: true })).toBeVisible();
+  expect(offsets).toEqual([0, 200, 400, 400]);
+});
+
 test('internal dragging moves multiple selected files into the highlighted folder', async ({ page }, info) => {
   const state = await setup(page);
   await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();

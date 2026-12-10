@@ -735,11 +735,11 @@ export default function FileManager(props: Props) {
                   <p className="destination-path">{roots.find((item) => item.id === destinationRoot)?.name} / {destinationPath}</p>
                   <Button type="button" variant="secondary" disabled={busy || !destinationPath} onClick={() => setDestinationPath(destinationPath.split('/').slice(0, -1).join('/'))}>上一级</Button>
                   {destinationBusy && <p role="status">正在读取目标目录…</p>}
-                  {destinationError && <div className="error-card"><p role="alert">{destinationError}</p><Button type="button" variant="secondary" disabled={busy || destinationBusy} onClick={() => void loadDestination()}>重新读取目标目录</Button></div>}
+                  {destinationError && <div className="error-card"><p role="alert">{destinationError}</p><Button type="button" variant="secondary" disabled={busy || destinationBusy} onClick={() => void loadDestination(currentDestination?.next_offset ?? 0)}>{currentDestination?.next_offset != null ? '重试加载目标目录' : '重新读取目标目录'}</Button></div>}
                   <div className="file-destination-list">
                     {currentDestination?.entries.filter((entry) => entry.kind === 'directory').map((entry) => <Button type="button" key={entry.path} variant="ghost" disabled={busy} onClick={() => setDestinationPath(entry.path)}><FolderOpen size={16} /><span>{entry.name}</span></Button>)}
                   </div>
-                  {currentDestination?.next_offset != null && <Button type="button" variant="secondary" busy={destinationBusy} disabled={busy} onClick={() => void loadDestination(currentDestination.next_offset!)}>加载更多目标目录</Button>}
+                  {!destinationError && currentDestination?.next_offset != null && <Button type="button" variant="secondary" busy={destinationBusy} disabled={busy} onClick={() => void loadDestination(currentDestination.next_offset!)}>加载更多目标目录</Button>}
                   <p className="field-hint">同名目标会保留原有文件，并报告冲突。</p>
                 </div>
               )}

@@ -195,8 +195,15 @@ impl std::error::Error for DirectorySnapshotExpired {}
 struct DirectorySnapshot {
     listing: DirectoryListing,
     root_path: PathBuf,
+    access: Arc<AtomicBool>,
     bytes: usize,
     last_used: Instant,
+}
+
+impl DirectorySnapshot {
+    fn valid(&self) -> bool {
+        self.access.load(Ordering::Acquire) && self.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL
+    }
 }
 
 fn directory_page(
@@ -444,6 +451,7 @@ impl Engine {
         if let Some(access) = lock(&self.root_access)?.remove(id) {
             access.store(false, Ordering::Release);
         }
+        lock(&self.directory_snapshots)?.retain(|_, snapshot| snapshot.listing.root_id != id);
         lock(&self.vectors)?.clear();
         let mut text = lock(&self.text)?;
         for id in ids {
@@ -542,7 +550,7 @@ impl Engine {
 
     pub(crate) fn prune_directory_snapshots(&self) {
         if let Ok(mut snapshots) = self.directory_snapshots.lock() {
-            snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+            snapshots.retain(|_, snapshot| snapshot.valid());
         }
     }
 
@@ -559,16 +567,23 @@ impl Engine {
             "目录分页长度应在 1 至 1000 之间"
         );
         let relative = normalize_directory_path(relative)?;
-        let root_path = self.registered_root_path(root_id)?;
+        let (root_path, access) = self.with_file_read(|| {
+            Ok((
+                self.registered_root_path(root_id)?,
+                self.root_access_token(root_id)?,
+            ))
+        })?;
         if let Some(id) = snapshot_id {
             let mut snapshots = lock(&self.directory_snapshots)?;
-            snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+            snapshots.retain(|_, snapshot| snapshot.valid());
             let snapshot = snapshots
                 .get_mut(id)
                 .filter(|snapshot| {
                     snapshot.listing.root_id == root_id
                         && snapshot.listing.path == relative
                         && snapshot.root_path == root_path
+                        && Arc::ptr_eq(&snapshot.access, &access)
+                        && access.load(Ordering::Acquire)
                 })
                 .ok_or(DirectorySnapshotExpired)?;
             snapshot.last_used = Instant::now();
@@ -581,13 +596,16 @@ impl Engine {
         }
 
         let listing = self.collect_directory_listing(root_id, &relative)?;
+        if !access.load(Ordering::Acquire) {
+            return Err(DirectorySnapshotExpired.into());
+        }
         let mut page = directory_page(&listing, offset, limit, None);
         if offset == 0 && page.next_offset.is_some() {
             let bytes = directory_snapshot_bytes(&listing);
             if bytes <= DIRECTORY_SNAPSHOT_BYTES {
                 let mut snapshots = lock(&self.directory_snapshots)?;
                 snapshots
-                    .retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+                    .retain(|_, snapshot| snapshot.valid());
                 let mut used: usize = snapshots.values().map(|snapshot| snapshot.bytes).sum();
                 while snapshots.len() >= DIRECTORY_SNAPSHOT_LIMIT
                     || used.saturating_add(bytes) > DIRECTORY_SNAPSHOT_BYTES
@@ -609,6 +627,7 @@ impl Engine {
                     DirectorySnapshot {
                         listing,
                         root_path,
+                        access,
                         bytes,
                         last_used: Instant::now(),
                     },
@@ -1101,6 +1120,8 @@ impl Engine {
             }
             let chunk_spec = if use_ocr {
                 crate::ocr::OcrRuntime::chunk_spec(&base_chunk_spec, &config.indexing.ocr)
+            } else if matches!(extension.as_str(), "html" | "htm" | "xhtml" | "epub") {
+                format!("{base_chunk_spec}:html-v2")
             } else {
                 base_chunk_spec.clone()
             };
@@ -2099,7 +2120,9 @@ fn excluded(entry: &DirEntry, root: &Path, exclusions: &GlobSet) -> bool {
     crate::file_manager::internal_name(entry.file_name())
         || exclusions.is_match(entry.file_name())
         || entry.path().strip_prefix(root).is_ok_and(|p| {
-            exclusions.is_match(p)
+            p.ancestors()
+                .take_while(|ancestor| !ancestor.as_os_str().is_empty())
+                .any(|ancestor| exclusions.is_match(ancestor))
                 || p.components().any(|part| {
                     crate::file_manager::internal_name(part.as_os_str())
                         || exclusions.is_match(Path::new(part.as_os_str()))
@@ -2227,6 +2250,33 @@ mod tests {
                 .unwrap_err()
                 .is::<DirectorySnapshotExpired>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn directory_snapshots_belong_to_a_single_root_registration() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("a.bin"), b"first")?;
+        fs::write(folder.path().join("b.bin"), b"second")?;
+        let engine = Engine::open(data.path())?;
+        let path = folder.path().to_str().unwrap();
+        let root = engine.add_root(path, None, false)?;
+        let first = engine.list_directory(&root.id, "", 0, 1)?;
+        let snapshot = first.snapshot_id.unwrap();
+        engine.remove_root(&root.id)?;
+        fs::remove_file(folder.path().join("b.bin"))?;
+        fs::write(folder.path().join("c.bin"), b"third")?;
+        let registered = engine.add_root(path, None, false)?;
+        assert_eq!(root.id, registered.id);
+        assert!(
+            engine
+                .list_directory_snapshot(&registered.id, "", 1, 1, Some(&snapshot))
+                .unwrap_err()
+                .is::<DirectorySnapshotExpired>()
+        );
+        let current = engine.list_directory(&registered.id, "", 1, 1)?;
+        assert_eq!(current.entries[0].name, "c.bin");
         Ok(())
     }
 
@@ -2772,6 +2822,39 @@ mod tests {
         assert_eq!(engine.status()?.documents, 1);
         engine.reconcile(&root.id, &AppConfig::default())?;
         assert_eq!(engine.keyword_search(&request("改变"), 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_scans_respect_excluded_relative_ancestors() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let excluded = folder.path().join("reports/archive/nested");
+        fs::create_dir_all(&excluded)?;
+        let document = excluded.join("hidden.txt");
+        let visible = folder.path().join("reports/visible.txt");
+        fs::write(&document, "ExcludedDocumentMarker")?;
+        fs::write(&visible, "VisibleDocumentMarker")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let mut config = AppConfig::default();
+        config.indexing.exclude_patterns = vec!["reports/archive".into()];
+        engine.scan(&root.id, &config)?;
+        assert_eq!(engine.status()?.documents, 1);
+        engine.scan_paths(&root.id, std::slice::from_ref(&document), &config)?;
+        engine.scan_paths(&root.id, std::slice::from_ref(&excluded), &config)?;
+        assert_eq!(engine.status()?.documents, 1);
+        assert!(
+            engine
+                .keyword_search(&request("ExcludedDocumentMarker"), 10)?
+                .is_empty()
+        );
+        assert_eq!(
+            engine
+                .keyword_search(&request("VisibleDocumentMarker"), 10)?
+                .len(),
+            1
+        );
         Ok(())
     }
 

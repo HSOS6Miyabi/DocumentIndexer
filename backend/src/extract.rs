@@ -330,6 +330,8 @@ fn html_text(html: &str) -> String {
                     break;
                 };
                 rest = &rest[at..];
+            } else if matches!(name, "/td" | "/th") {
+                out.push('\t');
             } else if matches!(
                 name,
                 "br" | "hr"
@@ -341,9 +343,14 @@ fn html_text(html: &str) -> String {
                     | "/h2"
                     | "/h3"
                     | "/h4"
+                    | "/h5"
+                    | "/h6"
                     | "/section"
                     | "/article"
             ) {
+                if name == "/tr" && out.ends_with('\t') {
+                    out.pop();
+                }
                 out.push('\n');
             }
         } else {
@@ -438,32 +445,42 @@ fn chunk_text_with_budget(
     overlap: usize,
     budget: &mut ChunkBudget,
 ) -> Result<Vec<String>> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+    if text.is_empty() {
         return Ok(Vec::new());
     }
     let size = size.clamp(32, 32_000);
     let overlap = overlap.min(size.saturating_sub(1));
     let mut chunks = Vec::new();
+    let mut offsets = Vec::with_capacity(size + 1);
     let mut start = 0;
-    while start < chars.len() {
-        let limit = (start + size).min(chars.len());
-        let mut end = limit;
-        if limit < chars.len() {
-            let lower = start + (size / 2).max(overlap + 1);
-            if lower < limit
-                && let Some(boundary) = (lower..limit)
-                    .rev()
-                    .find(|&i| matches!(chars[i], '\n' | '。' | '！' | '？' | '.' | '!' | '?'))
-            {
-                end = boundary + 1;
+    while start < text.len() {
+        offsets.clear();
+        offsets.extend(
+            text[start..]
+                .char_indices()
+                .take(size + 1)
+                .map(|(offset, _)| start + offset),
+        );
+        let has_more = offsets.len() > size;
+        let mut end_index = offsets.len().min(size);
+        let mut end = if has_more { offsets[size] } else { text.len() };
+        if has_more {
+            let lower = (size / 2).max(overlap + 1);
+            if let Some(boundary) = (lower..size).rev().find(|&index| {
+                matches!(
+                    text[offsets[index]..].chars().next(),
+                    Some('\n' | '。' | '！' | '？' | '.' | '!' | '?')
+                )
+            }) {
+                end_index = boundary + 1;
+                end = offsets[end_index];
             }
         }
         ensure!(
             budget.count < MAX_DOCUMENT_CHUNKS,
             "单份文档分段数量超过 100000，请增大分段长度或减少重叠长度"
         );
-        let chunk: String = chars[start..end].iter().collect();
+        let chunk = &text[start..end];
         ensure!(
             budget.bytes.saturating_add(chunk.len()) <= MAX_CHUNK_BYTES,
             "单份文档分段文本超过 128 MiB，请减少重叠长度"
@@ -474,10 +491,10 @@ fn chunk_text_with_budget(
         if !trimmed.is_empty() {
             chunks.push(trimmed.to_owned());
         }
-        if end == chars.len() {
+        if end == text.len() {
             break;
         }
-        start = end.saturating_sub(overlap).max(start + 1);
+        start = offsets[end_index.saturating_sub(overlap).max(1)];
     }
     Ok(chunks)
 }
@@ -494,6 +511,30 @@ mod tests {
         assert!(chunks.iter().all(|s| s.chars().count() <= 64));
         assert!(chunks.last().unwrap().ends_with("language。"));
         assert!(chunk_text("", 100, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunk_boundaries_preserve_unicode_and_overlap() -> Result<()> {
+        let text = format!(
+            "{}。{}🦀{}？{}",
+            "甲".repeat(23),
+            "乙".repeat(15),
+            "丙".repeat(10),
+            "丁".repeat(30)
+        );
+        let chunks = chunk_text(&text, 32, 4)?;
+        assert_eq!(chunks[0], format!("{}。", "甲".repeat(23)));
+        assert_eq!(
+            chunks[1],
+            format!("甲甲甲。{}🦀{}？", "乙".repeat(15), "丙".repeat(10))
+        );
+        assert_eq!(chunks[2], format!("丙丙丙？{}", "丁".repeat(28)));
+        assert_eq!(chunks[3], "丁".repeat(6));
+        let text = "🦀".repeat(100_001);
+        let chunks = chunk_text(&text, 100, 0)?;
+        assert_eq!(chunks.len(), 1001);
+        assert_eq!(chunks.concat(), text);
+        Ok(())
     }
 
     #[test]
@@ -536,6 +577,14 @@ mod tests {
         );
         assert_eq!(text, "第一段\n第二段 & 结束\n");
         assert_eq!(html_text("<p>甲 < 3，乙 &lt; 4</p>"), "甲 < 3，乙 < 4\n");
+    }
+
+    #[test]
+    fn html_preserves_table_cells_and_heading_boundaries() {
+        assert_eq!(
+            html_text("<h5>预算</h5><h6>明细</h6><table><tr><th>名称</th><th>金额</th></tr><tr><td>设备</td><td>100</td></tr></table>"),
+            "预算\n明细\n名称\t金额\n设备\t100\n"
+        );
     }
 
     #[test]
