@@ -290,6 +290,7 @@ impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
         let status = if error.is::<crate::config::ConfigConflict>()
             || error.is::<crate::core::DirectorySnapshotExpired>()
+            || error.is::<crate::core::DocumentRevisionChanged>()
         {
             StatusCode::CONFLICT
         } else {
@@ -689,6 +690,7 @@ async fn search(
 struct DocumentRequest {
     offset: Option<usize>,
     limit: Option<usize>,
+    revision: Option<String>,
 }
 
 async fn document(
@@ -703,8 +705,10 @@ async fn document(
     }
     let engine = state.engine.clone();
     Ok(Json(
-        blocking(move || engine.get_document_page(&id, offset, limit))
-            .await?
+        blocking(move || {
+            engine.get_document_page_checked(&id, offset, limit, request.revision.as_deref())
+        })
+        .await?
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "文件不存在或已移出索引".into()))?,
     ))
 }

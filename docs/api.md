@@ -76,7 +76,7 @@
 
 ## 正文分页
 
-`offset` 与 `limit` 按 Unicode 字符计算。默认每页 50,000 个字符，上限 100,000。响应包含文档信息、当前页 `content`、`offset`、`total_characters` 和 `next_offset`。`next_offset: null` 表示已到文档末尾。
+`offset` 与 `limit` 按 Unicode 字符计算。默认每页 50,000 个字符，上限 100,000。响应包含文档信息、当前页 `content`、`offset`、`total_characters`、`next_offset` 和 `revision`。`next_offset: null` 表示已到文档末尾。继续分页时可以传入首次读取返回的 `revision`；如果正文已更新，服务端返回 HTTP 409，客户端应从第一页重新读取。MCP 的 `read_document` 同样支持可选的 `revision` 参数。
 
 ## 对话历史
 

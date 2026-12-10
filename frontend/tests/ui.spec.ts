@@ -893,6 +893,49 @@ test('document preview pages Unicode text and preserves the current page during 
   await noOverflow(page);
 });
 
+test('document preview restarts paging when the indexed revision changes', async ({ page }) => {
+  await setup(page);
+  const requests: { offset: number; revision: string | null }[] = [];
+  let currentRevision = 'first-revision';
+  await page.route('**/api/documents/doc1**', (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get('offset'));
+    const revision = query.get('revision');
+    requests.push({ offset, revision });
+    if (revision && revision !== currentRevision)
+      return route.fulfill({ status: 409, json: { error: '文档正文已更新，请从第一页重新读取' } });
+    const content = offset === 0
+      ? (currentRevision === 'first-revision' ? '旧版正文' : '新版正文') + '甲'.repeat(49996)
+      : '第二页';
+    return route.fulfill({ json: {
+      id: 'doc1', root_id: 'root1', title: hit.title, path: hit.path, extension: 'md',
+      modified_at: '2026-11-27T10:00:00Z', content, offset,
+      total_characters: 50003, next_offset: offset === 0 ? 50000 : null, revision: currentRevision,
+    } });
+  });
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('中文');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.getByRole('button', { name: /项目计划.md/ }).click();
+  const preview = page.getByRole('complementary', { name: '来源预览' });
+  const content = preview.locator('.document-content pre');
+  await expect(content).toContainText('旧版正文');
+  currentRevision = 'second-revision';
+  await preview.getByRole('button', { name: '下一页', exact: true }).click();
+  await expect(preview.getByRole('alert')).toContainText('文档正文已更新');
+  await expect(preview.getByRole('button', { name: '下一页', exact: true })).toBeDisabled();
+  await preview.getByRole('button', { name: '重新读取正文' }).click();
+  await expect(content).toContainText('新版正文');
+  await preview.getByRole('button', { name: '下一页', exact: true }).click();
+  await expect(content).toHaveText('第二页');
+  expect(requests).toEqual([
+    { offset: 0, revision: null },
+    { offset: 50000, revision: 'first-revision' },
+    { offset: 0, revision: null },
+    { offset: 50000, revision: 'second-revision' },
+  ]);
+});
+
 test('search filters and results survive navigation to other workspace pages', async ({ page }) => {
   await setup(page);
   await navigate(page, '搜索文件');

@@ -60,6 +60,8 @@ pub struct ReadArguments {
     offset: Option<usize>,
     #[schemars(description = "Maximum characters, 1 to 50000; default 12000")]
     limit: Option<usize>,
+    #[schemars(description = "Revision returned by a previous page; detects document changes")]
+    revision: Option<String>,
 }
 
 #[tool_router]
@@ -195,12 +197,18 @@ impl DocumentMcp {
                 None,
             ));
         }
+        if args.revision.as_ref().is_some_and(|revision| {
+            revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Err(ErrorData::invalid_params("Invalid document revision", None));
+        }
         let result = match &self.backend {
             Backend::Local(state) => {
                 let engine = state.engine.clone();
                 let id = args.document_id.clone();
+                let revision = args.revision.clone();
                 match tokio::task::spawn_blocking(move || {
-                    engine.get_document_page(&id, offset, limit)
+                    engine.get_document_page_checked(&id, offset, limit, revision.as_deref())
                 })
                 .await
                 {
@@ -211,15 +219,15 @@ impl DocumentMcp {
                 }
             }
             Backend::Remote { .. } => {
-                self.api(
-                    reqwest::Method::GET,
-                    &format!(
-                        "/api/documents/{}?offset={offset}&limit={limit}",
-                        args.document_id
-                    ),
-                    None,
-                )
-                .await
+                let mut path = format!(
+                    "/api/documents/{}?offset={offset}&limit={limit}",
+                    args.document_id
+                );
+                if let Some(revision) = args.revision {
+                    path.push_str("&revision=");
+                    path.push_str(&revision);
+                }
+                self.api(reqwest::Method::GET, &path, None).await
             }
         };
         tool_result(result)

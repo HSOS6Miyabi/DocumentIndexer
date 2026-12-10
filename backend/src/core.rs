@@ -192,6 +192,17 @@ impl std::fmt::Display for DirectorySnapshotExpired {
 
 impl std::error::Error for DirectorySnapshotExpired {}
 
+#[derive(Debug)]
+pub(crate) struct DocumentRevisionChanged;
+
+impl std::fmt::Display for DocumentRevisionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("文档正文已更新，请从第一页重新读取")
+    }
+}
+
+impl std::error::Error for DocumentRevisionChanged {}
+
 struct DirectorySnapshot {
     listing: DirectoryListing,
     root_path: PathBuf,
@@ -802,12 +813,42 @@ impl Engine {
         offset: usize,
         limit: usize,
     ) -> Result<Option<DocumentPage>> {
+        self.get_document_page_checked(id, offset, limit, None)
+    }
+
+    pub(crate) fn get_document_page_checked(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+        expected_revision: Option<&str>,
+    ) -> Result<Option<DocumentPage>> {
         if limit == 0 {
             bail!("分页长度必须大于 0");
         }
         let start = i64::try_from(offset).unwrap_or(i64::MAX).saturating_add(1);
         let length = i64::try_from(limit).context("分页长度超出支持范围")?;
-        Ok(lock(&self.db)?.query_row(
+        let db = lock(&self.db)?;
+        let revision = db
+            .query_row(
+                "SELECT content_hash,chunk_spec,COALESCE((SELECT MAX(pk) FROM chunks WHERE document_id=documents.id),0)
+                 FROM documents WHERE id=?1",
+                [id],
+                |row| {
+                    let hash: String = row.get(0)?;
+                    let spec: String = row.get(1)?;
+                    let pk: i64 = row.get(2)?;
+                    Ok(stable_id(&format!("{hash}\0{spec}\0{pk}")))
+                },
+            )
+            .optional()?;
+        let Some(revision) = revision else {
+            return Ok(None);
+        };
+        if expected_revision.is_some_and(|expected| expected != revision) {
+            return Err(DocumentRevisionChanged.into());
+        }
+        Ok(db.query_row(
             "SELECT id,root_id,title,path,extension,modified_at,substr(content,?2,?3),length(content) FROM documents WHERE id=?1",
             params![id,start,length],
             |row| {
@@ -816,6 +857,7 @@ impl Engine {
                 Ok(DocumentPage {
                     document:Document {id:row.get(0)?,root_id:row.get(1)?,title:row.get(2)?,path:display_path(&row.get::<_,String>(3)?),extension:row.get(4)?,modified_at:row.get(5)?,content:row.get(6)?},
                     offset,total_characters,next_offset:(next<total_characters).then_some(next),
+                    revision,
                 })
             },
         ).optional()?)
@@ -3044,6 +3086,43 @@ mod tests {
         assert_eq!(empty.total_characters, 0);
         assert!(empty.document.content.is_empty());
         assert_eq!(empty.next_offset, None);
+        Ok(())
+    }
+
+    #[test]
+    fn document_pages_reject_revision_changes_between_reads() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let path = folder.path().join("document.txt");
+        fs::write(&path, "AlphaMarker first revision")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let config = AppConfig::default();
+        engine.scan(&root.id, &config)?;
+        let id = engine.keyword_search(&request("AlphaMarker"), 10)?[0]
+            .document_id
+            .clone();
+        let first = engine.get_document_page(&id, 0, 5)?.unwrap();
+        let second = engine
+            .get_document_page_checked(&id, 5, 10, Some(&first.revision))?
+            .unwrap();
+        assert_eq!(first.revision, second.revision);
+        engine.reconcile(&root.id, &config)?;
+        assert_eq!(
+            engine.get_document_page(&id, 0, 5)?.unwrap().revision,
+            first.revision
+        );
+        fs::write(&path, "BetaMarker revised document")?;
+        engine.reconcile(&root.id, &config)?;
+        assert!(
+            engine
+                .get_document_page_checked(&id, 5, 10, Some(&first.revision))
+                .unwrap_err()
+                .is::<DocumentRevisionChanged>()
+        );
+        let current = engine.get_document_page(&id, 0, 5)?.unwrap();
+        assert_ne!(current.revision, first.revision);
+        assert_eq!(current.document.content, "BetaM");
         Ok(())
     }
 

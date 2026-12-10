@@ -145,6 +145,7 @@ export interface Document {
   offset?: number;
   total_characters?: number;
   next_offset?: number | null;
+  revision?: string;
 }
 export interface Message {
   id: string;
