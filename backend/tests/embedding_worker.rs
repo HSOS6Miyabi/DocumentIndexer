@@ -38,12 +38,11 @@ async fn embeddings(
     State(server): State<Arc<ModelServer>>,
     Json(request): Json<Value>,
 ) -> Response {
-    if server.reject_input.load(Ordering::SeqCst)
-        && request["input"].as_array().unwrap().iter().any(|text| {
-            text.as_str()
-                .is_some_and(|text| text.contains("RejectedEmbeddingMarker"))
-        })
-    {
+    let rejected = request["input"].as_array().unwrap().iter().any(|text| {
+        text.as_str()
+            .is_some_and(|text| text.contains("RejectedEmbeddingMarker"))
+    });
+    if server.reject_input.load(Ordering::SeqCst) && rejected {
         return Response::builder()
             .status(400)
             .body(Body::empty())
@@ -330,9 +329,10 @@ async fn rejected_embedding_input_does_not_block_other_documents() {
     let mut app = Application::start().await;
     app.wait_started().await;
     let folder = app._directory.path().join("documents");
-    fs::write(folder.join("rejected.txt"), "RejectedEmbeddingMarker").unwrap();
-    fs::write(folder.join("other.txt"), "IndependentEmbeddingMarker").unwrap();
     let root = app.state.engine.list_roots().unwrap().remove(0);
+    fs::write(folder.join("rejected.txt"), "RejectedEmbeddingMarker").unwrap();
+    app.state.engine.scan(&root.id, &app.config).unwrap();
+    fs::write(folder.join("other.txt"), "IndependentEmbeddingMarker").unwrap();
     app.state.engine.scan(&root.id, &app.config).unwrap();
 
     app.models.reject_input.store(true, Ordering::SeqCst);

@@ -197,7 +197,10 @@ impl AppState {
                     } else {
                         cursor = batch.cursor;
                         retry_secs = 2;
-                        *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *state
+                            .embedding_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     state.embedding_running.store(false, Ordering::Relaxed);
                     continue;
