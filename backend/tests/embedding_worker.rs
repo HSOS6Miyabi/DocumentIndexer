@@ -43,10 +43,7 @@ async fn embeddings(
             .is_some_and(|text| text.contains("RejectedEmbeddingMarker"))
     });
     if server.reject_input.load(Ordering::SeqCst) && rejected {
-        return Response::builder()
-            .status(400)
-            .body(Body::empty())
-            .unwrap();
+        return Response::builder().status(400).body(Body::empty()).unwrap();
     }
     let slow = request["model"] == "slow";
     let first_slow = slow && server.slow_calls.fetch_add(1, Ordering::SeqCst) == 0;
