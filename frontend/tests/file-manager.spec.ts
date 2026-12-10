@@ -480,6 +480,33 @@ test('a failed transfer keeps its destination dialog open for retry', async ({ p
   expect(state.operations.at(-1)).toMatchObject({ paths: ['方案.txt'], destination_root: 'other', move_files: true });
 });
 
+test('a successful trash restore refreshes the directory even if the trash list fails', async ({ page }) => {
+  const state = await setup(page);
+  let restored = false;
+  await page.route('**/api/roots/files/trash', (route) =>
+    restored
+      ? route.fulfill({ status: 503, json: { error: '列表暂时不可用' } })
+      : route.fulfill({ json: [{ id: 'restored-id', original_path: '恢复.txt', original_name: '恢复.txt', kind: 'file', deleted_at: '2026-11-30T10:00:00Z' }] }),
+  );
+  await page.route('**/api/roots/files/operations', (route) => {
+    const body = route.request().postDataJSON();
+    if (body.action !== 'restore') return route.fallback();
+    expect(body.ids).toEqual(['restored-id']);
+    restored = true;
+    state.entries.set('恢复.txt', entry('恢复.txt'));
+    return route.fulfill({ json: report('restored-id') });
+  });
+  await page.getByRole('button', { name: '回收站', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '回收站' });
+  await dialog.getByRole('checkbox', { name: '选择已删除项 恢复.txt' }).check();
+  await dialog.getByRole('button', { name: '恢复到原位置', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('回收站列表刷新失败');
+  await expect(dialog.getByText('回收站为空。')).toBeVisible();
+  await expect(dialog.getByText('操作完成：1 项成功，0 项失败')).toBeVisible();
+  await dialog.getByRole('button', { name: '关闭', exact: true }).last().click();
+  await expect(page.getByRole('checkbox', { name: '选择 恢复.txt', exact: true })).toBeVisible();
+});
+
 test('desktop file list keeps icons aligned when metadata is missing', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const state = await setup(page);

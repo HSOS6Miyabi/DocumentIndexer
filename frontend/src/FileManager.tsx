@@ -278,10 +278,17 @@ export default function FileManager(props: Props) {
       const report = await post<FileOperationReport>(endpoint(root.id, 'operations'), {
         action, ids: trashSelection, directory,
       });
+      const succeeded = new Set(report.items.filter((item) => !item.error).map((item) => item.path));
+      setTrash((previous) => previous?.filter((item) => !succeeded.has(item.id)) ?? null);
       setTrashSelection(report.items.filter((item) => item.error).map((item) => item.path));
-      setTrash(await api<TrashEntry[]>(endpoint(root.id, 'trash')));
       await finish(report);
-      setDialogError(errors(report).join('\n'));
+      const messages = errors(report);
+      try {
+        setTrash(await api<TrashEntry[]>(endpoint(root.id, 'trash')));
+      } catch (error) {
+        messages.push('回收站列表刷新失败：' + errorText(error));
+      }
+      setDialogError(messages.join('\n'));
     });
   }
 

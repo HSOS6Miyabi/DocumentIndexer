@@ -43,6 +43,32 @@ describe('SSE event parser', () => {
       { event: 'done', data: '{}' },
     ]);
   });
+  test('handles mixed line endings, BOM and field-only data across every chunk boundary', () => {
+    const stream = '\uFEFFevent: start\rdata: one\r\n\nevent: delta\ndata: two\r\rdata\r\n\r\n';
+    const expected = [
+      { event: 'start', data: 'one' },
+      { event: 'delta', data: 'two' },
+      { event: 'message', data: '' },
+    ];
+    for (let size = 1; size <= stream.length; size++) {
+      const events: { event: string; data: string }[] = [];
+      const parser = createSseParser((event) => events.push(event));
+      for (let i = 0; i < stream.length; i += size) parser.push(stream.slice(i, i + size));
+      parser.finish();
+      expect(events).toEqual(expected);
+    }
+  });
+  test('assembles a large response from many small chunks', () => {
+    const content = '中文🦀'.repeat(250000);
+    const stream = 'event: done\ndata: ' + JSON.stringify({ content }) + '\n\n';
+    const events: { event: string; data: string }[] = [];
+    const parser = createSseParser((event) => events.push(event));
+    for (let i = 0; i < stream.length; i += 17) parser.push(stream.slice(i, i + 17));
+    parser.finish();
+    expect(events).toHaveLength(1);
+    expect(events[0].event).toBe('done');
+    expect(JSON.parse(events[0].data).content).toBe(content);
+  });
   test('decodes Chinese code points divided across transport chunks', () => {
     const events: string[] = [];
     const parser = createSseParser((event) => events.push(event.data));

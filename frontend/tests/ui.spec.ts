@@ -1559,6 +1559,28 @@ test('automatic reconnection loads configuration and saved history after a start
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
+test('history service failure does not block workspace startup', async ({ page }) => {
+  await setup(page);
+  let unavailable = true;
+  await page.route(/\/api\/conversations(?:\?.*)?$/, (route) =>
+    unavailable
+      ? route.fulfill({ status: 503, json: { error: '历史记录暂时不可用' } })
+      : route.fallback(),
+  );
+  await page.reload();
+  await expect(page.getByLabel('对话模型', { exact: true })).toHaveValue('llm1');
+  await expect(page.locator('.history-error')).toContainText('历史记录暂时不可用');
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('项目');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(page.getByRole('heading', { name: hit.title })).toBeVisible();
+  unavailable = false;
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.locator('.history-error').getByRole('button', { name: '重试' }).click();
+  await expect(page.locator('.history-error')).toHaveCount(0);
+});
+
 async function directorySetup(page: Page) {
   const state = await setup(page);
   const secondRoot = { ...root, id: 'root2', name: '其他资料', path: '/documents/other' };
