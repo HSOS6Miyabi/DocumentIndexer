@@ -129,6 +129,23 @@ test('file and directory menus preserve selection and support keyboard navigatio
   await shot(page, info, 'folder-menu');
 });
 
+test('file dialogs restore keyboard focus when it leaves the dialog', async ({ page }) => {
+  await setup(page);
+  await page.getByRole('button', { name: '新建文件夹', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '新建文件夹', exact: true });
+  await expect(dialog).toBeVisible();
+
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  await page.keyboard.press('Tab');
+  await expect(dialog.getByRole('button', { name: '关闭', exact: true })).toBeFocused();
+
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  await page.keyboard.press('Shift+Tab');
+  await expect(dialog.getByRole('button', { name: '取消', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+});
+
 test('copying a file path reports unavailable clipboard access', async ({ page }) => {
   await setup(page);
   const errors: string[] = [];

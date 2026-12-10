@@ -296,6 +296,33 @@ test('all three retrieval modes send filters and open source content', async ({ 
   await page.getByRole('button', { name: '关闭来源预览' }).click();
 });
 
+test('search validates Unicode input and submits distinct normalized file types', async ({ page }) => {
+  const state = await setup(page);
+  await navigate(page, '搜索文件');
+  const query = page.getByRole('textbox', { name: '搜索内容' });
+  const extensions = page.getByRole('textbox', { name: '文件类型筛选' });
+  const submit = page.getByRole('button', { name: '搜索', exact: true });
+
+  await query.fill('🦀'.repeat(8001));
+  await submit.click();
+  await expect(page.getByRole('alert')).toContainText('检索内容不能超过 8000 个字符');
+  expect(state.search()).toEqual({});
+
+  await query.fill('🦀'.repeat(8000));
+  await extensions.fill(Array.from({ length: 101 }, (_, i) => 'type' + i).join(','));
+  await submit.click();
+  await expect(page.getByRole('alert')).toContainText('最多筛选 100 种文件类型');
+  expect(state.search()).toEqual({});
+
+  await extensions.fill([...Array(101).fill('.PDF'), '..pdf', 'md', '.MD'].join(','));
+  await submit.click();
+  await expect(page.getByRole('heading', { name: '项目计划.md' })).toBeVisible();
+  expect(state.search()).toMatchObject({
+    query: '🦀'.repeat(8000),
+    extensions: ['pdf', 'md'],
+  });
+});
+
 test('streamed conversation renders markdown and clickable citations', async ({ page }, info) => {
   const state = await setup(page, true, '先检查索引，再核对来源。');
   await page.getByRole('button', { name: '调整生成参数' }).click();
@@ -2307,8 +2334,12 @@ test('PDF reader opens unindexed files, renders pages, selects text, rotates and
     return ctx.getImageData(0, 0, canvas.width, canvas.height).data.some((value, i) => i % 4 !== 3 && value < 230);
   });
   expect(ink).toBe(true);
+  await viewer.locator('.layout-page-host').evaluate((element) => {
+    element.setAttribute('data-render-test', 'first-page');
+  });
   await viewer.getByRole('button', { name: '下一 PDF 页', exact: true }).click();
   await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '2');
+  await expect(viewer.locator('.layout-page-host')).not.toHaveAttribute('data-render-test', 'first-page');
   await viewer.getByRole('textbox', { name: 'PDF 页码', exact: true }).fill('3');
   await viewer.getByRole('textbox', { name: 'PDF 页码', exact: true }).press('Enter');
   await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '3');

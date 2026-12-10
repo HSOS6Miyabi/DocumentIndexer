@@ -144,14 +144,14 @@ impl ConversationStore {
                 None => statement.query(params![id, fetch_limit])?,
             };
             while let Some(row) = rows.next()? {
+                if limit >= 0 && conversation.messages.len() == limit as usize {
+                    conversation.has_older_messages = true;
+                    break;
+                }
                 let body: String = row.get(0)?;
                 conversation
                     .messages
                     .push(serde_json::from_str(&body).context("对话记录格式无效")?);
-            }
-            if limit >= 0 && conversation.messages.len() > limit as usize {
-                conversation.messages.pop();
-                conversation.has_older_messages = true;
             }
             conversation.messages.reverse();
         }
@@ -371,6 +371,33 @@ mod tests {
         assert_eq!(store.list_page("内容 3", 0, 1)?[0].id, chat.id);
         assert!(store.list_page("内容 3", 1, 1)?.is_empty());
         assert!(store.get_page(&chat.id, 2, Some("missing")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn history_page_does_not_decode_the_older_message_sentinel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConversationStore::open(dir.path())?;
+        let chat = store.create("历史分页")?;
+        store.0.lock().unwrap_or_else(|e| e.into_inner()).execute(
+            "INSERT INTO messages(id,conversation_id,body) VALUES(?1,?2,?3)",
+            params!["older", chat.id, "{"],
+        )?;
+        let message = Message {
+            id: "recent".into(),
+            role: "user".into(),
+            content: "最近的消息".into(),
+            reasoning: String::new(),
+            sources: vec![],
+            created_at: chrono::Utc::now().to_rfc3339(),
+            interrupted: false,
+        };
+        store.append(&chat.id, &message)?;
+        let page = store.get_page(&chat.id, 1, None)?.unwrap();
+        assert!(page.has_older_messages);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, message.id);
+        assert!(store.get_page(&chat.id, 1, Some(&message.id)).is_err());
         Ok(())
     }
 

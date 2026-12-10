@@ -1258,34 +1258,18 @@ impl Engine {
                         // A transient failure must not replace usable text for the same file
                         // and OCR configuration. Retry unchanged content without regenerating vectors.
                         let retry_spec = format!("{chunk_spec}:retry");
-                        let previous: Option<(String, String, String)> = lock(&self.db)?
+                        let candidate_text = (!output.retry).then_some(output.text.as_str());
+                        let previous_matches: bool = lock(&self.db)?
                             .query_row(
-                                "SELECT content_hash,chunk_spec,content FROM documents WHERE id=?1",
-                                [&id],
-                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                                "SELECT CASE WHEN content_hash=?2 AND chunk_spec IN (?3,?4)
+                                 THEN CASE WHEN ?5 IS NULL THEN 1 ELSE content=?5 END ELSE 0 END
+                                 FROM documents WHERE id=?1",
+                                params![id, hash, chunk_spec, retry_spec, candidate_text],
+                                |row| row.get(0),
                             )
-                            .optional()?;
-                        if output.retry
-                            && previous.as_ref().is_some_and(|(old_hash, old_spec, _)| {
-                                old_hash == &hash
-                                    && (old_spec == &chunk_spec || old_spec == &retry_spec)
-                            })
-                        {
-                            lock(&self.db)?.execute(
-                                "UPDATE documents SET modified_at=?2,file_size=?3,chunk_spec=?4 WHERE id=?1",
-                                params![id, modified_at, metadata.len() as i64, retry_spec],
-                            )?;
-                            job.skipped += 1;
-                            continue;
-                        }
-                        if previous
-                            .as_ref()
-                            .is_some_and(|(old_hash, old_spec, old_text)| {
-                                old_hash == &hash
-                                    && (old_spec == &chunk_spec || old_spec == &retry_spec)
-                                    && old_text == &output.text
-                            })
-                        {
+                            .optional()?
+                            .unwrap_or(false);
+                        if previous_matches {
                             lock(&self.db)?.execute(
                                 "UPDATE documents SET modified_at=?2,file_size=?3,chunk_spec=?4 WHERE id=?1",
                                 params![id, modified_at, metadata.len() as i64, if output.retry { &retry_spec } else { &chunk_spec }],
