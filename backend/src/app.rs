@@ -3,7 +3,7 @@ use crate::{
     conversations::ConversationStore,
     core::Engine,
     monitor::{MonitorHandle, spawn_monitor},
-    providers::{ProviderClient, embedding_namespace},
+    providers::{ProviderClient, embedding_input_rejected, embedding_namespace},
     types::*,
 };
 use anyhow::Result;
@@ -109,6 +109,8 @@ impl AppState {
         tokio::spawn(async move {
             let mut retry_secs = 0;
             let mut cursor = 0;
+            let mut batch_limit = 16;
+            let mut retry_from = None;
             let mut revision = *changes.borrow_and_update();
             loop {
                 state.embedding_running.store(false, Ordering::Relaxed);
@@ -125,6 +127,8 @@ impl AppState {
                 let current_revision = *changes.borrow_and_update();
                 if current_revision != revision {
                     cursor = 0;
+                    batch_limit = 16;
+                    retry_from = None;
                     revision = current_revision;
                 }
                 if state.embedding_rebuilds.load(Ordering::Acquire) > 0 {
@@ -166,7 +170,7 @@ impl AppState {
                 let engine = state.engine.clone();
                 let ns = namespace.clone();
                 let pending = tokio::task::spawn_blocking(move || {
-                    engine.pending_embeddings_after(&ns, cursor, 16)
+                    engine.pending_embeddings_after(&ns, cursor, batch_limit)
                 })
                 .await;
                 let batch = match pending.unwrap_or_else(|error| Err(error.into())) {
@@ -186,14 +190,22 @@ impl AppState {
                     continue;
                 }
                 if batch.rows.is_empty() {
-                    cursor = batch.cursor;
-                    retry_secs = 2;
+                    if let Some(deferred) = retry_from.take() {
+                        cursor = deferred;
+                        batch_limit = 16;
+                        retry_secs = 30;
+                    } else {
+                        cursor = batch.cursor;
+                        retry_secs = 2;
+                        *state.embedding_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
                     state.embedding_running.store(false, Ordering::Relaxed);
                     continue;
                 }
                 state.embedding_running.store(true, Ordering::Relaxed);
                 let next_cursor = batch.cursor;
                 let pending = batch.rows;
+                let batch_len = pending.len();
                 let texts = pending
                     .iter()
                     .map(|(_, text)| text.clone())
@@ -233,18 +245,34 @@ impl AppState {
                 match result {
                     Ok(()) => {
                         cursor = next_cursor;
+                        batch_limit = (batch_limit * 2).min(16);
                         retry_secs = 0;
-                        *state
-                            .embedding_error
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        if retry_from.is_none() {
+                            *state
+                                .embedding_error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = None;
+                        }
                     }
                     Err(error) => {
                         *state
                             .embedding_error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
-                        retry_secs = (retry_secs.max(2) * 2).min(60);
+                        if embedding_input_rejected(&error) {
+                            if batch_len > 1 {
+                                batch_limit = batch_len.div_ceil(2);
+                                retry_secs = 0;
+                            } else {
+                                // Revisit rejected input after the remaining documents have been processed.
+                                retry_from.get_or_insert(cursor);
+                                cursor = next_cursor;
+                                batch_limit = 1;
+                                retry_secs = 2;
+                            }
+                        } else {
+                            retry_secs = (retry_secs.max(2) * 2).min(60);
+                        }
                     }
                 }
             }

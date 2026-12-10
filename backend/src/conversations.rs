@@ -83,7 +83,7 @@ impl ConversationStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Conversation>> {
-        self.load(id, -1, None)
+        self.load(id, -1, None, true)
     }
 
     pub(crate) fn get_recent(&self, id: &str, limit: usize) -> Result<Option<Conversation>> {
@@ -96,10 +96,20 @@ impl ConversationStore {
         limit: usize,
         before: Option<&str>,
     ) -> Result<Option<Conversation>> {
-        self.load(id, i64::try_from(limit)?, before)
+        self.load(id, i64::try_from(limit)?, before, true)
     }
 
-    fn load(&self, id: &str, limit: i64, before: Option<&str>) -> Result<Option<Conversation>> {
+    pub(crate) fn get_for_chat(&self, id: &str, limit: usize) -> Result<Option<Conversation>> {
+        self.load(id, i64::try_from(limit)?, None, false)
+    }
+
+    fn load(
+        &self,
+        id: &str,
+        limit: i64,
+        before: Option<&str>,
+        include_details: bool,
+    ) -> Result<Option<Conversation>> {
         let connection = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut conversation = connection
             .query_row(
@@ -128,7 +138,12 @@ impl ConversationStore {
             } else {
                 limit.saturating_add(1)
             };
-            let mut statement = if before_seq.is_some() {
+            let mut statement = if !include_details {
+                connection.prepare(
+                    "SELECT json_remove(body,'$.reasoning','$.sources') FROM messages
+                     WHERE conversation_id=?1 ORDER BY seq DESC LIMIT ?2",
+                )?
+            } else if before_seq.is_some() {
                 connection.prepare(
                     "SELECT body FROM messages WHERE conversation_id=?1
                      AND seq<?2 ORDER BY seq DESC LIMIT ?3",
@@ -480,6 +495,35 @@ mod tests {
                 .is_empty()
         );
         assert!(store.get_recent("missing", 20).unwrap().is_none());
+    }
+
+    #[test]
+    fn chat_history_excludes_details_not_used_in_model_requests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConversationStore::open(dir.path())?;
+        let chat = store.create("模型上下文")?;
+        let message = Message {
+            id: "answer".into(),
+            role: "assistant".into(),
+            content: "回答内容".into(),
+            reasoning: "思考内容".repeat(10_000),
+            sources: vec![crate::types::SearchHit {
+                text: "引用正文".repeat(10_000),
+                ..Default::default()
+            }],
+            created_at: chrono::Utc::now().to_rfc3339(),
+            interrupted: false,
+        };
+        store.append(&chat.id, &message)?;
+        let history = store.get_for_chat(&chat.id, 20)?.unwrap();
+        assert_eq!(history.messages[0].content, message.content);
+        assert_eq!(history.messages[0].role, message.role);
+        assert!(history.messages[0].reasoning.is_empty());
+        assert!(history.messages[0].sources.is_empty());
+        let full = store.get(&chat.id)?.unwrap();
+        assert_eq!(full.messages[0].reasoning, message.reasoning);
+        assert_eq!(full.messages[0].sources[0].text, message.sources[0].text);
+        Ok(())
     }
 
     #[test]

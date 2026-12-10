@@ -535,6 +535,34 @@ test('file controls fit narrow screens and folder dates align with file metadata
   await shot(page, info, 'narrow-file-controls');
 });
 
+test('file dialogs keep their form and footer accessible on short screens', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 360 });
+  await setup(page);
+  await page.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
+  await page.getByRole('button', { name: '更多操作', exact: true }).click();
+  await page.getByRole('menuitem', { name: '批量重命名', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '批量重命名', exact: true });
+  const body = dialog.locator('.modal-body');
+  const footer = dialog.locator('.modal-actions');
+  await expect(body).toBeVisible();
+  const geometry = await dialog.evaluate((element) => {
+    const body = element.querySelector<HTMLElement>('.modal-body')!;
+    const footer = element.querySelector<HTMLElement>('.modal-actions')!;
+    const panel = element.getBoundingClientRect();
+    const bodyBox = body.getBoundingClientRect();
+    const footerBox = footer.getBoundingClientRect();
+    return {
+      scrollable: body.scrollHeight > body.clientHeight,
+      padded: parseFloat(getComputedStyle(body).paddingLeft) > 0,
+      fits: footerBox.bottom <= panel.bottom + 1 && bodyBox.bottom <= footerBox.top + 1,
+    };
+  });
+  expect(geometry).toEqual({ scrollable: true, padded: true, fits: true });
+  await expect(footer.getByRole('button', { name: '确认', exact: true })).toBeInViewport();
+  await footer.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+});
+
 test('cancelling the save dialog reports cancellation without creating a ticket', async ({ page }) => {
   const state = await setup(page);
   await page.evaluate(() => Object.defineProperty(window, 'showSaveFilePicker', {

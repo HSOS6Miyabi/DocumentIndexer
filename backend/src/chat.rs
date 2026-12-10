@@ -143,7 +143,7 @@ pub async fn chat(
         let conversation = blocking(move || {
             state_for_store
                 .conversations
-                .get_recent(&id, HISTORY_LIMIT)?
+                .get_for_chat(&id, HISTORY_LIMIT)?
                 .ok_or_else(|| anyhow::anyhow!("对话不存在"))
         })
         .await?;
