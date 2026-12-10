@@ -582,7 +582,9 @@ mod tests {
     #[test]
     fn html_preserves_table_cells_and_heading_boundaries() {
         assert_eq!(
-            html_text("<h5>预算</h5><h6>明细</h6><table><tr><th>名称</th><th>金额</th></tr><tr><td>设备</td><td>100</td></tr></table>"),
+            html_text(
+                "<h5>预算</h5><h6>明细</h6><table><tr><th>名称</th><th>金额</th></tr><tr><td>设备</td><td>100</td></tr></table>"
+            ),
             "预算\n明细\n名称\t金额\n设备\t100\n"
         );
     }

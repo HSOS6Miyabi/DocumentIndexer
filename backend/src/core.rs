@@ -604,8 +604,7 @@ impl Engine {
             let bytes = directory_snapshot_bytes(&listing);
             if bytes <= DIRECTORY_SNAPSHOT_BYTES {
                 let mut snapshots = lock(&self.directory_snapshots)?;
-                snapshots
-                    .retain(|_, snapshot| snapshot.valid());
+                snapshots.retain(|_, snapshot| snapshot.valid());
                 let mut used: usize = snapshots.values().map(|snapshot| snapshot.bytes).sum();
                 while snapshots.len() >= DIRECTORY_SNAPSHOT_LIMIT
                     || used.saturating_add(bytes) > DIRECTORY_SNAPSHOT_BYTES
