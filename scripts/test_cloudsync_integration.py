@@ -4,6 +4,7 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import random
 from pathlib import Path
 import socket
 import struct
@@ -55,13 +56,16 @@ def until(description, check, timeout=90):
     raise AssertionError(f"{description} did not become ready: {last}")
 
 
-def png(rgb):
+def png(rgb, width=512, height=128, pixels=None):
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
 
-    pixels = (b"\0" + bytes(rgb) * 512) * 128
+    if pixels is None:
+        pixels = bytes(rgb) * width * height
+    stride = width * 3
+    pixels = b"".join(b"\0" + pixels[i:i + stride] for i in range(0, len(pixels), stride))
     return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", 512, 128, 8, 2, 0, 0, 0))
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(pixels))
             + chunk(b"IEND", b""))
 
@@ -76,7 +80,7 @@ def terminate(process):
             process.wait()
 
 
-def run(document_indexer, cloudsync, managed=False):
+def run(document_indexer, cloudsync, managed=False, pipe_only=False):
     with tempfile.TemporaryDirectory(prefix="cloudsync-document-indexer-") as temporary:
         directory = Path(temporary)
         server_root = directory / "server-files"
@@ -85,6 +89,11 @@ def run(document_indexer, cloudsync, managed=False):
         local_root.mkdir()
         (server_root / "report.txt").write_text("cloudindexneedle project report", encoding="utf-8")
         (server_root / "image.png").write_bytes(png((10, 20, 30)))
+        (server_root / "large-image.png").write_bytes(
+            png(None, 256, 256, random.Random(2026).randbytes(256 * 256 * 3))
+        )
+        large_text = "bulktransferneedle\n" + ("長い資料を検索するための文章です。\n" * 4000)
+        (server_root / "large.txt").write_text(large_text, encoding="utf-8")
         desktop_data = directory / "desktop-state"
         desktop_data.mkdir()
         # Leave the report unindexed on the desktop so the search result must
@@ -120,6 +129,7 @@ def run(document_indexer, cloudsync, managed=False):
                         "DOCUMENT_INDEXER_CLOUDSYNC_EXECUTABLE": str(cloudsync),
                         "DOCUMENT_INDEXER_CLOUDSYNC_SERVER_LISTEN": f"127.0.0.1:{sync_port}",
                         "CLOUDSYNC_TOKEN": SYNC_TOKEN,
+                        "DOCUMENT_INDEXER_CLOUDSYNC_SHARED_MEMORY": "0" if pipe_only else "1",
                     })
                 indexer = start("index", document_indexer,
                                 ["serve", "--listen", f"127.0.0.1:{index_port}",
@@ -128,6 +138,7 @@ def run(document_indexer, cloudsync, managed=False):
                 if managed:
                     status = json_request(index_url, "/api/cloud/status", INDEX_TOKEN)
                     assert status["mode"] == "server" and status["transport"] == "pipe", status
+                    assert status["shared_memory"] == (not pipe_only), status
                 else:
                     start("sync", cloudsync,
                           ["server", "--root", str(server_root), "--state", str(directory / "sync-state"),
@@ -136,6 +147,36 @@ def run(document_indexer, cloudsync, managed=False):
                            "CLOUDSYNC_DOCUMENT_INDEXER_TOKEN": INDEX_TOKEN})
                 until("cloud search", lambda: json_request(sync_url, "/v1/index/search", SYNC_TOKEN,
                                                            {"query": "cloudindexneedle"})["hits"])
+                hit = until("large document index", lambda: json_request(
+                    sync_url, "/v1/index/search", SYNC_TOKEN, {"query": "bulktransferneedle"})["hits"])[0]
+                query = {key: hit[key] for key in ("path", "modified", "size", "hash")}
+                query.update({"offset": 0, "limit": 50000})
+                large_document_url = "/v1/index/document?" + urllib.parse.urlencode(query)
+                large_page = json_request(sync_url, large_document_url, SYNC_TOKEN)
+                assert "bulktransferneedle" in large_page["content"]
+                assert len(large_page["content"].encode("utf-8")) > 64 * 1024
+                image_stat = (server_root / "large-image.png").stat()
+                large_image_url = "/v1/thumbnail?" + urllib.parse.urlencode({
+                    "path": "large-image.png", "modified": str(image_stat.st_mtime_ns),
+                    "size": image_stat.st_size,
+                })
+                large_image = until("large thumbnail", lambda: request(sync_url, large_image_url, SYNC_TOKEN)[1])
+                assert len(large_image) > 64 * 1024
+                assert struct.unpack(">II", large_image[16:24]) == (256, 256)
+                def bulk_query(i):
+                    if i % 2:
+                        return json_request(sync_url, large_document_url, SYNC_TOKEN) == large_page
+                    return request(sync_url, large_image_url, SYNC_TOKEN)[1] == large_image
+                with ThreadPoolExecutor(max_workers=6) as workers:
+                    assert all(workers.map(bulk_query, range(18)))
+                if managed:
+                    stats = json_request(index_url, "/api/cloud/status", INDEX_TOKEN)["ipc"]
+                    assert stats["inline_responses"] > 0, stats
+                    if pipe_only:
+                        assert stats["shared_responses"] == 0 and stats["shared_bytes"] == 0, stats
+                    else:
+                        assert stats["shared_responses"] >= 2 and stats["shared_bytes"] >= 128 * 1024, stats
+                    print("IPC response counts:", stats)
                 start("desktop", document_indexer,
                       ["serve", "--listen", f"127.0.0.1:{desktop_port}", "--data-dir", str(desktop_data)],
                       {"DOCUMENT_INDEXER_TOKEN": DESKTOP_TOKEN,
@@ -203,7 +244,8 @@ def run(document_indexer, cloudsync, managed=False):
                 assert headers.get("x-thumbnail-source") == "local", headers
                 assert struct.unpack(">II", image[16:24]) == (256, 64)
                 assert image == updated_thumbnail
-                print("CloudSync integration passed:", "anonymous pipes" if managed else "independent services")
+                mode = ("pipes only" if pipe_only else "shared memory and pipes") if managed else "independent services"
+                print("CloudSync integration passed:", mode)
             except BaseException:
                 for log in logs:
                     print(f"\n--- {log.name} ---\n{log.read_text(errors='replace')[-12000:]}")
@@ -215,5 +257,8 @@ if __name__ == "__main__":
     parser.add_argument("--document-indexer", type=Path, required=True)
     parser.add_argument("--cloudsync", type=Path, required=True)
     parser.add_argument("--managed", action="store_true")
+    parser.add_argument("--pipe-only", action="store_true")
     args = parser.parse_args()
-    run(args.document_indexer.resolve(), args.cloudsync.resolve(), args.managed)
+    if args.pipe_only and not args.managed:
+        parser.error("--pipe-only requires --managed")
+    run(args.document_indexer.resolve(), args.cloudsync.resolve(), args.managed, args.pipe_only)

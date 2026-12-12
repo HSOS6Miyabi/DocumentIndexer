@@ -7,6 +7,8 @@ interface Status {
   running: boolean;
   paused?: boolean;
   mode?: 'client' | 'server';
+  shared_memory?: boolean;
+  ipc?: { shared_responses: number; shared_bytes: number; inline_responses: number; inline_bytes: number };
   root_id?: string;
   server?: string;
 }
@@ -29,7 +31,8 @@ export default function CloudSyncPanel() {
     return (
       <section className="cloud-sync-panel root-card" aria-label="CloudSync">
         <div><strong>CloudSync 同步服务</strong><p>{status.server}</p>
-          <p role="status">{status.running ? '同步服务进程正在运行' : '同步服务进程已停止'} · 匿名管道通信</p></div>
+          <p role="status">{status.running ? '同步服务进程正在运行' : '同步服务进程已停止'} · {status.shared_memory ? '匿名管道与共享内存' : '匿名管道通信'}</p>
+          {status.shared_memory && status.ipc && <p>共享内存传输：{status.ipc.shared_responses.toLocaleString()} 次，{(status.ipc.shared_bytes / (1024 * 1024)).toFixed(2)} MiB</p>}</div>
       </section>
     );
   }

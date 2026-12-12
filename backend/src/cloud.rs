@@ -41,6 +41,8 @@ struct ManagedServer {
     root_id: String,
     listen: String,
     running: AtomicBool,
+    shared_memory: bool,
+    pipe_stats: Arc<crate::cloud_pipe::PipeStats>,
 }
 
 struct Desktop {
@@ -325,6 +327,19 @@ async fn start_server(state: &Arc<AppState>, listen: &str) -> Result<()> {
     let directory = state.engine.data_directory().join("cloudsync-server");
     fs::create_dir_all(&directory)?;
     crate::config::private_directory(&directory)?;
+    let mapping = if std::env::var_os("DOCUMENT_INDEXER_CLOUDSYNC_SHARED_MEMORY")
+        .as_deref() == Some(std::ffi::OsStr::new("0"))
+    {
+        None
+    } else {
+        match crate::cloud_shared_memory::Writer::create() {
+            Ok(mapping) => Some(mapping),
+            Err(error) => {
+                tracing::warn!("共享内存不可用，使用匿名管道：{error:#}");
+                None
+            }
+        }
+    };
     let mut command = tokio::process::Command::new(executable);
     command
         .arg("server")
@@ -336,6 +351,7 @@ async fn start_server(state: &Arc<AppState>, listen: &str) -> Result<()> {
         .arg(listen.to_string())
         .env("CLOUDSYNC_TOKEN", token)
         .env("CLOUDSYNC_DOCUMENT_INDEXER_PIPE", "1")
+        .env_remove(crate::cloud_shared_memory::ENV)
         .env_remove("CLOUDSYNC_DOCUMENT_INDEXER_URL")
         .env_remove("CLOUDSYNC_DOCUMENT_INDEXER_TOKEN")
         .env_remove("CLOUDSYNC_DESKTOP_PROFILE")
@@ -344,6 +360,9 @@ async fn start_server(state: &Arc<AppState>, listen: &str) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    if let Some(mapping) = &mapping {
+        command.env(crate::cloud_shared_memory::ENV, mapping.name());
+    }
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
     let mut child = command.spawn().context("无法启动 CloudSync 服务端")?;
@@ -353,6 +372,8 @@ async fn start_server(state: &Arc<AppState>, listen: &str) -> Result<()> {
         root_id,
         listen: listen.to_string(),
         running: AtomicBool::new(true),
+        shared_memory: mapping.is_some(),
+        pipe_stats: Arc::new(crate::cloud_pipe::PipeStats::default()),
     });
     state
         .cloud
@@ -360,12 +381,13 @@ async fn start_server(state: &Arc<AppState>, listen: &str) -> Result<()> {
         .set(server.clone())
         .map_err(|_| anyhow::anyhow!("CloudSync 服务端已配置"))?;
     let state_clone = state.clone();
+    let stats = server.pipe_stats.clone();
     let task = tokio::spawn(async move {
         tokio::select! {
             result = child.wait() => {
                 tracing::info!("CloudSync 服务端已退出：{result:?}");
             }
-            result = crate::cloud_pipe::run(state_clone, input, output) => {
+            result = crate::cloud_pipe::run(state_clone, input, output, mapping, stats) => {
                 if let Err(error) = result {
                     tracing::warn!("CloudSync 管道连接已关闭：{error}");
                 }
@@ -399,6 +421,8 @@ pub(crate) async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
             "configured": true,
             "mode": "server",
             "transport": "pipe",
+            "shared_memory": server.shared_memory,
+            "ipc": server.pipe_stats.snapshot(),
             "running": server.running.load(Ordering::Acquire),
             "root_id": server.root_id,
             "server": server.listen,
