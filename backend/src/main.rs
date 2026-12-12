@@ -145,6 +145,7 @@ async fn run(data_lock: &mut Option<std::fs::File>) -> Result<()> {
             allowed_origin.sort();
             allowed_origin.dedup();
             let state = AppState::open(&data_dir, token, allowed_host, allowed_origin)?;
+            state.configure_cloud().await?;
             state.start_embedding_worker();
             state.start_layout_maintenance();
             let browser_ip = if address.ip().is_unspecified() {
@@ -167,6 +168,7 @@ async fn run(data_lock: &mut Option<std::fs::File>) -> Result<()> {
                 })
                 .await;
             state.shutdown.cancel();
+            state.stop_cloud().await;
             result?;
             Ok(())
         }

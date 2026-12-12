@@ -346,3 +346,48 @@ GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，并使�
 检索结果区分正文与图片语义；支持直接预览原始图片或常见文档压缩包中的内嵌图片，并在 PDF 预览中定位语义来源所在页。浏览器原始文件下载通过流式传输完成，不需要在前端缓存整个文件。
 
 在 macOS 上部署 LibreOffice 版式转换时，建议安装支持中文的字体，例如 `brew install --cask font-noto-sans-cjk-sc`，以提高中文文档的字体覆盖率。
+
+## CloudSync 桌面同步与云端索引
+
+使用 CloudSync 原生服务器和客户端，可以将同步目录作为 DocumentIndexer
+资料库使用。客户端自动启动同步进程，保留本地全文检索；经典检索及混合
+检索中的全文检索部分会查询云端索引。云端索引暂不可用时继续使用本地
+索引。资料库页面提供同步进程状态与立即同步操作。
+
+### 服务端
+
+在 CloudSync 服务器所在计算机运行独立的 DocumentIndexer 进程：
+
+- `DOCUMENT_INDEXER_CLOUD_EXPORT_ROOT`：CloudSync 服务器工作区的绝对路径。
+- `DOCUMENT_INDEXER_TOKEN`：独立的访问令牌，至少 24 个字符。
+- 将 DocumentIndexer 的数据目录放在工作区之外，并绑定回环地址。
+
+在 CloudSync 服务器设置 `CLOUDSYNC_DOCUMENT_INDEXER_URL=http://127.0.0.1:9140`，
+并将 `CLOUDSYNC_DOCUMENT_INDEXER_TOKEN` 设置为上述 DocumentIndexer 令牌。
+CloudSync 通过原有访问令牌验证桌面客户端请求。
+
+### 桌面端
+
+安装 CloudSync 原生可执行文件，在启动 DocumentIndexer 前设置：
+
+| 环境变量 | 含义 |
+| --- | --- |
+| `DOCUMENT_INDEXER_CLOUDSYNC_EXECUTABLE` | CloudSync 可执行文件的绝对路径 |
+| `DOCUMENT_INDEXER_CLOUDSYNC_ROOT` | 已创建的本机同步目录 |
+| `DOCUMENT_INDEXER_CLOUDSYNC_URL` | CloudSync 服务器地址，例如 https://sync.example.com |
+| `CLOUDSYNC_TOKEN` | CloudSync 服务器的访问令牌 |
+
+随后运行 `document-indexer serve --open`。同步状态保存在应用数据目录的
+`cloudsync` 子目录中；应用数据目录必须位于同步目录之外。使用原生双向
+同步模式，首次运行会按照 CloudSync 的冲突处理规则合并两端文件。
+停止 DocumentIndexer 服务时会停止其启动的同步进程。
+
+文件列表及搜索结果会优先读取云端缩略图。客户端根据本地文件的修改时间、
+大小和已有同步记录判断对应的云端版本；读取缩略图时无需重新计算原始文件
+的内容哈希。如果云端服务不可用、文件版本已变化或不存在云端缩略图，则
+生成本地缩略图。PNG 使用内置解码器，PDF 使用 Poppler，Office 优先提取
+文档内嵌缩略图，也可使用已配置的 LibreOffice 和 Poppler 生成首页缩略图。
+JPEG、GIF、WebP 等图片可通过 ImageMagick（可选设置
+`DOCUMENT_INDEXER_IMAGEMAGICK` 为 magick 的绝对路径）生成缩略图，
+桌面浏览器也可以使用内置图片解码器处理常见图片。本地及云端均无法生成
+缩略图时显示文件类型图标。缩略图最长边为 256 像素，内嵌 JPEG 保留原图。

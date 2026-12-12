@@ -17,6 +17,7 @@ import type { IndexJob, SourceRoot, Status } from './types';
 import { api, errorText, post } from './api';
 import type { Notify } from './App';
 import DirectoryBrowser from './DirectoryBrowser';
+import CloudSyncPanel from './CloudSyncPanel';
 import {
   Button,
   EmptyState,
@@ -148,6 +149,7 @@ export default function LibraryView({
             </Button>
           }
         />
+        <CloudSyncPanel />
         <div className="stats-grid">
           {stats.map((stat) => (
             <div className="stat-card" key={stat.title}>

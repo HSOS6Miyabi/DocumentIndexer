@@ -139,6 +139,9 @@ impl Write for LimitedBuffer {
 }
 
 pub(crate) fn indexed_path(engine: &Engine, id: &str) -> Result<PathBuf> {
+    if let Some(path) = crate::cloud::local_document_path(engine, id)? {
+        return Ok(path);
+    }
     let (root_id, path) = engine.document_location(id)?.context("索引文档不存在")?;
     let root = root_path(engine, &root_id)?;
     let path = FsPath::new(&path);

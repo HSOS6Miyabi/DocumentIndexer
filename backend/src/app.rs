@@ -32,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 pub struct AppState {
     pub engine: Arc<Engine>,
+    pub(crate) cloud: crate::cloud::CloudState,
+    pub(crate) thumbnails: crate::thumbnail::ThumbnailStore,
     pub config: Arc<ConfigStore>,
     pub providers: ProviderClient,
     pub conversations: ConversationStore,
@@ -64,6 +66,8 @@ impl AppState {
         let monitor = Arc::new(spawn_monitor(engine.clone(), config.current.clone())?);
         Ok(Arc::new(Self {
             engine,
+            cloud: Default::default(),
+            thumbnails: Default::default(),
             config,
             providers: ProviderClient::new()?,
             conversations: ConversationStore::open(directory)?,
@@ -82,6 +86,14 @@ impl AppState {
             allowed_hosts,
             allowed_origins,
         }))
+    }
+
+    pub async fn configure_cloud(self: &Arc<Self>) -> Result<()> {
+        crate::cloud::configure(self).await
+    }
+
+    pub async fn stop_cloud(&self) {
+        self.cloud.stop().await;
     }
 
     pub fn start_layout_maintenance(self: &Arc<Self>) {
@@ -319,6 +331,13 @@ pub fn router(state: Arc<AppState>) -> Router {
     let mcp_service = crate::mcp::http_service(state.clone());
     Router::new()
         .route("/api/status", get(status))
+        .route("/api/cloud/status", get(crate::cloud::status))
+        .route("/api/cloud/sync", post(crate::cloud::sync_now))
+        .route("/api/cloud-export/search", post(crate::cloud::export_search))
+        .route("/api/cloud-export/document", get(crate::cloud::export_document))
+        .route("/api/cloud-export/thumbnail", get(crate::thumbnail::export))
+        .route("/api/roots/{id}/thumbnail", get(crate::thumbnail::original))
+        .route("/api/documents/{id}/thumbnail", get(crate::thumbnail::indexed))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ocr/capabilities", get(ocr_capabilities))
         .route("/api/recovery", get(crate::recovery::list))
@@ -702,6 +721,9 @@ async fn document(
     let offset = request.offset.unwrap_or(0);
     if !(1..=100_000).contains(&limit) || offset > 32 * 1024 * 1024 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "分页参数超出范围".into()));
+    }
+    if crate::cloud::is_cloud_id(&id) {
+        return Ok(Json(crate::cloud::read_document(&state, &id, offset, limit, request.revision.as_deref()).await?));
     }
     let engine = state.engine.clone();
     Ok(Json(

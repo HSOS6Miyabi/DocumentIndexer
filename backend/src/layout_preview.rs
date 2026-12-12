@@ -348,7 +348,7 @@ fn configure_macos_fonts(
     Ok(())
 }
 
-fn convert(
+pub(crate) fn convert(
     renderer: &FsPath,
     data_directory: &FsPath,
     extension: &str,

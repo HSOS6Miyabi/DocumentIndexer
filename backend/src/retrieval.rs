@@ -94,11 +94,15 @@ pub(crate) async fn search_with_config(
     };
     let (lexical, vector) = tokio::join!(keyword_future, vector_future);
     let mut lexical = lexical?;
+    if request.mode != "vector" && !vector_only {
+        crate::cloud::augment_keyword(&state, &request, &mut lexical, candidate_k, &mut warnings).await;
+    }
     let (vector, fusion_weight) = match vector {
         Ok(results) => (results, vector_weight),
         Err(error) if hybrid => {
             if vector_only {
                 lexical = keyword_search().await?;
+                crate::cloud::augment_keyword(&state, &request, &mut lexical, candidate_k, &mut warnings).await;
             }
             warnings.push(format!("向量检索暂不可用，本次已使用全文检索：{error}"));
             (vec![], 0.0)

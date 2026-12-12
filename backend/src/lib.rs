@@ -18,3 +18,5 @@ mod recovery;
 pub mod retrieval;
 pub mod types;
 mod vision;
+mod cloud;
+mod thumbnail;

@@ -1,0 +1,317 @@
+use crate::{
+    app::{ApiError, ApiResult, AppState, blocking},
+    cloud::{self, ExportFile, Version},
+    file_manager::selected,
+    file_metadata::read_preview_file,
+    office_preview::indexed_path,
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{Cursor, Read},
+    path::{Path as FsPath, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub(crate) const MAX_THUMBNAIL: usize = 1024 * 1024;
+const MAX_SOURCE: u64 = 64 * 1024 * 1024;
+const EDGE: u32 = 256;
+const CACHE_ENTRIES: usize = 128;
+type Image = (Vec<u8>, &'static str);
+
+#[derive(Default)]
+pub(crate) struct ThumbnailStore {
+    cache: Mutex<VecDeque<(PathBuf, Version, Image)>>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Original {
+    path: String,
+}
+
+fn missing() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "缩略图不可用".into())
+}
+
+fn image_response(image: Image, source: &'static str) -> Response {
+    ([
+        (header::CONTENT_TYPE.as_str(), image.1),
+        (header::CACHE_CONTROL.as_str(), "private, no-store"),
+        ("x-thumbnail-source", source),
+    ], Body::from(image.0)).into_response()
+}
+
+fn resize_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info()?;
+    let info = reader.info();
+    ensure!(
+        info.width > 0 && info.height > 0
+            && u64::from(info.width) * u64::from(info.height) <= 16_000_000,
+        "图片尺寸超出限制"
+    );
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels)?;
+    let channels = match frame.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => anyhow::bail!("不支持此 PNG 色彩格式"),
+    };
+    let longest = frame.width.max(frame.height).max(EDGE);
+    let width = (frame.width * EDGE / longest).max(1);
+    let height = (frame.height * EDGE / longest).max(1);
+    let mut scaled = Vec::with_capacity((width * height) as usize * channels);
+    for y in 0..height {
+        let source_y = y * frame.height / height;
+        for x in 0..width {
+            let source_x = x * frame.width / width;
+            let offset = source_y as usize * frame.line_size + source_x as usize * channels;
+            scaled.extend_from_slice(&pixels[offset..offset + channels]);
+        }
+    }
+    let mut output = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut output, width, height);
+        encoder.set_color(frame.color_type);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&scaled)?;
+    }
+    Ok(output)
+}
+
+fn rasterize(state: &AppState, bytes: &[u8], pdf: bool, extension: &str) -> Result<Image> {
+    let directory = crate::ocr::workspace(state.engine.data_directory())?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    if pdf {
+        let renderer = crate::ocr::executable("DOCUMENT_INDEXER_PDFTOPPM", "pdftoppm")
+            .context("PDF 缩略图需要 Poppler")?;
+        fs::write(directory.path().join("source.pdf"), bytes)?;
+        crate::ocr::run(
+            &renderer,
+            directory.path(),
+            &["-f", "1", "-l", "1", "-singlefile", "-scale-to", "256", "-png", "source.pdf", "thumb"],
+            "thumb.png",
+            MAX_THUMBNAIL as u64,
+            deadline,
+            &state.shutdown,
+        )?;
+    } else {
+        let renderer = crate::ocr::executable("DOCUMENT_INDEXER_IMAGEMAGICK", "magick")
+            .context("此图片格式需要 ImageMagick")?;
+        let coder = match extension {
+            "jpg" | "jpeg" => "jpeg",
+            "gif" => "gif",
+            "webp" => "webp",
+            "bmp" => "bmp",
+            "tif" | "tiff" => "tiff",
+            "png" => "png",
+            _ => anyhow::bail!("不支持此图片格式"),
+        };
+        fs::write(directory.path().join("source"), bytes)?;
+        let input = format!("{coder}:source[0]");
+        crate::ocr::run(
+            &renderer,
+            directory.path(),
+            &[
+                "-limit", "memory", "128MiB", "-limit", "map", "128MiB",
+                "-limit", "disk", "0", "-limit", "time", "10",
+                &input, "-auto-orient", "-thumbnail", "256x256>", "-strip", "PNG:thumb.png",
+            ],
+            "thumb.png",
+            MAX_THUMBNAIL as u64,
+            deadline,
+            &state.shutdown,
+        )?;
+    }
+    let output = read_preview_file(&directory.path().join("thumb.png"), MAX_THUMBNAIL as u64)?;
+    Ok((resize_png(&output)?, "image/png"))
+}
+
+fn embedded_thumbnail(bytes: &[u8]) -> Result<Image> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    for name in ["docProps/thumbnail.jpeg", "docProps/thumbnail.jpg", "docProps/thumbnail.png", "Thumbnails/thumbnail.png"] {
+        let Ok(entry) = archive.by_name(name) else { continue };
+        if entry.size() > MAX_THUMBNAIL as u64 {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.take(MAX_THUMBNAIL as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= MAX_THUMBNAIL, "缩略图超过大小限制");
+        match crate::vision::mime(&bytes) {
+            Some("image/png") => return Ok((resize_png(&bytes)?, "image/png")),
+            Some("image/jpeg") => return Ok((bytes, "image/jpeg")),
+            _ => {}
+        }
+    }
+    anyhow::bail!("文档没有内嵌缩略图")
+}
+
+fn render(state: &AppState, path: &FsPath) -> Result<Image> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    let supported = matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "pdf"
+        | "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm"
+        | "xls" | "xlt" | "xlsx" | "xlsm" | "xltx" | "xltm" | "xlsb"
+        | "ppt" | "pps" | "pot" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm"
+        | "odt" | "odp" | "ods" | "rtf"
+    );
+    ensure!(supported, "不支持此文件格式");
+    let bytes = read_preview_file(path, MAX_SOURCE)?;
+    match extension.as_str() {
+        "png" => Ok((resize_png(&bytes)?, "image/png")),
+        "pdf" => rasterize(state, &bytes, true, &extension),
+        "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" => {
+            rasterize(state, &bytes, false, &extension)
+        }
+        _ => {
+            if let Ok(image) = embedded_thumbnail(&bytes) {
+                return Ok(image);
+            }
+            let renderer = std::env::var_os("DOCUMENT_INDEXER_OFFICE_RENDERER")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute() && p.is_file())
+                .context("Office 缩略图需要 LibreOffice")?;
+            let pdf = crate::layout_preview::convert(
+                &renderer,
+                state.engine.data_directory(),
+                &extension,
+                &bytes,
+                &state.shutdown,
+            )?;
+            rasterize(state, &pdf, true, "pdf")
+        }
+    }
+}
+
+fn local(state: &AppState, path: &FsPath, expected: &Version) -> Result<Image> {
+    ensure!(cloud::version(path, &expected.path)? == *expected, "文件版本已变化");
+    if let Ok(mut cache) = state.thumbnails.cache.lock()
+        && let Some(index) = cache.iter().position(|(p, v, _)| p == path && v == expected)
+        && let Some(entry) = cache.remove(index)
+    {
+        let image = entry.2.clone();
+        cache.push_back(entry);
+        return Ok(image);
+    }
+    let image = render(state, path)?;
+    ensure!(
+        image.0.len() <= MAX_THUMBNAIL && cloud::version(path, &expected.path)? == *expected,
+        "文件版本已变化或缩略图超过大小限制"
+    );
+    if let Ok(mut cache) = state.thumbnails.cache.lock() {
+        cache.retain(|(p, _, _)| p != path);
+        while cache.len() >= CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((path.into(), expected.clone(), image.clone()));
+    }
+    Ok(image)
+}
+
+async fn response(state: Arc<AppState>, root_id: String, relative: String, path: PathBuf) -> ApiResult<Response> {
+    let expected = cloud::version(&path, &relative)?;
+    if let Some(image) = cloud::remote_thumbnail(&state, &root_id, &expected).await
+        && cloud::version(&path, &relative).is_ok_and(|v| v == expected)
+    {
+        return Ok(image_response(image, "cloud"));
+    }
+    let permit = state.office_preview_slots.clone().acquire_owned().await
+        .map_err(|_| missing())?;
+    let result = blocking(move || {
+        let _permit = permit;
+        state.engine.with_file_read(|| {
+            let checked = selected(&state.engine, &root_id, &relative)?;
+            local(&state, &checked, &cloud::version(&checked, &relative)?)
+        })
+    }).await.map_err(|_| missing())?;
+    Ok(image_response(result, "local"))
+}
+
+pub(crate) async fn original(
+    State(state): State<Arc<AppState>>,
+    Path(root_id): Path<String>,
+    Query(request): Query<Original>,
+) -> ApiResult<Response> {
+    let engine = state.engine.clone();
+    let id = root_id.clone();
+    let relative = request.path;
+    let relative_clone = relative.clone();
+    let path = blocking(move || selected(&engine, &id, &relative_clone)).await?;
+    response(state, root_id, relative, path).await
+}
+
+pub(crate) async fn indexed(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let engine = state.engine.clone();
+    let (root_id, relative, path) = blocking(move || {
+        let path = indexed_path(&engine, &id)?;
+        let root_id = if cloud::is_cloud_id(&id) {
+            cloud::document_root_id(&id)?
+        } else {
+            engine.document_location(&id)?.context("文档不存在")?.0
+        };
+        let root = engine.registered_root_path(&root_id)?;
+        let relative = path.strip_prefix(&root)?.components()
+            .map(|p| p.as_os_str().to_str().context("文件路径无效"))
+            .collect::<Result<Vec<_>>>()?.join("/");
+        Ok((root_id, relative, path))
+    }).await?;
+    response(state, root_id, relative, path).await
+}
+
+pub(crate) async fn export(
+    State(state): State<Arc<AppState>>,
+    Query(request): Query<ExportFile>,
+) -> ApiResult<Response> {
+    let root_id = cloud::export_root(&state, &request.workspace)?;
+    let expected = request.version();
+    let permit = state.office_preview_slots.clone().acquire_owned().await
+        .map_err(|_| missing())?;
+    let image = blocking(move || {
+        let _permit = permit;
+        state.engine.with_file_read(|| {
+            let path = selected(&state.engine, &root_id, &expected.path)?;
+            if cloud::version(&path, &expected.path)? != expected {
+                return Ok(None);
+            }
+            let image = local(&state, &path, &expected)?;
+            Ok(Some(image))
+        })
+    }).await.map_err(|_| missing())?;
+    Ok(image_response(image.ok_or_else(|| ApiError(StatusCode::CONFLICT, "文件版本已变化".into()))?, "cloud"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_thumbnail_preserves_aspect_ratio_and_bounds() -> Result<()> {
+        let mut image = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut image, 512, 128);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header()?.write_image_data(&vec![128; 512 * 128 * 3])?;
+        }
+        let thumbnail = resize_png(&image)?;
+        let reader = png::Decoder::new(Cursor::new(thumbnail)).read_info()?;
+        assert_eq!((reader.info().width, reader.info().height), (256, 64));
+        Ok(())
+    }
+}
