@@ -492,6 +492,34 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attached_medium_record_respects_filesystem_capacity() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("medium.png");
+        fs::write(&path, b"source")?;
+        let version = crate::cloud::version(&path, "medium.png")?;
+        let key = Key::new(&path, &version, None);
+        let value = image(6, 16 * 1024);
+        Cache::with_options(directory.path(), true, 16).put(&path, &version, key, &value);
+        let attached = crate::thumbnail_attached::read(&path, &version, Origin::Local)
+            .ok()
+            .and_then(|record| decode(key, record))
+            .is_some();
+        match std::env::var("DOCUMENT_INDEXER_TEST_XATTR_16K").as_deref() {
+            Ok("attached") => assert!(attached),
+            Ok("sqlite") => assert!(!attached),
+            _ => {}
+        }
+        let cache = Cache::with_options(directory.path(), true, 16);
+        assert_eq!(
+            cache.get(&path, &version, key).context("medium record")?,
+            value
+        );
+        assert_eq!(crate::cloud::version(&path, "medium.png")?, version);
+        Ok(())
+    }
+
     #[test]
     fn persistent_budget_and_memory_bound() -> Result<()> {
         let directory = tempfile::tempdir()?;

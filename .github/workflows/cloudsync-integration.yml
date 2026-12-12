@@ -86,3 +86,5 @@ jobs:
       - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }}
       - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }} --managed
       - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }} --managed --pipe-only
+      - if: runner.os != 'macOS'
+        run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }} --managed --attached

@@ -153,6 +153,10 @@ jobs:
           "DOCUMENT_INDEXER_TEST_OCR=1" >> $env:GITHUB_ENV
       - if: matrix.stage == 'checks'
         run: cargo test --workspace --locked
+      - name: Test thumbnail caches on ext4, XFS and Btrfs
+        if: matrix.stage == 'checks' && runner.os == 'Linux'
+        timeout-minutes: 10
+        run: bash scripts/test_thumbnail_filesystems.sh
       - if: matrix.stage == 'package'
         uses: actions/setup-node@v4
         with:
