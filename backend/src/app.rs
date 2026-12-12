@@ -333,6 +333,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/status", get(status))
         .route("/api/cloud/status", get(crate::cloud::status))
         .route("/api/cloud/sync", post(crate::cloud::sync_now))
+        .route("/api/cloud/pause", post(crate::cloud::pause))
         .route(
             "/api/cloud-export/search",
             post(crate::cloud::export_search),

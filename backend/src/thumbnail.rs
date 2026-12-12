@@ -36,6 +36,14 @@ pub(crate) struct ThumbnailStore {
 #[derive(Deserialize)]
 pub(crate) struct Original {
     path: String,
+    #[serde(default)]
+    local_only: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Indexed {
+    #[serde(default)]
+    local_only: bool,
 }
 
 fn missing() -> ApiError {
@@ -45,9 +53,9 @@ fn missing() -> ApiError {
 fn image_response(image: Image, source: &'static str) -> Response {
     (
         [
-            (header::CONTENT_TYPE.as_str(), image.1),
-            (header::CACHE_CONTROL.as_str(), "private, no-store"),
-            ("x-thumbnail-source", source),
+            (header::CONTENT_TYPE, image.1),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::HeaderName::from_static("x-thumbnail-source"), source),
         ],
         Body::from(image.0),
     )
@@ -305,9 +313,11 @@ async fn response(
     root_id: String,
     relative: String,
     path: PathBuf,
+    local_only: bool,
 ) -> ApiResult<Response> {
     let expected = cloud::version(&path, &relative)?;
-    if let Some(image) = cloud::remote_thumbnail(&state, &root_id, &expected).await
+    if !local_only
+        && let Some(image) = cloud::remote_thumbnail(&state, &root_id, &expected).await
         && cloud::version(&path, &relative).is_ok_and(|v| v == expected)
     {
         return Ok(image_response(image, "cloud"));
@@ -340,12 +350,13 @@ pub(crate) async fn original(
     let relative = request.path;
     let relative_clone = relative.clone();
     let path = blocking(move || selected(&engine, &id, &relative_clone)).await?;
-    response(state, root_id, relative, path).await
+    response(state, root_id, relative, path, request.local_only).await
 }
 
 pub(crate) async fn indexed(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(request): Query<Indexed>,
 ) -> ApiResult<Response> {
     let engine = state.engine.clone();
     let (root_id, relative, path) = blocking(move || {
@@ -365,7 +376,7 @@ pub(crate) async fn indexed(
         Ok((root_id, relative, path))
     })
     .await?;
-    response(state, root_id, relative, path).await
+    response(state, root_id, relative, path, request.local_only).await
 }
 
 pub(crate) async fn export(

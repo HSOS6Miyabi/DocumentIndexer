@@ -498,10 +498,15 @@ async fn prepare(
                 )?;
                 (root_id, path)
             } else {
-                let (root_id, _) = state
-                    .engine
-                    .document_location(&id)?
-                    .context("索引文档不存在")?;
+                let root_id = if crate::cloud::is_cloud_id(&id) {
+                    crate::cloud::document_root_id(&id)?
+                } else {
+                    state
+                        .engine
+                        .document_location(&id)?
+                        .context("索引文档不存在")?
+                        .0
+                };
                 (root_id, indexed_path(&state.engine, &id)?)
             };
             let extension = path

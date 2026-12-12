@@ -269,10 +269,12 @@ pub(crate) async fn configure(state: &Arc<AppState>) -> Result<()> {
             }
             _ = shutdown.cancelled() => {
                 if child.try_wait().ok().flatten().is_none() {
-                    let _ = fs::write(desktop.state.join("stop.request"), b"");
+                    let stop = desktop.state.join("stop.request");
+                    let _ = fs::write(&stop, b"");
                     if tokio::time::timeout(Duration::from_secs(10), child.wait()).await.is_err() {
                         let _ = child.kill().await;
                     }
+                    let _ = fs::remove_file(stop);
                 }
             }
         }
@@ -300,6 +302,7 @@ pub(crate) async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
         Some(desktop) => json!({
             "configured": true,
             "running": desktop.running.load(Ordering::Acquire),
+            "paused": desktop.state.join("pause.request").exists(),
             "root_id": desktop.root_id,
             "server": desktop.endpoint,
         }),
@@ -321,6 +324,37 @@ pub(crate) async fn sync_now(State(state): State<Arc<AppState>>) -> ApiResult<Js
     }
     fs::write(desktop.state.join("sync.request"), b"").map_err(anyhow::Error::from)?;
     Ok(Json(json!({"accepted": true})))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Pause {
+    paused: bool,
+}
+
+pub(crate) async fn pause(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<Pause>,
+) -> ApiResult<Json<Value>> {
+    let desktop = state
+        .cloud
+        .desktop
+        .get()
+        .context("尚未配置 CloudSync 客户端")?;
+    if !desktop.running.load(Ordering::Acquire) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "CloudSync 客户端未运行".into(),
+        ));
+    }
+    let path = desktop.state.join("pause.request");
+    if request.paused {
+        fs::write(&path, b"").map_err(anyhow::Error::from)?;
+    } else if let Err(error) = fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(anyhow::Error::from(error).into());
+    }
+    Ok(Json(json!({"paused": request.paused})))
 }
 
 impl Desktop {
@@ -634,8 +668,7 @@ pub(crate) async fn augment_keyword(
                     snippet: hit.snippet,
                     chunk_id,
                     chunk_index: hit.chunk_index,
-                    // A cloud chunk ID does not identify a local embedded image.
-                    visual_source: None,
+                    visual_source: hit.visual_source,
                     score: hit.score,
                     lexical_score: Some(hit.score),
                     ..Default::default()
@@ -654,7 +687,18 @@ pub(crate) async fn augment_keyword(
     merge_keyword(local, mapped, candidate_k);
 }
 
-fn merge_keyword(local: &mut Vec<SearchHit>, remote: Vec<SearchHit>, limit: usize) {
+fn merge_keyword(local: &mut Vec<SearchHit>, mut remote: Vec<SearchHit>, limit: usize) {
+    for hit in &mut remote {
+        if let Some(existing) = local.iter().find(|existing| {
+            existing.root_id == hit.root_id
+                && existing.path == hit.path
+                && existing.chunk_index == hit.chunk_index
+                && existing.text == hit.text
+        }) {
+            hit.document_id.clone_from(&existing.document_id);
+            hit.chunk_id.clone_from(&existing.chunk_id);
+        }
+    }
     let mut local_hits = std::mem::take(local).into_iter().peekable();
     let mut remote_hits = remote.into_iter().peekable();
     let mut seen = HashSet::new();
@@ -704,6 +748,7 @@ pub(crate) async fn read_document(
     let response = desktop
         .request(reqwest::Method::GET, "/v1/index/document")
         .query(&reference.version)
+        .query(&[("hash", &reference.hash)])
         .query(&[("offset", offset), ("limit", limit)])
         .query(&revision.map(|r| vec![("revision", r)]).unwrap_or_default())
         .send()
@@ -730,13 +775,14 @@ pub(crate) async fn remote_thumbnail(
     }
     let local = local.clone();
     let lookup = desktop.clone();
-    let (remote, _) = tokio::task::spawn_blocking(move || lookup.observed_version(&local))
+    let (remote, hash) = tokio::task::spawn_blocking(move || lookup.observed_version(&local))
         .await
         .ok()?
         .ok()?;
     let response = desktop
         .request(reqwest::Method::GET, "/v1/thumbnail")
         .query(&remote)
+        .query(&[("hash", &hash)])
         .timeout(Duration::from_secs(4))
         .send()
         .await
