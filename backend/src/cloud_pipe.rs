@@ -172,7 +172,11 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_or_truncated_frame_is_rejected() {
-        assert!(read_frame(&mut [255, 255, 255, 255].as_slice()).await.is_err());
+        assert!(
+            read_frame(&mut [255, 255, 255, 255].as_slice())
+                .await
+                .is_err()
+        );
         assert!(read_frame(&mut [9, 0].as_slice()).await.is_err());
         assert!(read_frame(&mut [].as_slice()).await.unwrap().is_none());
     }
