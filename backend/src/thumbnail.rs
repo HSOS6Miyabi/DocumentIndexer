@@ -445,7 +445,11 @@ async fn pdf_source(
     })
     .await
     .map_err(|_| missing())?;
-    Ok(([(header::CONTENT_TYPE, "application/pdf")], Body::from(bytes)).into_response())
+    Ok((
+        [(header::CONTENT_TYPE, "application/pdf")],
+        Body::from(bytes),
+    )
+        .into_response())
 }
 
 pub(crate) async fn original_pdf(

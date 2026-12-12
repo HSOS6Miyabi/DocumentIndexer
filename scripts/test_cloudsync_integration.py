@@ -154,7 +154,7 @@ def run(document_indexer, cloudsync):
                     assert struct.unpack(">II", image[16:24]) == (256, 64)
                     return image
 
-                until("cloud thumbnail", cloud_thumbnail)
+                first_thumbnail = until("cloud thumbnail", cloud_thumbnail)
                 # A client-side edit is immediately detected by metadata, even
                 # before the next synchronization pass observes its new bytes.
                 json_request(desktop_url, "/api/cloud/pause", DESKTOP_TOKEN, {"paused": True})
@@ -163,6 +163,8 @@ def run(document_indexer, cloudsync):
                 headers, image = request(desktop_url, thumbnail, DESKTOP_TOKEN)
                 assert headers.get("x-thumbnail-source") == "local", headers
                 assert struct.unpack(">II", image[16:24]) == (256, 64)
+                assert image != first_thumbnail
+                local_thumbnail = image
                 json_request(desktop_url, "/api/cloud/pause", DESKTOP_TOKEN, {"paused": False})
                 (local_root / "upload.txt").write_text("desktop upload", encoding="utf-8")
                 json_request(desktop_url, "/api/cloud/sync", DESKTOP_TOKEN, {})
@@ -170,11 +172,13 @@ def run(document_indexer, cloudsync):
                       and (server_root / "upload.txt").read_text() == "desktop upload")
                 until("image update", lambda: (server_root / "image.png").read_bytes()
                       == (local_root / "image.png").read_bytes())
-                until("updated cloud thumbnail", cloud_thumbnail)
+                updated_thumbnail = until("updated cloud thumbnail", cloud_thumbnail)
+                assert updated_thumbnail == local_thumbnail
                 terminate(indexer)
                 headers, image = request(desktop_url, thumbnail, DESKTOP_TOKEN)
                 assert headers.get("x-thumbnail-source") == "local", headers
                 assert struct.unpack(">II", image[16:24]) == (256, 64)
+                assert image == updated_thumbnail
                 print("CloudSync desktop integration passed")
             except BaseException:
                 for log in logs:

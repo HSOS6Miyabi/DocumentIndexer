@@ -350,7 +350,8 @@ GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，并使�
 ## CloudSync 桌面同步与云端索引
 
 使用 CloudSync 原生服务器和客户端，可以将同步目录作为 DocumentIndexer
-资料库使用。客户端自动启动同步进程，保留本地全文检索；经典检索及混合
+资料库使用。服务器端运行 CloudSync Server 和独立的 DocumentIndexer 索引服务，
+桌面端运行 DocumentIndexer 及其启动的 CloudSync 客户端。客户端自动启动同步进程，保留本地全文检索；经典检索及混合
 检索中的全文检索部分会查询云端索引。云端索引暂不可用时继续使用本地
 索引。资料库页面提供同步进程状态、立即同步、暂停和恢复同步操作。
 
