@@ -4,6 +4,7 @@ use crate::{
     file_manager::selected,
     file_metadata::read_preview_file,
     office_preview::indexed_path,
+    thumbnail_cache::{Cache, Image as CachedImage, Key},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -14,31 +15,40 @@ use axum::{
 };
 use serde::Deserialize;
 use std::{
-    collections::VecDeque,
     fs,
     io::{Cursor, Read},
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-pub(crate) const MAX_THUMBNAIL: usize = 1024 * 1024;
+pub(crate) const MAX_THUMBNAIL: usize = crate::thumbnail_cache::MAX_IMAGE;
 const MAX_SOURCE: u64 = 64 * 1024 * 1024;
 const EDGE: u32 = 256;
-const CACHE_ENTRIES: usize = 128;
 type Image = (Vec<u8>, &'static str);
 
 pub(crate) struct ThumbnailStore {
-    cache: Mutex<VecDeque<(PathBuf, Version, Image)>>,
+    pub(crate) cache: Cache,
     slots: Arc<tokio::sync::Semaphore>,
+    requests: [tokio::sync::Mutex<()>; 64],
 }
 
-impl Default for ThumbnailStore {
-    fn default() -> Self {
+impl ThumbnailStore {
+    pub(crate) fn open(directory: &FsPath) -> Self {
         Self {
-            cache: Mutex::new(VecDeque::new()),
+            cache: Cache::open(directory),
             slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            requests: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         }
+    }
+
+    async fn lock(&self, root: &str, path: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(root.as_bytes());
+        hash.update(&[0]);
+        hash.update(path.as_bytes());
+        let index = usize::from(hash.finalize().as_bytes()[0]) % self.requests.len();
+        self.requests[index].lock().await
     }
 }
 
@@ -59,7 +69,7 @@ fn missing() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "缩略图不可用".into())
 }
 
-fn image_response(image: Image, source: &'static str) -> Response {
+fn image_response(image: CachedImage, source: &'static str) -> Response {
     (
         [
             (header::CONTENT_TYPE, image.1),
@@ -263,6 +273,13 @@ fn render(state: &AppState, path: &FsPath) -> Result<Image> {
             | "rtf"
     );
     ensure!(supported, "不支持此文件格式");
+    #[cfg(windows)]
+    if let Some(bytes) = crate::thumbnail_windows::cached(path)
+        && let Ok(bytes) = resize_png(&bytes)
+        && bytes.len() <= MAX_THUMBNAIL
+    {
+        return Ok((bytes, "image/png"));
+    }
     let bytes = read_preview_file(path, MAX_SOURCE)?;
     match extension.as_str() {
         "png" => Ok((resize_png(&bytes)?, "image/png")),
@@ -294,33 +311,24 @@ fn render(state: &AppState, path: &FsPath) -> Result<Image> {
     }
 }
 
-fn local(state: &AppState, path: &FsPath, expected: &Version) -> Result<Image> {
+fn local(state: &AppState, path: &FsPath, expected: &Version) -> Result<CachedImage> {
     ensure!(
         cloud::version(path, &expected.path)? == *expected,
         "文件版本已变化"
     );
-    if let Ok(mut cache) = state.thumbnails.cache.lock()
-        && let Some(index) = cache
-            .iter()
-            .position(|(p, v, _)| p == path && v == expected)
-        && let Some(entry) = cache.remove(index)
-    {
-        let image = entry.2.clone();
-        cache.push_back(entry);
+    let key = Key::new(path, expected, None);
+    if let Some(image) = state.thumbnails.cache.get(path, expected, key) {
+        ensure!(cloud::version(path, &expected.path)? == *expected, "文件版本已变化");
         return Ok(image);
     }
-    let image = render(state, path)?;
+    let (bytes, mime) = render(state, path)?;
+    let image = (axum::body::Bytes::from(bytes), mime);
     ensure!(
         image.0.len() <= MAX_THUMBNAIL && cloud::version(path, &expected.path)? == *expected,
         "文件版本已变化或缩略图超过大小限制"
     );
-    if let Ok(mut cache) = state.thumbnails.cache.lock() {
-        cache.retain(|(p, _, _)| p != path);
-        while cache.len() >= CACHE_ENTRIES {
-            cache.pop_front();
-        }
-        cache.push_back((path.into(), expected.clone(), image.clone()));
-    }
+    state.thumbnails.cache.put(path, expected, key, &image);
+    ensure!(cloud::version(path, &expected.path)? == *expected, "文件版本已变化");
     Ok(image)
 }
 
@@ -331,9 +339,10 @@ async fn response(
     path: PathBuf,
     local_only: bool,
 ) -> ApiResult<Response> {
+    let _request = state.thumbnails.lock(&root_id, &relative).await;
     let expected = cloud::version(&path, &relative)?;
     if !local_only
-        && let Some(image) = cloud::remote_thumbnail(&state, &root_id, &expected).await
+        && let Some(image) = cloud::remote_thumbnail(&state, &root_id, &path, &expected).await
         && cloud::version(&path, &relative).is_ok_and(|v| v == expected)
     {
         return Ok(image_response(image, "cloud"));
@@ -345,7 +354,9 @@ async fn response(
         .acquire_owned()
         .await
         .map_err(|_| missing())?;
+    let worker = state.clone();
     let result = blocking(move || {
+        let state = worker;
         let _permit = permit;
         state.engine.with_file_read(|| {
             let checked = selected(&state.engine, &root_id, &relative)?;
@@ -473,6 +484,7 @@ pub(crate) async fn export(
 ) -> ApiResult<Response> {
     let root_id = cloud::export_root(&state, &request.workspace)?;
     let expected = request.version();
+    let _request = state.thumbnails.lock(&root_id, &expected.path).await;
     let permit = state
         .thumbnails
         .slots
@@ -480,7 +492,9 @@ pub(crate) async fn export(
         .acquire_owned()
         .await
         .map_err(|_| missing())?;
+    let worker = state.clone();
     let image = blocking(move || {
+        let state = worker;
         let _permit = permit;
         state.engine.with_file_read(|| {
             let path = selected(&state.engine, &root_id, &expected.path)?;

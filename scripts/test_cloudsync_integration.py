@@ -155,6 +155,7 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
         desktop_url = f"http://127.0.0.1:{desktop_port}"
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("DOCUMENT_INDEXER_", "CLOUDSYNC_"))}
+        env["DOCUMENT_INDEXER_WINDOWS_THUMBNAILS"] = "0"
         logs = []
 
         with contextlib.ExitStack() as stack:
@@ -292,8 +293,11 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                             return client.connect_ex(("127.0.0.1", sync_port)) != 0
                     until("managed server exit", server_stopped, timeout=20)
                 headers, image = request(desktop_url, thumbnail, DESKTOP_TOKEN)
-                assert headers.get("x-thumbnail-source") == "local", headers
+                assert headers.get("x-thumbnail-source") == "cloud", headers
                 assert struct.unpack(">II", image[16:24]) == (256, 64)
+                assert image == updated_thumbnail
+                headers, image = request(desktop_url, thumbnail + "&local_only=true", DESKTOP_TOKEN)
+                assert headers.get("x-thumbnail-source") == "local", headers
                 assert image == updated_thumbnail
                 mode = ("pipes only" if pipe_only else "shared memory and pipes") if managed else "independent services"
                 print("CloudSync integration passed:", mode)
