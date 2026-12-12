@@ -204,10 +204,16 @@ impl DocumentMcp {
         }
         let result = match &self.backend {
             Backend::Local(state) if crate::cloud::is_cloud_id(&args.document_id) => {
-                crate::cloud::read_document(state, &args.document_id, offset, limit, args.revision.as_deref())
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.1))
-                    .and_then(|page| Ok(serde_json::to_value(page)?))
+                crate::cloud::read_document(
+                    state,
+                    &args.document_id,
+                    offset,
+                    limit,
+                    args.revision.as_deref(),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!(error.1))
+                .and_then(|page| Ok(serde_json::to_value(page)?))
             }
             Backend::Local(state) => {
                 let engine = state.engine.clone();

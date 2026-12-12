@@ -314,7 +314,10 @@ pub(crate) async fn sync_now(State(state): State<Arc<AppState>>) -> ApiResult<Js
         .get()
         .context("尚未配置 CloudSync 客户端")?;
     if !desktop.running.load(Ordering::Acquire) {
-        return Err(ApiError(StatusCode::CONFLICT, "CloudSync 客户端未运行".into()));
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "CloudSync 客户端未运行".into(),
+        ));
     }
     fs::write(desktop.state.join("sync.request"), b"").map_err(anyhow::Error::from)?;
     Ok(Json(json!({"accepted": true})))
@@ -334,9 +337,12 @@ impl Desktop {
         )?;
         db.busy_timeout(Duration::from_millis(200))?;
         let endpoint: String =
-            db.query_row("SELECT value FROM meta WHERE key='endpoint'", [], |row| row.get(0))?;
-        let root: String =
-            db.query_row("SELECT value FROM meta WHERE key='root'", [], |row| row.get(0))?;
+            db.query_row("SELECT value FROM meta WHERE key='endpoint'", [], |row| {
+                row.get(0)
+            })?;
+        let root: String = db.query_row("SELECT value FROM meta WHERE key='root'", [], |row| {
+            row.get(0)
+        })?;
         ensure!(
             endpoint == self.endpoint && Path::new(&root) == self.root,
             "同步状态与当前工作区不匹配"
@@ -386,15 +392,16 @@ pub(crate) async fn bounded(mut response: reqwest::Response, limit: usize) -> Re
 }
 
 async fn json_response<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
-    Ok(serde_json::from_slice(&bounded(response.error_for_status()?, MAX_JSON).await?)?)
+    Ok(serde_json::from_slice(
+        &bounded(response.error_for_status()?, MAX_JSON).await?,
+    )?)
 }
 
 pub(crate) fn export_root(state: &AppState, workspace: &str) -> ApiResult<String> {
-    let id = state
-        .cloud
-        .export_root
-        .get()
-        .ok_or_else(|| ApiError(StatusCode::SERVICE_UNAVAILABLE, "云端索引服务未配置".into()))?;
+    let id =
+        state.cloud.export_root.get().ok_or_else(|| {
+            ApiError(StatusCode::SERVICE_UNAVAILABLE, "云端索引服务未配置".into())
+        })?;
     let root = state.engine.registered_root_path(id)?;
     if Path::new(workspace) != root {
         return Err(ApiError(StatusCode::FORBIDDEN, "工作区不匹配".into()));
@@ -441,13 +448,17 @@ pub(crate) async fn export_search(
         let mut exported = Vec::new();
         for hit in hits {
             let result = (|| -> Result<ExportHit> {
-                let (id, absolute) = engine.document_location(&hit.document_id)?.context("文件不存在")?;
+                let (id, absolute) = engine
+                    .document_location(&hit.document_id)?
+                    .context("文件不存在")?;
                 ensure!(id == root_id, "工作区不匹配");
                 let path = relative_path(&root, Path::new(&absolute))?;
                 let file = selected(engine, &root_id, &path)?;
                 Ok(ExportHit {
                     version: version(&file, &path)?,
-                    hash: engine.document_hash(&hit.document_id)?.context("索引不存在")?,
+                    hash: engine
+                        .document_hash(&hit.document_id)?
+                        .context("索引不存在")?,
                     title: hit.title,
                     extension: hit.extension,
                     text: hit.text.chars().take(16_000).collect(),
@@ -490,12 +501,9 @@ pub(crate) async fn export_document(
         }
         let id = document_id(&root_id, &path)?;
         let hash = engine.document_hash(&id)?.context("索引不存在")?;
-        let Some(mut page) = engine.get_document_page_checked(
-            &id,
-            offset,
-            limit,
-            request.revision.as_deref(),
-        )? else {
+        let Some(mut page) =
+            engine.get_document_page_checked(&id, offset, limit, request.revision.as_deref())?
+        else {
             return Ok(None);
         };
         if engine.document_hash(&id)?.as_deref() != Some(hash.as_str())
@@ -512,11 +520,11 @@ pub(crate) async fn export_document(
 }
 
 fn document_id(root_id: &str, path: &Path) -> Result<String> {
-    Ok(blake3::hash(
-        format!("{root_id}\0{}", path.to_str().context("文件路径无效")?).as_bytes(),
+    Ok(
+        blake3::hash(format!("{root_id}\0{}", path.to_str().context("文件路径无效")?).as_bytes())
+            .to_hex()
+            .to_string(),
     )
-    .to_hex()
-    .to_string())
 }
 
 pub(crate) fn is_cloud_id(id: &str) -> bool {
@@ -528,11 +536,16 @@ fn decode_id(id: &str) -> Result<Option<CloudId>> {
         return Ok(None);
     };
     ensure!(encoded.len() <= 32_768, "云端文档标识过长");
-    Ok(Some(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?))
+    Ok(Some(serde_json::from_slice(
+        &URL_SAFE_NO_PAD.decode(encoded)?,
+    )?))
 }
 
 fn encode_id(reference: &CloudId) -> Result<String> {
-    Ok(format!("{CLOUD_ID}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(reference)?)))
+    Ok(format!(
+        "{CLOUD_ID}{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(reference)?)
+    ))
 }
 
 pub(crate) fn document_root_id(id: &str) -> Result<String> {
@@ -563,7 +576,10 @@ pub(crate) async fn augment_keyword(
         return;
     };
     if !request.root_ids.is_empty() && !request.root_ids.contains(&desktop.root_id)
-        || request.directory.as_ref().is_some_and(|d| d.root_id != desktop.root_id)
+        || request
+            .directory
+            .as_ref()
+            .is_some_and(|d| d.root_id != desktop.root_id)
     {
         return;
     }
@@ -594,7 +610,10 @@ pub(crate) async fn augment_keyword(
                 let path = selected(&engine, &desktop.root_id, &hit.version.path)?;
                 let local = version(&path, &hit.version.path)?;
                 let (_, hash) = desktop.observed_version(&local)?;
-                ensure!(hash == hit.hash && local.size == hit.version.size, "文件版本已变化");
+                ensure!(
+                    hash == hit.hash && local.size == hit.version.size,
+                    "文件版本已变化"
+                );
                 let reference = CloudId {
                     root_id: desktop.root_id.clone(),
                     version: hit.version,
@@ -640,7 +659,10 @@ fn merge_keyword(local: &mut Vec<SearchHit>, remote: Vec<SearchHit>, limit: usiz
     let mut remote_hits = remote.into_iter().peekable();
     let mut seen = HashSet::new();
     while local.len() < limit && (local_hits.peek().is_some() || remote_hits.peek().is_some()) {
-        for hit in [remote_hits.next(), local_hits.next()].into_iter().flatten() {
+        for hit in [remote_hits.next(), local_hits.next()]
+            .into_iter()
+            .flatten()
+        {
             if local.len() == limit {
                 break;
             }
@@ -659,7 +681,11 @@ pub(crate) async fn read_document(
     revision: Option<&str>,
 ) -> ApiResult<DocumentPage> {
     let reference = decode_id(id)?.context("云端文档标识无效")?;
-    let desktop = state.cloud.desktop.get().context("CloudSync 客户端未配置")?;
+    let desktop = state
+        .cloud
+        .desktop
+        .get()
+        .context("CloudSync 客户端未配置")?;
     if reference.root_id != desktop.root_id {
         return Err(stale());
     }
@@ -722,7 +748,9 @@ pub(crate) async fn remote_thumbnail(
         "image/jpeg" => "image/jpeg",
         _ => return None,
     };
-    let bytes = bounded(response, crate::thumbnail::MAX_THUMBNAIL).await.ok()?;
+    let bytes = bounded(response, crate::thumbnail::MAX_THUMBNAIL)
+        .await
+        .ok()?;
     (crate::vision::mime(&bytes) == Some(mime)).then_some((bytes, mime))
 }
 
@@ -737,9 +765,18 @@ mod tests {
         fs::create_dir(&root)?;
         let db = Connection::open(directory.path().join("index.db"))?;
         db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT); CREATE TABLE client_entries(scope INTEGER,path TEXT,entry TEXT,PRIMARY KEY(scope,path));")?;
-        db.execute("INSERT INTO meta VALUES('root',?1),('endpoint','http://localhost:8080')", [root.to_str().unwrap()])?;
+        db.execute(
+            "INSERT INTO meta VALUES('root',?1),('endpoint','http://localhost:8080')",
+            [root.to_str().unwrap()],
+        )?;
         for (scope, modified) in [(1, 10), (2, 20)] {
-            db.execute("INSERT INTO client_entries VALUES(?1,'a.png',?2)", params![scope, json!({"kind":"file","hash":"same","size":12,"modified":modified}).to_string()])?;
+            db.execute(
+                "INSERT INTO client_entries VALUES(?1,'a.png',?2)",
+                params![
+                    scope,
+                    json!({"kind":"file","hash":"same","size":12,"modified":modified}).to_string()
+                ],
+            )?;
         }
         let desktop = Desktop {
             root,
@@ -750,7 +787,11 @@ mod tests {
             client: reqwest::Client::new(),
             running: AtomicBool::new(true),
         };
-        let mut local = Version { path: "a.png".into(), modified: "20".into(), size: 12 };
+        let mut local = Version {
+            path: "a.png".into(),
+            modified: "20".into(),
+            size: 12,
+        };
         assert_eq!(desktop.observed_version(&local)?.0.modified, "10");
         local.modified = "21".into();
         assert!(desktop.observed_version(&local).is_err());

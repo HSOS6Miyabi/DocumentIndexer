@@ -333,11 +333,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/status", get(status))
         .route("/api/cloud/status", get(crate::cloud::status))
         .route("/api/cloud/sync", post(crate::cloud::sync_now))
-        .route("/api/cloud-export/search", post(crate::cloud::export_search))
-        .route("/api/cloud-export/document", get(crate::cloud::export_document))
+        .route(
+            "/api/cloud-export/search",
+            post(crate::cloud::export_search),
+        )
+        .route(
+            "/api/cloud-export/document",
+            get(crate::cloud::export_document),
+        )
         .route("/api/cloud-export/thumbnail", get(crate::thumbnail::export))
         .route("/api/roots/{id}/thumbnail", get(crate::thumbnail::original))
-        .route("/api/documents/{id}/thumbnail", get(crate::thumbnail::indexed))
+        .route(
+            "/api/documents/{id}/thumbnail",
+            get(crate::thumbnail::indexed),
+        )
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ocr/capabilities", get(ocr_capabilities))
         .route("/api/recovery", get(crate::recovery::list))
@@ -723,7 +732,10 @@ async fn document(
         return Err(ApiError(StatusCode::BAD_REQUEST, "分页参数超出范围".into()));
     }
     if crate::cloud::is_cloud_id(&id) {
-        return Ok(Json(crate::cloud::read_document(&state, &id, offset, limit, request.revision.as_deref()).await?));
+        return Ok(Json(
+            crate::cloud::read_document(&state, &id, offset, limit, request.revision.as_deref())
+                .await?,
+        ));
     }
     let engine = state.engine.clone();
     Ok(Json(
