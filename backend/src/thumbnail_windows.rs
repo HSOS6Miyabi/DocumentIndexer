@@ -168,7 +168,7 @@ fn thumbnail(path: &Path, flags: i32) -> Result<Vec<u8>> {
     ensure!(rows == size.cy, "无法读取 Windows 缩略图像素");
     // ISharedBitmap owns the bitmap. Composite premultiplied alpha over white.
     let mut rgb = Vec::with_capacity(bgra.len() / 4 * 3);
-    for pixel in bgra.chunks_exact(4) {
+    for pixel in bgra.as_chunks::<4>().0 {
         let background = if format == 2 { 255 - pixel[3] } else { 0 };
         for channel in [pixel[2], pixel[1], pixel[0]] {
             rgb.push(channel.saturating_add(background));
