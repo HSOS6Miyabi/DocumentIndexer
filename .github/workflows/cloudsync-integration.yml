@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'backend/src/cloud.rs'
+      - 'backend/src/cloud_pipe.rs'
       - 'backend/src/thumbnail.rs'
       - 'backend/src/app.rs'
       - 'backend/src/main.rs'
@@ -40,7 +41,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: HSOS6Miyabi/CloudSync
-          ref: ${{ inputs.cloudsync_ref || 'f5e3adfa23215efe6510bc1951b33ebff00c8d00' }}
+          ref: ${{ inputs.cloudsync_ref || 'd05cd70608a7f5297bc4091e0cbfadb6b4d763f3' }}
           path: cloudsync-source
       - uses: actions/setup-node@v4
         with:
@@ -61,3 +62,4 @@ jobs:
       - run: cargo build --locked
         working-directory: cloudsync-source
       - run: python3 scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer --cloudsync cloudsync-source/target/debug/cloudsync
+      - run: python3 scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer --cloudsync cloudsync-source/target/debug/cloudsync --managed

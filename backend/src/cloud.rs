@@ -33,7 +33,14 @@ const CLOUD_ID: &str = "cloud-";
 pub(crate) struct CloudState {
     desktop: OnceLock<Arc<Desktop>>,
     export_root: OnceLock<String>,
+    managed_server: OnceLock<Arc<ManagedServer>>,
     agent: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+struct ManagedServer {
+    root_id: String,
+    listen: String,
+    running: AtomicBool,
 }
 
 struct Desktop {
@@ -192,6 +199,13 @@ pub(crate) async fn configure(state: &Arc<AppState>) -> Result<()> {
             .set(root.id)
             .map_err(|_| anyhow::anyhow!("云端索引服务已配置"))?;
     }
+    if let Some(listen) = std::env::var_os("DOCUMENT_INDEXER_CLOUDSYNC_SERVER_LISTEN") {
+        ensure!(
+            std::env::var_os("DOCUMENT_INDEXER_CLOUDSYNC_URL").is_none(),
+            "桌面客户端与 CloudSync 服务端应分别运行"
+        );
+        return start_server(state, listen.to_str().context("CloudSync 监听地址无效")?).await;
+    }
     let Some(endpoint) = std::env::var_os("DOCUMENT_INDEXER_CLOUDSYNC_URL") else {
         return Ok(());
     };
@@ -288,6 +302,88 @@ pub(crate) async fn configure(state: &Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
+async fn start_server(state: &Arc<AppState>, listen: &str) -> Result<()> {
+    let root_id = state
+        .cloud
+        .export_root
+        .get()
+        .context("请设置 DOCUMENT_INDEXER_CLOUD_EXPORT_ROOT")?
+        .clone();
+    let listen: std::net::SocketAddr = listen.parse().context("CloudSync 监听地址无效")?;
+    ensure!(listen.port() != 0, "CloudSync 监听端口不能为 0");
+    let root = state.engine.registered_root_path(&root_id)?;
+    let executable = PathBuf::from(
+        std::env::var_os("DOCUMENT_INDEXER_CLOUDSYNC_EXECUTABLE")
+            .context("缺少 DOCUMENT_INDEXER_CLOUDSYNC_EXECUTABLE")?,
+    );
+    ensure!(
+        executable.is_absolute() && executable.is_file(),
+        "请指定 CloudSync 可执行文件的绝对路径"
+    );
+    let token = std::env::var("CLOUDSYNC_TOKEN").context("缺少 CLOUDSYNC_TOKEN")?;
+    ensure!(token.len() >= 16, "CloudSync 令牌至少需要 16 个字符");
+    let directory = state.engine.data_directory().join("cloudsync-server");
+    fs::create_dir_all(&directory)?;
+    crate::config::private_directory(&directory)?;
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .arg("server")
+        .arg("--root")
+        .arg(&root)
+        .arg("--state")
+        .arg(&directory)
+        .arg("--listen")
+        .arg(listen.to_string())
+        .env("CLOUDSYNC_TOKEN", token)
+        .env("CLOUDSYNC_DOCUMENT_INDEXER_PIPE", "1")
+        .env_remove("CLOUDSYNC_DOCUMENT_INDEXER_URL")
+        .env_remove("CLOUDSYNC_DOCUMENT_INDEXER_TOKEN")
+        .env_remove("CLOUDSYNC_DESKTOP_PROFILE")
+        .env_remove("DOCUMENT_INDEXER_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let mut child = command.spawn().context("无法启动 CloudSync 服务端")?;
+    let input = child.stdout.take().context("CloudSync 输出管道不可用")?;
+    let output = child.stdin.take().context("CloudSync 输入管道不可用")?;
+    let server = Arc::new(ManagedServer {
+        root_id,
+        listen: listen.to_string(),
+        running: AtomicBool::new(true),
+    });
+    state
+        .cloud
+        .managed_server
+        .set(server.clone())
+        .map_err(|_| anyhow::anyhow!("CloudSync 服务端已配置"))?;
+    let state_clone = state.clone();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            result = child.wait() => {
+                tracing::info!("CloudSync 服务端已退出：{result:?}");
+            }
+            result = crate::cloud_pipe::run(state_clone, input, output) => {
+                if let Err(error) = result {
+                    tracing::warn!("CloudSync 管道连接已关闭：{error}");
+                }
+                if tokio::time::timeout(Duration::from_secs(12), child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                }
+            }
+        }
+        server.running.store(false, Ordering::Release);
+    });
+    *state
+        .cloud
+        .agent
+        .lock()
+        .map_err(|_| anyhow::anyhow!("同步进程状态不可用"))? = Some(task);
+    Ok(())
+}
+
 impl CloudState {
     pub(crate) async fn stop(&self) {
         let task = self.agent.lock().ok().and_then(|mut task| task.take());
@@ -298,9 +394,20 @@ impl CloudState {
 }
 
 pub(crate) async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if let Some(server) = state.cloud.managed_server.get() {
+        return Json(json!({
+            "configured": true,
+            "mode": "server",
+            "transport": "pipe",
+            "running": server.running.load(Ordering::Acquire),
+            "root_id": server.root_id,
+            "server": server.listen,
+        }));
+    }
     Json(match state.cloud.desktop.get() {
         Some(desktop) => json!({
             "configured": true,
+            "mode": "client",
             "running": desktop.running.load(Ordering::Acquire),
             "paused": desktop.state.join("pause.request").exists(),
             "root_id": desktop.root_id,

@@ -1,6 +1,7 @@
 """Exercise the real CloudSync server, sync agent and DocumentIndexer processes."""
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -75,7 +76,7 @@ def terminate(process):
             process.wait()
 
 
-def run(document_indexer, cloudsync):
+def run(document_indexer, cloudsync, managed=False):
     with tempfile.TemporaryDirectory(prefix="cloudsync-document-indexer-") as temporary:
         directory = Path(temporary)
         server_root = directory / "server-files"
@@ -112,17 +113,27 @@ def run(document_indexer, cloudsync):
                 return process
 
             try:
+                index_env = {"DOCUMENT_INDEXER_CLOUD_EXPORT_ROOT": str(server_root),
+                             "DOCUMENT_INDEXER_TOKEN": INDEX_TOKEN}
+                if managed:
+                    index_env.update({
+                        "DOCUMENT_INDEXER_CLOUDSYNC_EXECUTABLE": str(cloudsync),
+                        "DOCUMENT_INDEXER_CLOUDSYNC_SERVER_LISTEN": f"127.0.0.1:{sync_port}",
+                        "CLOUDSYNC_TOKEN": SYNC_TOKEN,
+                    })
                 indexer = start("index", document_indexer,
                                 ["serve", "--listen", f"127.0.0.1:{index_port}",
-                                 "--data-dir", str(directory / "index-state")],
-                                {"DOCUMENT_INDEXER_CLOUD_EXPORT_ROOT": str(server_root),
-                                 "DOCUMENT_INDEXER_TOKEN": INDEX_TOKEN})
+                                 "--data-dir", str(directory / "index-state")], index_env)
                 until("server index", lambda: json_request(index_url, "/api/status", INDEX_TOKEN)["documents"] >= 1)
-                start("sync", cloudsync,
-                      ["server", "--root", str(server_root), "--state", str(directory / "sync-state"),
-                       "--listen", f"127.0.0.1:{sync_port}", "--interval", "1"],
-                      {"CLOUDSYNC_TOKEN": SYNC_TOKEN, "CLOUDSYNC_DOCUMENT_INDEXER_URL": index_url,
-                       "CLOUDSYNC_DOCUMENT_INDEXER_TOKEN": INDEX_TOKEN})
+                if managed:
+                    status = json_request(index_url, "/api/cloud/status", INDEX_TOKEN)
+                    assert status["mode"] == "server" and status["transport"] == "pipe", status
+                else:
+                    start("sync", cloudsync,
+                          ["server", "--root", str(server_root), "--state", str(directory / "sync-state"),
+                           "--listen", f"127.0.0.1:{sync_port}", "--interval", "1"],
+                          {"CLOUDSYNC_TOKEN": SYNC_TOKEN, "CLOUDSYNC_DOCUMENT_INDEXER_URL": index_url,
+                           "CLOUDSYNC_DOCUMENT_INDEXER_TOKEN": INDEX_TOKEN})
                 until("cloud search", lambda: json_request(sync_url, "/v1/index/search", SYNC_TOKEN,
                                                            {"query": "cloudindexneedle"})["hits"])
                 start("desktop", document_indexer,
@@ -155,6 +166,13 @@ def run(document_indexer, cloudsync):
                     return image
 
                 first_thumbnail = until("cloud thumbnail", cloud_thumbnail)
+                def concurrent_query(i):
+                    if i % 2:
+                        return json_request(sync_url, "/v1/index/search", SYNC_TOKEN,
+                                            {"query": "cloudindexneedle"})["hits"][0]["title"] == "report.txt"
+                    return cloud_thumbnail() == first_thumbnail
+                with ThreadPoolExecutor(max_workers=6) as workers:
+                    assert all(workers.map(concurrent_query, range(12)))
                 # A client-side edit is immediately detected by metadata, even
                 # before the next synchronization pass observes its new bytes.
                 json_request(desktop_url, "/api/cloud/pause", DESKTOP_TOKEN, {"paused": True})
@@ -175,11 +193,17 @@ def run(document_indexer, cloudsync):
                 updated_thumbnail = until("updated cloud thumbnail", cloud_thumbnail)
                 assert updated_thumbnail == local_thumbnail
                 terminate(indexer)
+                if managed:
+                    def server_stopped():
+                        with socket.socket() as client:
+                            client.settimeout(1)
+                            return client.connect_ex(("127.0.0.1", sync_port)) != 0
+                    until("managed server exit", server_stopped, timeout=20)
                 headers, image = request(desktop_url, thumbnail, DESKTOP_TOKEN)
                 assert headers.get("x-thumbnail-source") == "local", headers
                 assert struct.unpack(">II", image[16:24]) == (256, 64)
                 assert image == updated_thumbnail
-                print("CloudSync desktop integration passed")
+                print("CloudSync integration passed:", "anonymous pipes" if managed else "independent services")
             except BaseException:
                 for log in logs:
                     print(f"\n--- {log.name} ---\n{log.read_text(errors='replace')[-12000:]}")
@@ -190,5 +214,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--document-indexer", type=Path, required=True)
     parser.add_argument("--cloudsync", type=Path, required=True)
+    parser.add_argument("--managed", action="store_true")
     args = parser.parse_args()
-    run(args.document_indexer.resolve(), args.cloudsync.resolve())
+    run(args.document_indexer.resolve(), args.cloudsync.resolve(), args.managed)

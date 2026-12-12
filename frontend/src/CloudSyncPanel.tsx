@@ -6,6 +6,7 @@ interface Status {
   configured: boolean;
   running: boolean;
   paused?: boolean;
+  mode?: 'client' | 'server';
   root_id?: string;
   server?: string;
 }
@@ -24,6 +25,14 @@ export default function CloudSyncPanel() {
     return () => { controller.abort(); window.clearInterval(timer); };
   }, []);
   if (!status?.configured) return null;
+  if (status.mode === 'server') {
+    return (
+      <section className="cloud-sync-panel root-card" aria-label="CloudSync">
+        <div><strong>CloudSync 同步服务</strong><p>{status.server}</p>
+          <p role="status">{status.running ? '同步服务进程正在运行' : '同步服务进程已停止'} · 匿名管道通信</p></div>
+      </section>
+    );
+  }
   async function sync(pause?: boolean) {
     setBusy(true);
     setMessage('');

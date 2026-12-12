@@ -1,6 +1,7 @@
 pub mod app;
 pub mod chat;
 mod cloud;
+mod cloud_pipe;
 pub mod config;
 pub mod conversations;
 pub mod core;

@@ -350,12 +350,33 @@ GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，并使�
 ## CloudSync 桌面同步与云端索引
 
 使用 CloudSync 原生服务器和客户端，可以将同步目录作为 DocumentIndexer
-资料库使用。服务器端运行 CloudSync Server 和独立的 DocumentIndexer 索引服务，
-桌面端运行 DocumentIndexer 及其启动的 CloudSync 客户端。客户端自动启动同步进程，保留本地全文检索；经典检索及混合
+资料库使用。服务器端可由 DocumentIndexer 管理 CloudSync Server 子进程，
+也可独立部署两个服务。桌面端运行 DocumentIndexer 及其启动的 CloudSync 客户端。客户端自动启动同步进程，保留本地全文检索；经典检索及混合
 检索中的全文检索部分会查询云端索引。云端索引暂不可用时继续使用本地
 索引。资料库页面提供同步进程状态、立即同步、暂停和恢复同步操作。
 
 ### 服务端
+
+#### 由 DocumentIndexer 管理 CloudSync Server
+
+安装 CloudSync 原生可执行文件，设置以下环境变量并启动 DocumentIndexer：
+
+| 环境变量 | 含义 |
+| --- | --- |
+| `DOCUMENT_INDEXER_CLOUD_EXPORT_ROOT` | 服务器工作区的绝对路径 |
+| `DOCUMENT_INDEXER_CLOUDSYNC_EXECUTABLE` | CloudSync 可执行文件的绝对路径 |
+| `DOCUMENT_INDEXER_CLOUDSYNC_SERVER_LISTEN` | 同步服务监听地址，例如 127.0.0.1:8080 |
+| `CLOUDSYNC_TOKEN` | CloudSync 服务器访问令牌，至少 16 个字符 |
+| `DOCUMENT_INDEXER_TOKEN` | DocumentIndexer 访问令牌，至少 24 个字符 |
+
+运行 `document-indexer serve` 即可启动两个服务。CloudSync Server 的状态
+保存在应用数据目录的 `cloudsync-server` 子目录中，应用数据目录应位于工作区
+之外。CloudSync Server 通过继承的匿名管道向父进程发送索引与缩略图请求；
+请求带有长度和请求编号，缩略图直接传输 PNG 或 JPEG 二进制数据。
+关闭 DocumentIndexer 时，子进程随管道关闭而退出。资料库页面显示服务进程状态。
+内部通信无需配置额外的 HTTP 端口。
+
+#### 独立部署
 
 在 CloudSync 服务器所在计算机运行独立的 DocumentIndexer 进程：
 
