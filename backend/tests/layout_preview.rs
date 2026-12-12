@@ -93,6 +93,15 @@ async fn pdf_layout_authentication_ranges_revisions_and_library_removal() {
             400
         );
     }
+    let thumbnail_pdf = format!("/api/roots/{}/thumbnail-pdf?path=report.pdf", root.id);
+    assert_eq!(
+        request(&state, "GET", &thumbnail_pdf, false, None).await.0,
+        401
+    );
+    let (status, headers, body) = request(&state, "GET", &thumbnail_pdf, true, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/pdf");
+    assert_eq!(body, source);
     let url = format!("{base}?path=report.pdf");
     assert_eq!(request(&state, "POST", &url, false, None).await.0, 401);
     let (status, _, body) = request(&state, "POST", &url, true, None).await;

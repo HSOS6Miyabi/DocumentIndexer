@@ -15,7 +15,8 @@ import {
 } from 'lucide-react';
 import type { DirectoryEntry, DirectoryEntries, DirectoryScope, DocumentReference, FileClipboard, SourceRoot } from './types';
 import { ApiError, api, errorText } from './api';
-import { Button, EmptyState, FileBadge, PageHeader, formatDate } from './ui';
+import { Button, EmptyState, PageHeader, formatDate } from './ui';
+import FileThumbnail from './FileThumbnail';
 import FileManager, { type FileDropTarget, type FileManagerHandle } from './FileManager';
 import { FILE_DRAG_TYPE } from './fileTransfers';
 import { canPreviewFile, type OfficeFile } from './officeTypes';
@@ -348,7 +349,7 @@ export default function LibraryExplorer({
                       ) : entry.kind === 'symlink' ? (
                         <span className="explorer-folder"><Link2 size={23} /></span>
                       ) : (
-                        <FileBadge extension={entry.extension} />
+                        <FileThumbnail extension={entry.extension} rootId={root.id} path={entry.path} revision={String(entry.modified_at) + ':' + entry.size + ':' + refreshKey} />
                       )}
                       <span className="explorer-entry-name">
                         <strong>{entry.name}</strong>

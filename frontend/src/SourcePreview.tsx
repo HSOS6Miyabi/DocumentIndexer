@@ -212,7 +212,7 @@ export default function SourcePreview({
           {document && <pre>{document.content || '本页没有可显示的文本。'}</pre>}
         </section>
       </div>
-      {officeOpen && <OfficePreview file={{ ...reference, initial_page: pdfPage, image_asset: officeOpen === 'asset' ? visualSource || undefined : undefined, image_chunk: officeOpen === 'asset' ? hit?.chunk_id : undefined }} onClose={() => setOfficeOpen(null)} onReadText={() => setOfficeOpen(null)} />}
+      {officeOpen && <OfficePreview file={{ ...reference, initial_page: pdfPage, image_asset: officeOpen === 'asset' ? visualSource || undefined : undefined, image_chunk: officeOpen === 'asset' && !reference.document_id.startsWith('cloud-') ? hit?.chunk_id : undefined }} onClose={() => setOfficeOpen(null)} onReadText={() => setOfficeOpen(null)} />}
     </aside>
   );
 }

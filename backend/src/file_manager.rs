@@ -118,8 +118,10 @@ impl Report {
 
 pub(crate) fn internal_name(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|name| {
-        name.get(..".document-indexer-".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".document-indexer-"))
+        name.eq_ignore_ascii_case(".cloudsync-work")
+            || name
+                .get(..".document-indexer-".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".document-indexer-"))
     })
 }
 

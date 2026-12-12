@@ -22,11 +22,11 @@ import { initialRetrievalMode, modeDescriptions, modeLabels, requiresEmbedding }
 import { api, errorText } from './api';
 import type { Notify } from './App';
 import DirectoryScopeControl from './DirectoryScopeControl';
+import FileThumbnail from './FileThumbnail';
 import { visualSourceLabel } from './officeTypes';
 import {
   Button,
   EmptyState,
-  FileBadge,
   ModeSelect,
   PageHeader,
   Select,
@@ -334,7 +334,7 @@ export default function SearchView({
                     onClick={() => onPreview(hit)}
                   >
                     <div className="result-top">
-                      <FileBadge extension={hit.extension} />
+                      <FileThumbnail extension={hit.extension} documentId={hit.document_id} />
                       <div>
                         <h3>{hit.title}</h3>
                         <p>{hit.path}</p>

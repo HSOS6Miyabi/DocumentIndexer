@@ -1,5 +1,5 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { emptyConfig, type DirectoryEntry } from '../src/types';
 import { FILE_DRAG_TYPE } from '../src/fileTransfers';
@@ -12,12 +12,19 @@ function entry(path: string, kind: 'directory' | 'file' = 'file'): DirectoryEntr
   return { path, name, kind, absolute_path: root.path + '/' + path, size: kind === 'file' ? 1024 : null,
     extension: kind === 'file' ? name.split('.').at(-1)! : '', modified_at: '2026-11-30T10:00:00Z', document_id: null };
 }
-async function setup(page: Page) {
+async function setup(page: Page, thumbnails = false) {
   const entries = new Map([
     ['项目', entry('项目', 'directory')], ['项目/空目录', entry('项目/空目录', 'directory')],
     ['项目/已存在.txt', entry('项目/已存在.txt')], ['方案.txt', entry('方案.txt')], ['预算.csv', entry('预算.csv')],
     ['这是包含中文和 English 的较长文件名称用于检查窄屏可读性.txt', entry('这是包含中文和 English 的较长文件名称用于检查窄屏可读性.txt')],
   ]);
+  if (thumbnails) {
+    entries.set('云端.png', entry('云端.png'));
+    entries.set('本地.png', entry('本地.png'));
+    entries.set('原始图片.png', entry('原始图片.png'));
+    entries.set('损坏云端.png', entry('损坏云端.png'));
+    entries.set('本地.pdf', entry('本地.pdf'));
+  }
   const operations: Record<string, unknown>[] = [];
   const uploads: { path: string; content: Buffer | null }[] = [];
   const downloads: string[][] = [];
@@ -32,6 +39,27 @@ async function setup(page: Page) {
     if (path === '/api/conversations' || path === '/api/jobs') return route.fulfill({ json: [] });
     if (path === '/api/recovery') return route.fulfill({ json: { entries: [], unreadable: 0 } });
     if (path === '/api/ocr/capabilities') return route.fulfill({ json: { image_ocr: false, pdf_ocr: false, languages: [], error: null } });
+    if (thumbnails && path.endsWith('/thumbnail-pdf')) {
+      const pdf = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'sample.pdf'));
+      return route.fulfill({ contentType: 'application/pdf', body: pdf });
+    }
+    if (thumbnails && (path.endsWith('/thumbnail') || path.endsWith('/image'))) {
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DA8J8BAAf/Af8Bf4mnAAAAAElFTkSuQmCC', 'base64');
+      const name = url.searchParams.get('path');
+      if (name === '云端.png' && path.endsWith('/thumbnail')) {
+        return route.fulfill({ contentType: 'image/png', body: png, headers: { 'x-thumbnail-source': 'cloud' } });
+      }
+      if (name === '损坏云端.png' && !url.searchParams.has('local_only') && path.endsWith('/thumbnail')) {
+        return route.fulfill({ contentType: 'image/png', body: 'invalid image', headers: { 'x-thumbnail-source': 'cloud' } });
+      }
+      if ((name === '本地.png' || name === '损坏云端.png') && url.searchParams.get('local_only') === 'true') {
+        return route.fulfill({ contentType: 'image/png', body: png, headers: { 'x-thumbnail-source': 'local' } });
+      }
+      if (name === '原始图片.png' && path.endsWith('/image')) {
+        return route.fulfill({ contentType: 'image/png', body: png });
+      }
+      return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+    }
     if (path.endsWith('/entries')) {
       const current = url.searchParams.get('path') || '';
       const values = path.includes('/other/') ? [] : [...entries.values()].filter((item) => item.path.split('/').slice(0, -1).join('/') === current);
@@ -638,4 +666,16 @@ test('cancelling the save dialog reports cancellation without creating a ticket'
   await page.getByRole('button', { name: '下载', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: '已取消下载。' })).toBeVisible();
   expect(state.downloads).toHaveLength(0);
+});
+
+test('file thumbnails prefer the cloud and fall back to local rendering', async ({ page }) => {
+  await setup(page, true);
+  for (const [name, source] of [
+    ['云端.png', 'cloud'], ['本地.png', 'local'], ['原始图片.png', 'local'],
+    ['损坏云端.png', 'local'], ['本地.pdf', 'local'],
+  ]) {
+    const item = row(page, name);
+    await item.scrollIntoViewIfNeeded();
+    await expect(item.locator('img[data-thumbnail-source="' + source + '"]')).toBeVisible({ timeout: 30000 });
+  }
 });

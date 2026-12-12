@@ -791,6 +791,16 @@ impl Engine {
             .flatten())
     }
 
+    pub(crate) fn document_hash(&self, id: &str) -> Result<Option<String>> {
+        Ok(lock(&self.db)?
+            .query_row(
+                "SELECT content_hash FROM documents WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn document_location(&self, id: &str) -> Result<Option<(String, String)>> {
         Ok(lock(&self.db)?
             .query_row(

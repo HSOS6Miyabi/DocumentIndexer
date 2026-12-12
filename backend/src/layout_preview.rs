@@ -249,7 +249,7 @@ fn filter(extension: &str) -> Option<&'static str> {
     }
 }
 
-fn is_pdf(bytes: &[u8]) -> bool {
+pub(crate) fn is_pdf(bytes: &[u8]) -> bool {
     bytes
         .get(..bytes.len().min(1024))
         .is_some_and(|prefix| prefix.windows(5).any(|window| window == b"%PDF-"))
@@ -348,7 +348,7 @@ fn configure_macos_fonts(
     Ok(())
 }
 
-fn convert(
+pub(crate) fn convert(
     renderer: &FsPath,
     data_directory: &FsPath,
     extension: &str,
@@ -498,10 +498,15 @@ async fn prepare(
                 )?;
                 (root_id, path)
             } else {
-                let (root_id, _) = state
-                    .engine
-                    .document_location(&id)?
-                    .context("索引文档不存在")?;
+                let root_id = if crate::cloud::is_cloud_id(&id) {
+                    crate::cloud::document_root_id(&id)?
+                } else {
+                    state
+                        .engine
+                        .document_location(&id)?
+                        .context("索引文档不存在")?
+                        .0
+                };
                 (root_id, indexed_path(&state.engine, &id)?)
             };
             let extension = path

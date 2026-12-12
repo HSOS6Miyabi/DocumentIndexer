@@ -1,5 +1,8 @@
 pub mod app;
 pub mod chat;
+mod cloud;
+mod cloud_pipe;
+mod cloud_shared_memory;
 pub mod config;
 pub mod conversations;
 pub mod core;
@@ -16,5 +19,6 @@ mod office_preview;
 pub mod providers;
 mod recovery;
 pub mod retrieval;
+mod thumbnail;
 pub mod types;
 mod vision;
