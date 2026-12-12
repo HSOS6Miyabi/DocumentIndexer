@@ -1,7 +1,7 @@
 //! OS-backed v1 shared-memory response slots for the managed CloudSync server.
 //! The child owns a slot reservation until it consumes the response. The
 //! publication word transfers exclusive access with acquire/release ordering.
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use std::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicU64, Ordering},
@@ -46,6 +46,7 @@ impl Writer {
 
     #[cfg(unix)]
     pub(crate) fn create() -> Result<Self> {
+        use anyhow::Context;
         use std::{
             ffi::CString,
             fs::File,
