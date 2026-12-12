@@ -327,8 +327,8 @@ async fn start_server(state: &Arc<AppState>, listen: &str) -> Result<()> {
     let directory = state.engine.data_directory().join("cloudsync-server");
     fs::create_dir_all(&directory)?;
     crate::config::private_directory(&directory)?;
-    let mapping = if std::env::var_os("DOCUMENT_INDEXER_CLOUDSYNC_SHARED_MEMORY")
-        .as_deref() == Some(std::ffi::OsStr::new("0"))
+    let mapping = if std::env::var_os("DOCUMENT_INDEXER_CLOUDSYNC_SHARED_MEMORY").as_deref()
+        == Some(std::ffi::OsStr::new("0"))
     {
         None
     } else {

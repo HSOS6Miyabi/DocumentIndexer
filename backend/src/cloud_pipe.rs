@@ -169,18 +169,27 @@ async fn write_reply(
     header[..4].copy_from_slice(&((11 + payload_length) as u32).to_le_bytes());
     header[4..12].copy_from_slice(&reply.id.to_le_bytes());
     header[12..14].copy_from_slice(&reply.status.to_le_bytes());
-    header[14] = reply.mime | if shared_slot.is_some() { SHARED_FLAG } else { 0 };
+    header[14] = reply.mime
+        | if shared_slot.is_some() {
+            SHARED_FLAG
+        } else {
+            0
+        };
     output.write_all(&header).await?;
     if let Some(slot) = shared_slot {
         let mut descriptor = [0u8; 8];
         descriptor[..4].copy_from_slice(&(slot as u32).to_le_bytes());
         descriptor[4..].copy_from_slice(&(reply.bytes.len() as u32).to_le_bytes());
         output.write_all(&descriptor).await?;
-        stats.shared_bytes.fetch_add(reply.bytes.len() as u64, Ordering::Relaxed);
+        stats
+            .shared_bytes
+            .fetch_add(reply.bytes.len() as u64, Ordering::Relaxed);
         stats.shared_responses.fetch_add(1, Ordering::Relaxed);
     } else {
         output.write_all(&reply.bytes).await?;
-        stats.inline_bytes.fetch_add(reply.bytes.len() as u64, Ordering::Relaxed);
+        stats
+            .inline_bytes
+            .fetch_add(reply.bytes.len() as u64, Ordering::Relaxed);
         stats.inline_responses.fetch_add(1, Ordering::Relaxed);
     }
     output.flush().await
@@ -206,10 +215,16 @@ pub(crate) async fn run(
             tasks.spawn(async move {
                 let _permit = permit;
                 let slot = request.shared_slot;
-                let response = match tokio::time::timeout(Duration::from_secs(18), dispatch(state, request)).await {
-                    Ok(response) => response,
-                    Err(_) => ApiError(StatusCode::SERVICE_UNAVAILABLE, "云端索引请求超时".into()).into_response(),
-                };
+                let response =
+                    match tokio::time::timeout(Duration::from_secs(18), dispatch(state, request))
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(_) => {
+                            ApiError(StatusCode::SERVICE_UNAVAILABLE, "云端索引请求超时".into())
+                                .into_response()
+                        }
+                    };
                 let frame = response_frame(id, slot, response).await;
                 let _ = send.send(frame).await;
             });
@@ -265,7 +280,10 @@ mod tests {
         assert_eq!(frame.len(), 23);
         assert_eq!(frame[14], SHARED_FLAG);
         assert_eq!(u32::from_le_bytes(frame[15..19].try_into()?), 2);
-        assert_eq!(u32::from_le_bytes(frame[19..23].try_into()?) as usize, bytes.len());
+        assert_eq!(
+            u32::from_le_bytes(frame[19..23].try_into()?) as usize,
+            bytes.len()
+        );
         assert_eq!(stats.snapshot()["shared_responses"], 1);
         frame.clear();
         let reply = response_frame(19, Some(2), bytes.clone().into_response()).await;

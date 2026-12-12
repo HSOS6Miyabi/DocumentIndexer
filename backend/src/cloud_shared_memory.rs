@@ -32,6 +32,8 @@ pub(crate) struct Writer {
     name: String,
     #[cfg(unix)]
     _owner: Name,
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
 // The pipe writer owns this mapping; only that task writes payloads.
@@ -72,7 +74,8 @@ impl Writer {
         // back to pipes rather than risking SIGBUS on a subsequent write.
         #[cfg(target_os = "linux")]
         {
-            let error = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, LENGTH as libc::off_t) };
+            let error =
+                unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, LENGTH as libc::off_t) };
             if error != 0 {
                 return Err(std::io::Error::from_raw_os_error(error).into());
             }
@@ -129,11 +132,15 @@ impl Writer {
         let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, LENGTH) };
         let address = NonNull::new(view.Value.cast());
         let error = std::io::Error::last_os_error();
-        // The mapped view keeps the section alive independently of the handle.
-        unsafe { CloseHandle(handle) };
+        let Some(address) = address else {
+            unsafe { CloseHandle(handle) };
+            return Err(error.into());
+        };
+        // Retain the handle so the child can open the named section.
         Ok(Self {
-            address: address.ok_or(error)?,
+            address,
             name,
+            handle,
         })
     }
 
@@ -143,7 +150,11 @@ impl Writer {
     }
 
     pub(crate) fn publish(&mut self, slot: usize, id: u64, bytes: &[u8]) -> bool {
-        if slot >= SLOTS || id == 0 || id == u64::MAX || !(THRESHOLD..=CAPACITY).contains(&bytes.len()) {
+        if slot >= SLOTS
+            || id == 0
+            || id == u64::MAX
+            || !(THRESHOLD..=CAPACITY).contains(&bytes.len())
+        {
             return false;
         }
         // SAFETY: the mapping is page aligned; every slot begins at an aligned
@@ -175,6 +186,7 @@ impl Drop for Writer {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                 Value: self.address.as_ptr().cast(),
             });
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
         }
     }
 }
