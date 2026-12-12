@@ -278,10 +278,17 @@ export default function FileManager(props: Props) {
       const report = await post<FileOperationReport>(endpoint(root.id, 'operations'), {
         action, ids: trashSelection, directory,
       });
+      const succeeded = new Set(report.items.filter((item) => !item.error).map((item) => item.path));
+      setTrash((previous) => previous?.filter((item) => !succeeded.has(item.id)) ?? null);
       setTrashSelection(report.items.filter((item) => item.error).map((item) => item.path));
-      setTrash(await api<TrashEntry[]>(endpoint(root.id, 'trash')));
       await finish(report);
-      setDialogError(errors(report).join('\n'));
+      const messages = errors(report);
+      try {
+        setTrash(await api<TrashEntry[]>(endpoint(root.id, 'trash')));
+      } catch (error) {
+        messages.push('回收站列表刷新失败：' + errorText(error));
+      }
+      setDialogError(messages.join('\n'));
     });
   }
 
@@ -637,119 +644,121 @@ export default function FileManager(props: Props) {
       {dialog && (
         <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || dialog === 'batchRename' || destinationDialog}>
           <form onSubmit={(event) => { event.preventDefault(); if (!invalid && !busy && dialog !== 'trash' && dialog !== 'properties') void submit(); }}>
-            {(dialog === 'file' || dialog === 'folder') && <p className="destination-path">创建位置：{root.name} / {operationDirectory}</p>}
-            {requiresName && <Field label="文件名称"><TextInput autoFocus value={name} disabled={busy} onChange={(event) => setName(event.target.value)} required /></Field>}
-            {(dialog === 'delete' || dialog === 'recycle') && <div className="file-delete-confirmation"><p>{dialog === 'delete' ? '将永久删除' : '将移入回收站'}以下 {selected.length} 项及文件夹中的全部内容。</p><ul>{selected.map((entry) => <li key={entry.path}>{entry.name}</li>)}</ul></div>}
-            {dialog === 'batchRename' && (
-              <div className="file-advanced-fields">
-                <div className="permission-edit">
-                  <TextInput aria-label="查找名称中的文本" placeholder="查找文本" value={renameSearch} disabled={busy} onChange={(event) => setRenameSearch(event.target.value)} />
-                  <TextInput aria-label="替换为" placeholder="替换为" value={renameReplace} disabled={busy} onChange={(event) => setRenameReplace(event.target.value)} />
-                  <Button type="button" variant="secondary" disabled={busy || !renameSearch} onClick={() => setRenameNames(Object.fromEntries(selected.map((entry) => [entry.path, entry.name.replaceAll(renameSearch, renameReplace)])))}>应用替换</Button>
-                </div>
-                <div className="trash-list">{selected.map((entry) => (
-                  <div className="batch-rename-entry" key={entry.path}>
-                    <Field label={entry.name}>
-                      <TextInput aria-label={'新名称 ' + entry.name} value={renameNames[entry.path] || ''} disabled={busy} onChange={(event) => setRenameNames((previous) => ({ ...previous, [entry.path]: event.target.value }))} />
-                    </Field>
+            <div className="modal-body">
+              {(dialog === 'file' || dialog === 'folder') && <p className="destination-path">创建位置：{root.name} / {operationDirectory}</p>}
+              {requiresName && <Field label="文件名称"><TextInput autoFocus value={name} disabled={busy} onChange={(event) => setName(event.target.value)} required /></Field>}
+              {(dialog === 'delete' || dialog === 'recycle') && <div className="file-delete-confirmation"><p>{dialog === 'delete' ? '将永久删除' : '将移入回收站'}以下 {selected.length} 项及文件夹中的全部内容。</p><ul>{selected.map((entry) => <li key={entry.path}>{entry.name}</li>)}</ul></div>}
+              {dialog === 'batchRename' && (
+                <div className="file-advanced-fields">
+                  <div className="permission-edit">
+                    <TextInput aria-label="查找名称中的文本" placeholder="查找文本" value={renameSearch} disabled={busy} onChange={(event) => setRenameSearch(event.target.value)} />
+                    <TextInput aria-label="替换为" placeholder="替换为" value={renameReplace} disabled={busy} onChange={(event) => setRenameReplace(event.target.value)} />
+                    <Button type="button" variant="secondary" disabled={busy || !renameSearch} onClick={() => setRenameNames(Object.fromEntries(selected.map((entry) => [entry.path, entry.name.replaceAll(renameSearch, renameReplace)])))}>应用替换</Button>
                   </div>
-                ))}</div>
-                <p className="field-hint">每个文件单独处理；同名目标会保留原文件。</p>
-              </div>
-            )}
-            {dialog === 'compress' && <p className="field-hint">将所选文件和文件夹压缩到当前目录中的新 ZIP 文件。</p>}
-            {dialog === 'extract' && <p className="field-hint">将 ZIP 解压到当前目录中的新文件夹，保留归档内的目录结构。</p>}
-            {dialog === 'link' && (
-              <div className="file-advanced-fields">
-                <Field label="链接目标（资料库内相对路径）" hint="例如 项目/方案.md。符号链接不会被跟随或建立索引。">
-                  <TextInput value={linkTarget} disabled={busy} onChange={(event) => setLinkTarget(event.target.value)} required />
-                </Field>
-                <Field label="链接类型">
-                  <Select label="链接类型" value={hardLink ? 'hard' : 'symbolic'} disabled={busy} onChange={(value) => setHardLink(value === 'hard')}>
-                    <option value="symbolic">符号链接</option><option value="hard">硬链接（同一文件系统内的文件）</option>
-                  </Select>
-                </Field>
-              </div>
-            )}
-            {dialog === 'trash' && (
-              <div className="file-advanced-fields">
-                {trash === null && !dialogError && <p role="status">正在读取回收站…</p>}
-                {trash?.length === 0 && <p className="field-hint">回收站为空。</p>}
-                {trash && trash.length > 0 && <>
-                  <label className="trash-select-all"><input type="checkbox" disabled={busy} checked={trash.every((item) => selectedTrashIds.has(item.id))} onChange={(event) => setTrashSelection(event.target.checked ? trash.map((item) => item.id) : [])} />全选（{trashSelection.length} / {trash.length}）</label>
-                  <div className="trash-list">{trash.map((item) => (
-                    <label className="trash-entry" key={item.id}>
-                      <input type="checkbox" disabled={busy} aria-label={'选择已删除项 ' + item.original_path} checked={selectedTrashIds.has(item.id)} onChange={(event) => setTrashSelection((previous) => event.target.checked ? [...previous, item.id] : previous.filter((id) => id !== item.id))} />
-                      <span><strong>{item.original_name}</strong><small>{item.original_path} · {new Date(item.deleted_at).toLocaleString()}</small></span>
-                    </label>
+                  <div className="trash-list">{selected.map((entry) => (
+                    <div className="batch-rename-entry" key={entry.path}>
+                      <Field label={entry.name}>
+                        <TextInput aria-label={'新名称 ' + entry.name} value={renameNames[entry.path] || ''} disabled={busy} onChange={(event) => setRenameNames((previous) => ({ ...previous, [entry.path]: event.target.value }))} />
+                      </Field>
+                    </div>
                   ))}</div>
-                  <div className="file-actions">
-                    <Button type="button" variant="secondary" disabled={busy || !trashSelection.length} onClick={() => void trashAction('restore')}><RotateCcw size={15} />恢复到原位置</Button>
-                    <Button type="button" variant="secondary" disabled={busy || !trashSelection.length} onClick={() => void trashAction('restore', path)}>恢复到当前目录</Button>
-                    <Button type="button" variant="danger" disabled={busy || !trashSelection.length} onClick={() => void trashAction('purge')}>永久清除</Button>
-                  </div>
-                </>}
-                {message && <p className="field-hint" role="status">{message}</p>}
-              </div>
-            )}
-            {dialog === 'properties' && (
-              <div className="file-advanced-fields">
-                {!details && !dialogError && <p role="status">正在读取属性…</p>}
-                {details && <>
-                  <dl className="file-properties">
-                    <dt>路径</dt><dd>{detailPath}</dd>
-                    <dt>类型</dt><dd>{details.kind === 'symlink' ? '符号链接' : details.kind === 'directory' ? '文件夹' : '文件'}</dd>
-                    {details.kind === 'file' && <><dt>大小</dt><dd>{details.size.toLocaleString()} B</dd></>}
-                    <dt>创建时间</dt><dd>{details.created_at ? new Date(details.created_at).toLocaleString() : '不可用'}</dd>
-                    <dt>修改时间</dt><dd>{details.modified_at ? new Date(details.modified_at).toLocaleString() : '不可用'}</dd>
-                    <dt>访问时间</dt><dd>{details.accessed_at ? new Date(details.accessed_at).toLocaleString() : '不可用'}</dd>
-                    {details.link_target !== null && <><dt>链接目标</dt><dd>{details.link_target}</dd></>}
-                    {details.uid !== null && <><dt>所有者 UID / GID</dt><dd>{details.uid} / {details.gid}</dd></>}
-                    {details.hard_links !== null && <><dt>硬链接数量</dt><dd>{details.hard_links}</dd></>}
-                    <dt>只读状态</dt><dd>{details.readonly ? '只读' : '可写'}</dd>
-                  </dl>
-                  {details.kind !== 'symlink' && <>
-                    <Button type="button" variant="secondary" disabled={busy} onClick={() => void changePermissions({ readonly: !details.readonly })}>{details.readonly ? '取消只读' : '设为只读'}</Button>
-                    {details.mode !== null && <Field label="Unix 权限（八进制）" hint="例如 0644 或 0755。">
-                      <div className="permission-edit">
-                        <TextInput value={permissionMode} disabled={busy} onChange={(event) => setPermissionMode(event.target.value)} />
-                        <Button type="button" variant="secondary" disabled={busy || !/^[0-7]{1,4}$/.test(permissionMode)} onClick={() => void changePermissions({ mode: parseInt(permissionMode, 8) })}>保存权限</Button>
-                      </div>
-                    </Field>}
-                    {details.acl !== null && <Field label={'访问控制列表 · ' + details.acl_format} hint="使用本操作系统的原生 ACL 格式；保存将替换现有访问控制列表。">
-                      <textarea className="acl-editor" aria-label="访问控制列表" value={acl} disabled={busy} spellCheck={false} onChange={(event) => setAcl(event.target.value)} />
-                    </Field>}
-                    {details.acl !== null && <Button type="button" variant="secondary" disabled={busy || acl === details.acl} onClick={() => void changePermissions({ acl })}>保存访问控制列表</Button>}
-                    {details.acl_error && <p className="field-hint">{details.acl_error}</p>}
-                  </>}
-                </>}
-                {message && <p className="field-hint" role="status">{message}</p>}
-              </div>
-            )}
-            {destinationDialog && (
-              <div className="file-destination">
-                <Field label="目标资料库"><Select label="目标资料库" disabled={busy} value={destinationRoot} onChange={(value) => { setDestinationRoot(value); setDestinationPath(''); }}>
-                  {roots.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-                </Select></Field>
-                <p className="destination-path">{roots.find((item) => item.id === destinationRoot)?.name} / {destinationPath}</p>
-                <Button type="button" variant="secondary" disabled={busy || !destinationPath} onClick={() => setDestinationPath(destinationPath.split('/').slice(0, -1).join('/'))}>上一级</Button>
-                {destinationBusy && <p role="status">正在读取目标目录…</p>}
-                {destinationError && <div className="error-card"><p role="alert">{destinationError}</p><Button type="button" variant="secondary" disabled={busy || destinationBusy} onClick={() => void loadDestination()}>重新读取目标目录</Button></div>}
-                <div className="file-destination-list">
-                  {currentDestination?.entries.filter((entry) => entry.kind === 'directory').map((entry) => <Button type="button" key={entry.path} variant="ghost" disabled={busy} onClick={() => setDestinationPath(entry.path)}><FolderOpen size={16} /><span>{entry.name}</span></Button>)}
+                  <p className="field-hint">每个文件单独处理；同名目标会保留原文件。</p>
                 </div>
-                {currentDestination?.next_offset != null && <Button type="button" variant="secondary" busy={destinationBusy} disabled={busy} onClick={() => void loadDestination(currentDestination.next_offset!)}>加载更多目标目录</Button>}
-                <p className="field-hint">同名目标会保留原有文件，并报告冲突。</p>
-              </div>
-            )}
-            {dialog === 'edit' && (
-              <div className="file-editor">
-                <p className="field-hint">{single?.name} · {text?.encoding || '文本'}</p>
-                {text ? <textarea aria-label="原始文件内容" disabled={busy} spellCheck={false} value={text.content} onChange={(event) => setText({ ...text, content: event.target.value })} /> : !dialogError && <p role="status">正在读取文件…</p>}
-              </div>
-            )}
-            {dialog === 'replace' && <Field label={'替换 ' + single?.name} hint="将使用上传文件的内容替换原始文件，保留原文件名。"><input type="file" disabled={busy} onChange={(event) => setReplacement(event.target.files?.[0] || null)} /></Field>}
-            {dialogError && <div className="error-card file-operation-errors" role="alert">{dialogError}</div>}
+              )}
+              {dialog === 'compress' && <p className="field-hint">将所选文件和文件夹压缩到当前目录中的新 ZIP 文件。</p>}
+              {dialog === 'extract' && <p className="field-hint">将 ZIP 解压到当前目录中的新文件夹，保留归档内的目录结构。</p>}
+              {dialog === 'link' && (
+                <div className="file-advanced-fields">
+                  <Field label="链接目标（资料库内相对路径）" hint="例如 项目/方案.md。符号链接不会被跟随或建立索引。">
+                    <TextInput value={linkTarget} disabled={busy} onChange={(event) => setLinkTarget(event.target.value)} required />
+                  </Field>
+                  <Field label="链接类型">
+                    <Select label="链接类型" value={hardLink ? 'hard' : 'symbolic'} disabled={busy} onChange={(value) => setHardLink(value === 'hard')}>
+                      <option value="symbolic">符号链接</option><option value="hard">硬链接（同一文件系统内的文件）</option>
+                    </Select>
+                  </Field>
+                </div>
+              )}
+              {dialog === 'trash' && (
+                <div className="file-advanced-fields">
+                  {trash === null && !dialogError && <p role="status">正在读取回收站…</p>}
+                  {trash?.length === 0 && <p className="field-hint">回收站为空。</p>}
+                  {trash && trash.length > 0 && <>
+                    <label className="trash-select-all"><input type="checkbox" disabled={busy} checked={trash.every((item) => selectedTrashIds.has(item.id))} onChange={(event) => setTrashSelection(event.target.checked ? trash.map((item) => item.id) : [])} />全选（{trashSelection.length} / {trash.length}）</label>
+                    <div className="trash-list">{trash.map((item) => (
+                      <label className="trash-entry" key={item.id}>
+                        <input type="checkbox" disabled={busy} aria-label={'选择已删除项 ' + item.original_path} checked={selectedTrashIds.has(item.id)} onChange={(event) => setTrashSelection((previous) => event.target.checked ? [...previous, item.id] : previous.filter((id) => id !== item.id))} />
+                        <span><strong>{item.original_name}</strong><small>{item.original_path} · {new Date(item.deleted_at).toLocaleString()}</small></span>
+                      </label>
+                    ))}</div>
+                    <div className="file-actions">
+                      <Button type="button" variant="secondary" disabled={busy || !trashSelection.length} onClick={() => void trashAction('restore')}><RotateCcw size={15} />恢复到原位置</Button>
+                      <Button type="button" variant="secondary" disabled={busy || !trashSelection.length} onClick={() => void trashAction('restore', path)}>恢复到当前目录</Button>
+                      <Button type="button" variant="danger" disabled={busy || !trashSelection.length} onClick={() => void trashAction('purge')}>永久清除</Button>
+                    </div>
+                  </>}
+                  {message && <p className="field-hint" role="status">{message}</p>}
+                </div>
+              )}
+              {dialog === 'properties' && (
+                <div className="file-advanced-fields">
+                  {!details && !dialogError && <p role="status">正在读取属性…</p>}
+                  {details && <>
+                    <dl className="file-properties">
+                      <dt>路径</dt><dd>{detailPath}</dd>
+                      <dt>类型</dt><dd>{details.kind === 'symlink' ? '符号链接' : details.kind === 'directory' ? '文件夹' : '文件'}</dd>
+                      {details.kind === 'file' && <><dt>大小</dt><dd>{details.size.toLocaleString()} B</dd></>}
+                      <dt>创建时间</dt><dd>{details.created_at ? new Date(details.created_at).toLocaleString() : '不可用'}</dd>
+                      <dt>修改时间</dt><dd>{details.modified_at ? new Date(details.modified_at).toLocaleString() : '不可用'}</dd>
+                      <dt>访问时间</dt><dd>{details.accessed_at ? new Date(details.accessed_at).toLocaleString() : '不可用'}</dd>
+                      {details.link_target !== null && <><dt>链接目标</dt><dd>{details.link_target}</dd></>}
+                      {details.uid !== null && <><dt>所有者 UID / GID</dt><dd>{details.uid} / {details.gid}</dd></>}
+                      {details.hard_links !== null && <><dt>硬链接数量</dt><dd>{details.hard_links}</dd></>}
+                      <dt>只读状态</dt><dd>{details.readonly ? '只读' : '可写'}</dd>
+                    </dl>
+                    {details.kind !== 'symlink' && <>
+                      <Button type="button" variant="secondary" disabled={busy} onClick={() => void changePermissions({ readonly: !details.readonly })}>{details.readonly ? '取消只读' : '设为只读'}</Button>
+                      {details.mode !== null && <Field label="Unix 权限（八进制）" hint="例如 0644 或 0755。">
+                        <div className="permission-edit">
+                          <TextInput value={permissionMode} disabled={busy} onChange={(event) => setPermissionMode(event.target.value)} />
+                          <Button type="button" variant="secondary" disabled={busy || !/^[0-7]{1,4}$/.test(permissionMode)} onClick={() => void changePermissions({ mode: parseInt(permissionMode, 8) })}>保存权限</Button>
+                        </div>
+                      </Field>}
+                      {details.acl !== null && <Field label={'访问控制列表 · ' + details.acl_format} hint="使用本操作系统的原生 ACL 格式；保存将替换现有访问控制列表。">
+                        <textarea className="acl-editor" aria-label="访问控制列表" value={acl} disabled={busy} spellCheck={false} onChange={(event) => setAcl(event.target.value)} />
+                      </Field>}
+                      {details.acl !== null && <Button type="button" variant="secondary" disabled={busy || acl === details.acl} onClick={() => void changePermissions({ acl })}>保存访问控制列表</Button>}
+                      {details.acl_error && <p className="field-hint">{details.acl_error}</p>}
+                    </>}
+                  </>}
+                  {message && <p className="field-hint" role="status">{message}</p>}
+                </div>
+              )}
+              {destinationDialog && (
+                <div className="file-destination">
+                  <Field label="目标资料库"><Select label="目标资料库" disabled={busy} value={destinationRoot} onChange={(value) => { setDestinationRoot(value); setDestinationPath(''); }}>
+                    {roots.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                  </Select></Field>
+                  <p className="destination-path">{roots.find((item) => item.id === destinationRoot)?.name} / {destinationPath}</p>
+                  <Button type="button" variant="secondary" disabled={busy || !destinationPath} onClick={() => setDestinationPath(destinationPath.split('/').slice(0, -1).join('/'))}>上一级</Button>
+                  {destinationBusy && <p role="status">正在读取目标目录…</p>}
+                  {destinationError && <div className="error-card"><p role="alert">{destinationError}</p><Button type="button" variant="secondary" disabled={busy || destinationBusy} onClick={() => void loadDestination(currentDestination?.next_offset ?? 0)}>{currentDestination?.next_offset != null ? '重试加载目标目录' : '重新读取目标目录'}</Button></div>}
+                  <div className="file-destination-list">
+                    {currentDestination?.entries.filter((entry) => entry.kind === 'directory').map((entry) => <Button type="button" key={entry.path} variant="ghost" disabled={busy} onClick={() => setDestinationPath(entry.path)}><FolderOpen size={16} /><span>{entry.name}</span></Button>)}
+                  </div>
+                  {!destinationError && currentDestination?.next_offset != null && <Button type="button" variant="secondary" busy={destinationBusy} disabled={busy} onClick={() => void loadDestination(currentDestination.next_offset!)}>加载更多目标目录</Button>}
+                  <p className="field-hint">同名目标会保留原有文件，并报告冲突。</p>
+                </div>
+              )}
+              {dialog === 'edit' && (
+                <div className="file-editor">
+                  <p className="field-hint">{single?.name} · {text?.encoding || '文本'}</p>
+                  {text ? <textarea aria-label="原始文件内容" disabled={busy} spellCheck={false} value={text.content} onChange={(event) => setText({ ...text, content: event.target.value })} /> : !dialogError && <p role="status">正在读取文件…</p>}
+                </div>
+              )}
+              {dialog === 'replace' && <Field label={'替换 ' + single?.name} hint="将使用上传文件的内容替换原始文件，保留原文件名。"><input type="file" disabled={busy} onChange={(event) => setReplacement(event.target.files?.[0] || null)} /></Field>}
+              {dialogError && <div className="error-card file-operation-errors" role="alert">{dialogError}</div>}
+            </div>
             <div className="modal-actions">
               <Button type="button" variant="secondary" disabled={busy} onClick={close}>{dialog === 'trash' || dialog === 'properties' ? '关闭' : '取消'}</Button>
               {dialog !== 'trash' && dialog !== 'properties' && <Button type="submit" variant={dialog === 'delete' || dialog === 'replace' ? 'danger' : 'primary'} disabled={!!invalid} busy={busy}>{dialog === 'delete' ? '确认永久删除' : dialog === 'recycle' ? '确认移入回收站' : dialog === 'edit' ? '保存文件' : dialog === 'replace' ? '确认替换' : '确认'}</Button>}

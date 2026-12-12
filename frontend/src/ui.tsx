@@ -113,21 +113,26 @@ export function Modal({
     const previous = document.activeElement as HTMLElement | null;
     const panel = ref.current;
     const focusable = () =>
-      panel?.querySelectorAll<HTMLElement>(
-        'button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]',
+      Array.from(
+        panel?.querySelectorAll<HTMLElement>(
+          'button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],[tabindex="0"]',
+        ) || [],
+      ).filter(
+        (item) => item.tabIndex >= 0 && !item.matches(':disabled') && item.getClientRects().length > 0,
       );
-    focusable()?.[0]?.focus();
+    focusable()[0]?.focus();
     const handler = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeRef.current();
       if (e.key === 'Tab') {
         const items = focusable();
-        if (!items?.length) return;
+        if (!items.length) return;
         const first = items[0],
           last = items[items.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        const outside = !panel?.contains(document.activeElement);
+        if (e.shiftKey && (document.activeElement === first || outside)) {
           last.focus();
           e.preventDefault();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && (document.activeElement === last || outside)) {
           first.focus();
           e.preventDefault();
         }

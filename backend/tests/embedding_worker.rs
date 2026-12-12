@@ -10,7 +10,7 @@ use std::{
     fs,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -23,6 +23,7 @@ struct ModelServer {
     fast_calls: AtomicUsize,
     active: Arc<AtomicUsize>,
     release: Notify,
+    reject_input: AtomicBool,
 }
 
 struct ActiveRequest(Arc<AtomicUsize>);
@@ -37,6 +38,13 @@ async fn embeddings(
     State(server): State<Arc<ModelServer>>,
     Json(request): Json<Value>,
 ) -> Response {
+    let rejected = request["input"].as_array().unwrap().iter().any(|text| {
+        text.as_str()
+            .is_some_and(|text| text.contains("RejectedEmbeddingMarker"))
+    });
+    if server.reject_input.load(Ordering::SeqCst) && rejected {
+        return Response::builder().status(400).body(Body::empty()).unwrap();
+    }
     let slow = request["model"] == "slow";
     let first_slow = slow && server.slow_calls.fetch_add(1, Ordering::SeqCst) == 0;
     if !slow {
@@ -311,4 +319,37 @@ async fn unrelated_settings_preserve_an_embedding_request_and_shutdown_cancels_i
             && !app.state.embedding_running.load(Ordering::Relaxed)
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_embedding_input_does_not_block_other_documents() {
+    let mut app = Application::start().await;
+    app.wait_started().await;
+    let folder = app._directory.path().join("documents");
+    let root = app.state.engine.list_roots().unwrap().remove(0);
+    fs::write(folder.join("rejected.txt"), "RejectedEmbeddingMarker").unwrap();
+    app.state.engine.scan(&root.id, &app.config).unwrap();
+    fs::write(folder.join("other.txt"), "IndependentEmbeddingMarker").unwrap();
+    app.state.engine.scan(&root.id, &app.config).unwrap();
+
+    app.models.reject_input.store(true, Ordering::SeqCst);
+    app.config.rag.embedding_model_id = Some("fast".into());
+    app.state.config.save(app.config.clone()).unwrap();
+    let namespace = embedding_namespace(&app.config.models[1]);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while app.state.engine.embedding_count(&namespace).unwrap() != 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("可正常生成向量的文件应继续处理");
+    let status = app.status().await;
+    assert_eq!(status["embedding_pending"], 1);
+    assert!(status["last_error"].as_str().unwrap().contains("HTTP 400"));
+
+    app.models.reject_input.store(false, Ordering::SeqCst);
+    app.state.config.restart_embeddings();
+    app.wait_for(|| app.state.engine.embedding_count(&namespace).unwrap() == 3)
+        .await;
+    assert_eq!(app.status().await["embedding_pending"], 0);
 }

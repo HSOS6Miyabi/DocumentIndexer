@@ -296,6 +296,33 @@ test('all three retrieval modes send filters and open source content', async ({ 
   await page.getByRole('button', { name: '关闭来源预览' }).click();
 });
 
+test('search validates Unicode input and submits distinct normalized file types', async ({ page }) => {
+  const state = await setup(page);
+  await navigate(page, '搜索文件');
+  const query = page.getByRole('textbox', { name: '搜索内容' });
+  const extensions = page.getByRole('textbox', { name: '文件类型筛选' });
+  const submit = page.getByRole('button', { name: '搜索', exact: true });
+
+  await query.fill('🦀'.repeat(8001));
+  await submit.click();
+  await expect(page.getByRole('alert')).toContainText('检索内容不能超过 8000 个字符');
+  expect(state.search()).toEqual({});
+
+  await query.fill('🦀'.repeat(8000));
+  await extensions.fill(Array.from({ length: 101 }, (_, i) => 'type' + i).join(','));
+  await submit.click();
+  await expect(page.getByRole('alert')).toContainText('最多筛选 100 种文件类型');
+  expect(state.search()).toEqual({});
+
+  await extensions.fill([...Array(101).fill('.PDF'), '..pdf', 'md', '.MD'].join(','));
+  await submit.click();
+  await expect(page.getByRole('heading', { name: '项目计划.md' })).toBeVisible();
+  expect(state.search()).toMatchObject({
+    query: '🦀'.repeat(8000),
+    extensions: ['pdf', 'md'],
+  });
+});
+
 test('streamed conversation renders markdown and clickable citations', async ({ page }, info) => {
   const state = await setup(page, true, '先检查索引，再核对来源。');
   await page.getByRole('button', { name: '调整生成参数' }).click();
@@ -864,6 +891,116 @@ test('document preview pages Unicode text and preserves the current page during 
   expect(offsets).toContain(0);
   expect(offsets.filter((offset) => offset === 50000)).toHaveLength(2);
   await noOverflow(page);
+});
+
+test('document preview restarts paging when the indexed revision changes', async ({ page }) => {
+  await setup(page);
+  const requests: { offset: number; revision: string | null }[] = [];
+  let currentRevision = 'first-revision';
+  await page.route('**/api/documents/doc1**', (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get('offset'));
+    const revision = query.get('revision');
+    requests.push({ offset, revision });
+    if (revision && revision !== currentRevision)
+      return route.fulfill({ status: 409, json: { error: '文档正文已更新，请从第一页重新读取' } });
+    const content = offset === 0
+      ? (currentRevision === 'first-revision' ? '旧版正文' : '新版正文') + '甲'.repeat(49996)
+      : '第二页';
+    return route.fulfill({ json: {
+      id: 'doc1', root_id: 'root1', title: hit.title, path: hit.path, extension: 'md',
+      modified_at: '2026-11-27T10:00:00Z', content, offset,
+      total_characters: 50003, next_offset: offset === 0 ? 50000 : null, revision: currentRevision,
+    } });
+  });
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('中文');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.getByRole('button', { name: /项目计划.md/ }).click();
+  const preview = page.getByRole('complementary', { name: '来源预览' });
+  const content = preview.locator('.document-content pre');
+  await expect(content).toContainText('旧版正文');
+  // Strict Mode can repeat the initial effect in development.
+  expect(requests.length).toBeGreaterThanOrEqual(1);
+  expect(requests.length).toBeLessThanOrEqual(2);
+  for (const request of requests) expect(request).toEqual({ offset: 0, revision: null });
+  const initialRequestCount = requests.length;
+
+  currentRevision = 'second-revision';
+  await preview.getByRole('button', { name: '下一页', exact: true }).click();
+  await expect(preview.getByRole('alert')).toContainText('文档正文已更新');
+  await expect(preview.getByRole('button', { name: '下一页', exact: true })).toBeDisabled();
+  await preview.getByRole('button', { name: '重新读取正文' }).click();
+  await expect(content).toContainText('新版正文');
+  await preview.getByRole('button', { name: '下一页', exact: true }).click();
+  await expect(content).toHaveText('第二页');
+  expect(requests.slice(initialRequestCount)).toEqual([
+    { offset: 50000, revision: 'first-revision' },
+    { offset: 0, revision: null },
+    { offset: 50000, revision: 'second-revision' },
+  ]);
+});
+
+test('switching between document previews starts at the first page of each document', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await setup(page);
+  const otherHit = {
+    ...hit,
+    chunk_id: 'chunk2',
+    document_id: 'doc2',
+    title: '其他文档.md',
+    path: '/documents/research/其他文档.md',
+  };
+  await page.route('**/api/search', (route) =>
+    route.fulfill({ json: { results: [hit, otherHit], mode: 'hybrid', took_ms: 8, warnings: [] } }),
+  );
+  const requests: { offset: number; revision: string | null }[] = [];
+  let currentRevision = 'first-revision';
+  await page.route('**/api/documents/doc1**', (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get('offset'));
+    const revision = query.get('revision');
+    requests.push({ offset, revision });
+    if (revision && revision !== currentRevision)
+      return route.fulfill({ status: 409, json: { error: '文档正文已更新，请从第一页重新读取' } });
+    const content = offset === 0
+      ? (currentRevision === 'first-revision' ? '旧版正文' : '新版正文') + '甲'.repeat(49996)
+      : '第二页';
+    return route.fulfill({ json: {
+      id: 'doc1', root_id: 'root1', title: hit.title, path: hit.path, extension: 'md',
+      modified_at: '2026-11-27T10:00:00Z', content, offset,
+      total_characters: 50003, next_offset: offset === 0 ? 50000 : null, revision: currentRevision,
+    } });
+  });
+  await page.route('**/api/documents/doc2**', (route) =>
+    route.fulfill({ json: {
+      id: 'doc2', root_id: 'root1', title: otherHit.title, path: otherHit.path, extension: 'md',
+      modified_at: '2026-11-27T10:00:00Z', content: '其他正文', offset: 0,
+      total_characters: 4, next_offset: null, revision: 'other-revision',
+    } }),
+  );
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('中文');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  const firstResult = page.getByRole('button', { name: /项目计划.md/ });
+  const otherResult = page.getByRole('button', { name: /其他文档.md/ });
+  await firstResult.click();
+  const preview = page.getByRole('complementary', { name: '来源预览' });
+  const content = preview.locator('.document-content pre');
+  await expect(content).toContainText('旧版正文');
+  await preview.getByRole('button', { name: '下一页', exact: true }).click();
+  await expect(content).toHaveText('第二页');
+  await otherResult.click();
+  await expect(content).toHaveText('其他正文');
+
+  currentRevision = 'second-revision';
+  const priorRequestCount = requests.length;
+  await firstResult.click();
+  await expect(content).toContainText('新版正文');
+  expect(requests.length).toBeGreaterThan(priorRequestCount);
+  for (const request of requests.slice(priorRequestCount))
+    expect(request).toEqual({ offset: 0, revision: null });
+  await expect(preview.getByRole('button', { name: '上一页', exact: true })).toBeDisabled();
 });
 
 test('search filters and results survive navigation to other workspace pages', async ({ page }) => {
@@ -1530,6 +1667,28 @@ test('automatic reconnection loads configuration and saved history after a start
     page.locator('.history-list').getByRole('button', { name: '恢复后继续的对话', exact: true }),
   ).toHaveCount(1);
   await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('history service failure does not block workspace startup', async ({ page }) => {
+  await setup(page);
+  let unavailable = true;
+  await page.route(/\/api\/conversations(?:\?.*)?$/, (route) =>
+    unavailable
+      ? route.fulfill({ status: 503, json: { error: '历史记录暂时不可用' } })
+      : route.fallback(),
+  );
+  await page.reload();
+  await expect(page.getByLabel('对话模型', { exact: true })).toHaveValue('llm1');
+  await expect(page.locator('.history-error')).toContainText('历史记录暂时不可用');
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('项目');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await expect(page.getByRole('heading', { name: hit.title })).toBeVisible();
+  unavailable = false;
+  if (await page.getByRole('button', { name: '打开导航' }).isVisible())
+    await page.getByRole('button', { name: '打开导航' }).click();
+  await page.locator('.history-error').getByRole('button', { name: '重试' }).click();
+  await expect(page.locator('.history-error')).toHaveCount(0);
 });
 
 async function directorySetup(page: Page) {
@@ -2307,8 +2466,12 @@ test('PDF reader opens unindexed files, renders pages, selects text, rotates and
     return ctx.getImageData(0, 0, canvas.width, canvas.height).data.some((value, i) => i % 4 !== 3 && value < 230);
   });
   expect(ink).toBe(true);
+  await viewer.locator('.layout-page-host').evaluate((element) => {
+    element.setAttribute('data-render-test', 'first-page');
+  });
   await viewer.getByRole('button', { name: '下一 PDF 页', exact: true }).click();
   await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '2');
+  await expect(viewer.locator('.layout-page-host')).not.toHaveAttribute('data-render-test', 'first-page');
   await viewer.getByRole('textbox', { name: 'PDF 页码', exact: true }).fill('3');
   await viewer.getByRole('textbox', { name: 'PDF 页码', exact: true }).press('Enter');
   await expect(viewer.locator('.layout-page')).toHaveAttribute('data-page', '3');

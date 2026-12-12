@@ -197,18 +197,11 @@ export default function App() {
       setRoots(nextRoots);
       setJobs(nextJobs);
       if (needsConfig) {
-        const revision = ++historyRevision.current;
-        historyListRequest.current?.abort();
-        historyListRequest.current = null;
-        setHistoryBusy(false);
-        const [nextConfig, nextConversations] = await Promise.all([
-          api<AppConfig>('/config', options),
-          api<Conversation[]>(historyListPath(historyFilter.current), options),
-        ]);
+        const nextConfig = await api<AppConfig>('/config', options);
         if (!isCurrent()) return;
         setConfig(nextConfig);
-        if (historyRevision.current === revision) applyHistoryPage(nextConversations, 0);
         configurationLoaded.current = true;
+        void refreshHistory();
       }
       setConnectionError('');
     } catch (error) {
@@ -222,7 +215,7 @@ export default function App() {
         setLoading(!configurationLoaded.current);
       }
     }
-  }, [applyHistoryPage]);
+  }, [refreshHistory]);
   useEffect(() => {
     void refresh(true);
     const timer = setInterval(() => {
@@ -642,7 +635,13 @@ export default function App() {
             if (file.document_id) setPreview({ type: 'document', document: { ...file, document_id: file.document_id } });
           } : undefined}
         />
-      ) : preview ? <SourcePreview target={preview} onClose={() => setPreview(null)} /> : null}
+      ) : preview ? (
+        <SourcePreview
+          key={preview.type === 'source' ? preview.hit.document_id : preview.document.document_id}
+          target={preview}
+          onClose={() => setPreview(null)}
+        />
+      ) : null}
       {authOpen && (
         <Modal
           title="连接认证"

@@ -39,6 +39,7 @@ fn deserialize_directory<'de, D: serde::Deserializer<'de>>(
 
 type EventSender = mpsc::Sender<std::result::Result<Event, Infallible>>;
 const HISTORY_LIMIT: usize = 20;
+const MAX_ANSWER_BYTES: usize = 2_000_000;
 
 pub(crate) struct ActiveChat {
     state: Arc<AppState>,
@@ -143,7 +144,7 @@ pub async fn chat(
         let conversation = blocking(move || {
             state_for_store
                 .conversations
-                .get_recent(&id, HISTORY_LIMIT)?
+                .get_for_chat(&id, HISTORY_LIMIT)?
                 .ok_or_else(|| anyhow::anyhow!("对话不存在"))
         })
         .await?;
@@ -237,24 +238,10 @@ pub async fn chat(
                         role: "system".into(),
                         content: system_prompt(&answer.sources),
                     }];
-                    let mut history_budget = config.rag.max_context_chars;
-                    let mut history = Vec::new();
-                    for message in conversation.messages.iter().rev() {
-                        if message.content.is_empty() {
-                            continue;
-                        }
-                        let count = message.content.chars().count();
-                        if count > history_budget {
-                            break;
-                        }
-                        history_budget -= count;
-                        history.push(ChatMessage {
-                            role: message.role.clone(),
-                            content: message.content.clone(),
-                        });
-                    }
-                    history.reverse();
-                    messages.extend(history);
+                    messages.extend(history_for_prompt(
+                        &conversation.messages,
+                        config.rag.max_context_chars,
+                    ));
                     messages.push(ChatMessage {
                         role: "user".into(),
                         content: request.message,
@@ -273,12 +260,17 @@ pub async fn chat(
                             _ = state.shutdown.cancelled() => { answer.interrupted = true; task.abort(); break; }
                             event = provider_rx.recv() => {
                                 let Some(event) = event else { break; };
-                                let sent = match event {
-                                    ProviderEvent::Text(text) => { answer.content.push_str(&text); send(&sender, "delta", json!({"content":text})).await }
-                                    ProviderEvent::Reasoning(text) => { answer.reasoning.push_str(&text); send(&sender, "reasoning", json!({"content":text})).await }
+                                let remaining = MAX_ANSWER_BYTES.saturating_sub(answer.content.len() + answer.reasoning.len());
+                                let (name, target, text) = match event {
+                                    ProviderEvent::Text(text) => ("delta", &mut answer.content, text),
+                                    ProviderEvent::Reasoning(text) => ("reasoning", &mut answer.reasoning, text),
                                 };
-                                if !sent { answer.interrupted = true; task.abort(); break; }
-                                if answer.content.len() + answer.reasoning.len() > 2_000_000 {
+                                let prefix = bounded_prefix(&text, remaining);
+                                target.push_str(prefix);
+                                if !prefix.is_empty() && !send(&sender, name, json!({"content":prefix})).await {
+                                    answer.interrupted = true; task.abort(); break;
+                                }
+                                if prefix.len() < text.len() {
                                     answer.interrupted = true; task.abort(); send(&sender, "error", json!({"error":"回答超过保存长度限制，已停止生成"})).await; break;
                                 }
                             }
@@ -356,6 +348,35 @@ fn system_prompt(sources: &[crate::types::SearchHit]) -> String {
     let context = sources.iter().enumerate().map(|(index, source)| json!({"source":index + 1,"document_id":source.document_id,"title":source.title,"path":source.path,"chunk_index":source.chunk_index,"visual_source":source.visual_source,"text":source.text})).collect::<Vec<_>>();
     prompt.push_str(&serde_json::to_string(&context).unwrap());
     prompt
+}
+
+fn bounded_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn history_for_prompt(history: &[Message], mut budget: usize) -> Vec<ChatMessage> {
+    let mut selected = Vec::new();
+    for message in history.iter().rev() {
+        if budget == 0 {
+            break;
+        }
+        let count = message.content.chars().count();
+        if count == 0 {
+            continue;
+        }
+        let take = count.min(budget);
+        selected.push(ChatMessage {
+            role: message.role.clone(),
+            content: message.content.chars().skip(count - take).collect(),
+        });
+        budget -= take;
+    }
+    selected.reverse();
+    selected
 }
 
 fn retrieval_query(message: &str, history: &[Message]) -> String {
@@ -477,6 +498,54 @@ mod tests {
         assert!(reserve_chat(&state, &id).is_some());
         assert_eq!(state.conversations.get(&id)?.unwrap().messages.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn answer_length_limit_preserves_unicode_boundaries() {
+        assert_eq!(bounded_prefix("中文🦀ABC", 0), "");
+        assert_eq!(bounded_prefix("中文🦀ABC", 5), "中");
+        assert_eq!(bounded_prefix("中文🦀ABC", 9), "中文");
+        assert_eq!(bounded_prefix("中文🦀ABC", 10), "中文🦀");
+        assert_eq!(bounded_prefix("中文🦀ABC", 13), "中文🦀ABC");
+        let content = "中".repeat(MAX_ANSWER_BYTES);
+        assert_eq!(
+            bounded_prefix(&content, MAX_ANSWER_BYTES).len(),
+            MAX_ANSWER_BYTES - MAX_ANSWER_BYTES % 3
+        );
+    }
+
+    #[test]
+    fn model_history_keeps_the_latest_text_within_the_character_budget() {
+        let history = vec![
+            Message {
+                id: "question".into(),
+                role: "user".into(),
+                content: "前一个问题".into(),
+                reasoning: String::new(),
+                sources: vec![],
+                created_at: String::new(),
+                interrupted: false,
+            },
+            Message {
+                id: "answer".into(),
+                role: "assistant".into(),
+                content: "甲乙丙丁🦀".into(),
+                reasoning: String::new(),
+                sources: vec![],
+                created_at: String::new(),
+                interrupted: false,
+            },
+        ];
+        let short = history_for_prompt(&history, 3);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].role, "assistant");
+        assert_eq!(short[0].content, "丙丁🦀");
+        let longer = history_for_prompt(&history, 7);
+        assert_eq!(longer.len(), 2);
+        assert_eq!(longer[0].role, "user");
+        assert_eq!(longer[0].content, "问题");
+        assert_eq!(longer[1].content, "甲乙丙丁🦀");
+        assert!(history_for_prompt(&history, 0).is_empty());
     }
 
     #[test]

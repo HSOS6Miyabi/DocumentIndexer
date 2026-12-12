@@ -37,6 +37,23 @@ pub enum ProviderEvent {
     Reasoning(String),
 }
 
+#[derive(Debug)]
+struct ProviderHttpError(u16);
+
+impl std::fmt::Display for ProviderHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&status_message(self.0))
+    }
+}
+
+impl std::error::Error for ProviderHttpError {}
+
+pub(crate) fn embedding_input_rejected(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ProviderHttpError>()
+        .is_some_and(|error| matches!(error.0, 400 | 413 | 422))
+}
+
 #[derive(Clone)]
 pub struct ProviderClient {
     client: Client,
@@ -376,11 +393,9 @@ impl ProviderClient {
             .send()
             .await
             .map_err(transport_error)?;
-        ensure!(
-            response.status().is_success(),
-            "{}",
-            status_message(response.status().as_u16())
-        );
+        if !response.status().is_success() {
+            return Err(ProviderHttpError(response.status().as_u16()).into());
+        }
         Ok(response)
     }
 }
@@ -783,6 +798,7 @@ fn native_parameters(protocol: &str, body: &mut Map<String, Value>) -> Result<()
             if let Some(effort) = body.remove("reasoning_effort") {
                 let think = match effort.as_str() {
                     Some("none") => json!(false),
+                    Some("enabled") => json!(true),
                     _ => effort,
                 };
                 body.entry("think").or_insert(think);
@@ -1106,6 +1122,7 @@ fn status_message(status: u16) -> String {
         408 | 504 => "服务处理超时，请稍后重试",
         429 => "请求频率或配额已达到服务限制",
         400 | 422 => "请检查接口协议、模型与请求参数",
+        413 => "请求内容超过模型服务限制",
         300..=399 => "接口返回重定向，请填写最终服务地址",
         _ => "请检查服务状态",
     };
@@ -2128,6 +2145,10 @@ mod tests {
         assert_eq!(body["options"]["num_predict"], 512);
         assert_eq!(body["options"]["temperature"], 0.2);
         assert_eq!(body["think"], "high");
+        for (effort, expected) in [("enabled", json!(true)), ("none", json!(false))] {
+            let body = chat_body(&config, &messages, &json!({"reasoning_effort":effort})).unwrap();
+            assert_eq!(body["think"], expected);
+        }
     }
 
     #[test]

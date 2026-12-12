@@ -46,35 +46,61 @@ export interface SseEvent {
   data: string;
 }
 export function createSseParser(onEvent: (event: SseEvent) => void) {
-  let buffer = '';
-  function consume(final = false) {
-    let match: RegExpExecArray | null;
-    while ((match = /\r?\n\r?\n/.exec(buffer))) {
-      const frame = buffer.slice(0, match.index);
-      buffer = buffer.slice(match.index + match[0].length);
-      emit(frame);
-    }
-    if (final && buffer.trim()) {
-      emit(buffer);
-      buffer = '';
-    }
+  let lineParts: string[] = [];
+  let data: string[] = [];
+  let event = '';
+  let skipLf = false;
+  let firstLine = true;
+
+  function dispatch() {
+    if (data.length) onEvent({ event: event || 'message', data: data.join('\n') });
+    event = '';
+    data = [];
   }
-  function emit(frame: string) {
-    let event = 'message';
-    const data: string[] = [];
-    for (const line of frame.split(/\r?\n/)) {
-      if (line.startsWith('event:')) event = line.slice(6).trim();
-      else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+
+  function consumeLine(line: string) {
+    if (firstLine) {
+      firstLine = false;
+      line = line.replace(/^\uFEFF/, '');
     }
-    if (data.length) onEvent({ event, data: data.join('\n') });
+    if (!line) {
+      dispatch();
+      return;
+    }
+    if (line.startsWith(':')) return;
+    const colon = line.indexOf(':');
+    const field = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') event = value;
+    else if (field === 'data') data.push(value);
   }
+
   return {
     push(chunk: string) {
-      buffer += chunk;
-      consume();
+      if (!chunk) return;
+      let start = 0;
+      if (skipLf) {
+        if (chunk[0] === '\n') start = 1;
+        skipLf = false;
+      }
+      for (let i = start; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (ch !== '\r' && ch !== '\n') continue;
+        lineParts.push(chunk.slice(start, i));
+        consumeLine(lineParts.join(''));
+        lineParts = [];
+        if (ch === '\r') {
+          if (chunk[i + 1] === '\n') i++;
+          else if (i + 1 === chunk.length) skipLf = true;
+        }
+        start = i + 1;
+      }
+      if (start < chunk.length) lineParts.push(chunk.slice(start));
     },
     finish() {
-      consume(true);
+      if (lineParts.length) consumeLine(lineParts.join(''));
+      lineParts = [];
+      dispatch();
     },
   };
 }

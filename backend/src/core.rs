@@ -192,11 +192,29 @@ impl std::fmt::Display for DirectorySnapshotExpired {
 
 impl std::error::Error for DirectorySnapshotExpired {}
 
+#[derive(Debug)]
+pub(crate) struct DocumentRevisionChanged;
+
+impl std::fmt::Display for DocumentRevisionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("文档正文已更新，请从第一页重新读取")
+    }
+}
+
+impl std::error::Error for DocumentRevisionChanged {}
+
 struct DirectorySnapshot {
     listing: DirectoryListing,
     root_path: PathBuf,
+    access: Arc<AtomicBool>,
     bytes: usize,
     last_used: Instant,
+}
+
+impl DirectorySnapshot {
+    fn valid(&self) -> bool {
+        self.access.load(Ordering::Acquire) && self.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL
+    }
 }
 
 fn directory_page(
@@ -444,6 +462,7 @@ impl Engine {
         if let Some(access) = lock(&self.root_access)?.remove(id) {
             access.store(false, Ordering::Release);
         }
+        lock(&self.directory_snapshots)?.retain(|_, snapshot| snapshot.listing.root_id != id);
         lock(&self.vectors)?.clear();
         let mut text = lock(&self.text)?;
         for id in ids {
@@ -542,7 +561,7 @@ impl Engine {
 
     pub(crate) fn prune_directory_snapshots(&self) {
         if let Ok(mut snapshots) = self.directory_snapshots.lock() {
-            snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+            snapshots.retain(|_, snapshot| snapshot.valid());
         }
     }
 
@@ -559,16 +578,23 @@ impl Engine {
             "目录分页长度应在 1 至 1000 之间"
         );
         let relative = normalize_directory_path(relative)?;
-        let root_path = self.registered_root_path(root_id)?;
+        let (root_path, access) = self.with_file_read(|| {
+            Ok((
+                self.registered_root_path(root_id)?,
+                self.root_access_token(root_id)?,
+            ))
+        })?;
         if let Some(id) = snapshot_id {
             let mut snapshots = lock(&self.directory_snapshots)?;
-            snapshots.retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+            snapshots.retain(|_, snapshot| snapshot.valid());
             let snapshot = snapshots
                 .get_mut(id)
                 .filter(|snapshot| {
                     snapshot.listing.root_id == root_id
                         && snapshot.listing.path == relative
                         && snapshot.root_path == root_path
+                        && Arc::ptr_eq(&snapshot.access, &access)
+                        && access.load(Ordering::Acquire)
                 })
                 .ok_or(DirectorySnapshotExpired)?;
             snapshot.last_used = Instant::now();
@@ -581,13 +607,15 @@ impl Engine {
         }
 
         let listing = self.collect_directory_listing(root_id, &relative)?;
+        if !access.load(Ordering::Acquire) {
+            return Err(DirectorySnapshotExpired.into());
+        }
         let mut page = directory_page(&listing, offset, limit, None);
         if offset == 0 && page.next_offset.is_some() {
             let bytes = directory_snapshot_bytes(&listing);
             if bytes <= DIRECTORY_SNAPSHOT_BYTES {
                 let mut snapshots = lock(&self.directory_snapshots)?;
-                snapshots
-                    .retain(|_, snapshot| snapshot.last_used.elapsed() < DIRECTORY_SNAPSHOT_TTL);
+                snapshots.retain(|_, snapshot| snapshot.valid());
                 let mut used: usize = snapshots.values().map(|snapshot| snapshot.bytes).sum();
                 while snapshots.len() >= DIRECTORY_SNAPSHOT_LIMIT
                     || used.saturating_add(bytes) > DIRECTORY_SNAPSHOT_BYTES
@@ -609,6 +637,7 @@ impl Engine {
                     DirectorySnapshot {
                         listing,
                         root_path,
+                        access,
                         bytes,
                         last_used: Instant::now(),
                     },
@@ -784,12 +813,42 @@ impl Engine {
         offset: usize,
         limit: usize,
     ) -> Result<Option<DocumentPage>> {
+        self.get_document_page_checked(id, offset, limit, None)
+    }
+
+    pub(crate) fn get_document_page_checked(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+        expected_revision: Option<&str>,
+    ) -> Result<Option<DocumentPage>> {
         if limit == 0 {
             bail!("分页长度必须大于 0");
         }
         let start = i64::try_from(offset).unwrap_or(i64::MAX).saturating_add(1);
         let length = i64::try_from(limit).context("分页长度超出支持范围")?;
-        Ok(lock(&self.db)?.query_row(
+        let db = lock(&self.db)?;
+        let revision = db
+            .query_row(
+                "SELECT content_hash,chunk_spec,COALESCE((SELECT MAX(pk) FROM chunks WHERE document_id=documents.id),0)
+                 FROM documents WHERE id=?1",
+                [id],
+                |row| {
+                    let hash: String = row.get(0)?;
+                    let spec: String = row.get(1)?;
+                    let pk: i64 = row.get(2)?;
+                    Ok(stable_id(&format!("{hash}\0{spec}\0{pk}")))
+                },
+            )
+            .optional()?;
+        let Some(revision) = revision else {
+            return Ok(None);
+        };
+        if expected_revision.is_some_and(|expected| expected != revision) {
+            return Err(DocumentRevisionChanged.into());
+        }
+        Ok(db.query_row(
             "SELECT id,root_id,title,path,extension,modified_at,substr(content,?2,?3),length(content) FROM documents WHERE id=?1",
             params![id,start,length],
             |row| {
@@ -798,6 +857,7 @@ impl Engine {
                 Ok(DocumentPage {
                     document:Document {id:row.get(0)?,root_id:row.get(1)?,title:row.get(2)?,path:display_path(&row.get::<_,String>(3)?),extension:row.get(4)?,modified_at:row.get(5)?,content:row.get(6)?},
                     offset,total_characters,next_offset:(next<total_characters).then_some(next),
+                    revision,
                 })
             },
         ).optional()?)
@@ -1101,6 +1161,10 @@ impl Engine {
             }
             let chunk_spec = if use_ocr {
                 crate::ocr::OcrRuntime::chunk_spec(&base_chunk_spec, &config.indexing.ocr)
+            } else if extension == "epub" {
+                format!("{base_chunk_spec}:epub-v3")
+            } else if matches!(extension.as_str(), "html" | "htm" | "xhtml") {
+                format!("{base_chunk_spec}:html-v2")
             } else {
                 base_chunk_spec.clone()
             };
@@ -1258,34 +1322,18 @@ impl Engine {
                         // A transient failure must not replace usable text for the same file
                         // and OCR configuration. Retry unchanged content without regenerating vectors.
                         let retry_spec = format!("{chunk_spec}:retry");
-                        let previous: Option<(String, String, String)> = lock(&self.db)?
+                        let candidate_text = (!output.retry).then_some(output.text.as_str());
+                        let previous_matches: bool = lock(&self.db)?
                             .query_row(
-                                "SELECT content_hash,chunk_spec,content FROM documents WHERE id=?1",
-                                [&id],
-                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                                "SELECT CASE WHEN content_hash=?2 AND chunk_spec IN (?3,?4)
+                                 THEN CASE WHEN ?5 IS NULL THEN 1 ELSE content=?5 END ELSE 0 END
+                                 FROM documents WHERE id=?1",
+                                params![id, hash, chunk_spec, retry_spec, candidate_text],
+                                |row| row.get(0),
                             )
-                            .optional()?;
-                        if output.retry
-                            && previous.as_ref().is_some_and(|(old_hash, old_spec, _)| {
-                                old_hash == &hash
-                                    && (old_spec == &chunk_spec || old_spec == &retry_spec)
-                            })
-                        {
-                            lock(&self.db)?.execute(
-                                "UPDATE documents SET modified_at=?2,file_size=?3,chunk_spec=?4 WHERE id=?1",
-                                params![id, modified_at, metadata.len() as i64, retry_spec],
-                            )?;
-                            job.skipped += 1;
-                            continue;
-                        }
-                        if previous
-                            .as_ref()
-                            .is_some_and(|(old_hash, old_spec, old_text)| {
-                                old_hash == &hash
-                                    && (old_spec == &chunk_spec || old_spec == &retry_spec)
-                                    && old_text == &output.text
-                            })
-                        {
+                            .optional()?
+                            .unwrap_or(false);
+                        if previous_matches {
                             lock(&self.db)?.execute(
                                 "UPDATE documents SET modified_at=?2,file_size=?3,chunk_spec=?4 WHERE id=?1",
                                 params![id, modified_at, metadata.len() as i64, if output.retry { &retry_spec } else { &chunk_spec }],
@@ -2115,7 +2163,9 @@ fn excluded(entry: &DirEntry, root: &Path, exclusions: &GlobSet) -> bool {
     crate::file_manager::internal_name(entry.file_name())
         || exclusions.is_match(entry.file_name())
         || entry.path().strip_prefix(root).is_ok_and(|p| {
-            exclusions.is_match(p)
+            p.ancestors()
+                .take_while(|ancestor| !ancestor.as_os_str().is_empty())
+                .any(|ancestor| exclusions.is_match(ancestor))
                 || p.components().any(|part| {
                     crate::file_manager::internal_name(part.as_os_str())
                         || exclusions.is_match(Path::new(part.as_os_str()))
@@ -2243,6 +2293,33 @@ mod tests {
                 .unwrap_err()
                 .is::<DirectorySnapshotExpired>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn directory_snapshots_belong_to_a_single_root_registration() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        fs::write(folder.path().join("a.bin"), b"first")?;
+        fs::write(folder.path().join("b.bin"), b"second")?;
+        let engine = Engine::open(data.path())?;
+        let path = folder.path().to_str().unwrap();
+        let root = engine.add_root(path, None, false)?;
+        let first = engine.list_directory(&root.id, "", 0, 1)?;
+        let snapshot = first.snapshot_id.unwrap();
+        engine.remove_root(&root.id)?;
+        fs::remove_file(folder.path().join("b.bin"))?;
+        fs::write(folder.path().join("c.bin"), b"third")?;
+        let registered = engine.add_root(path, None, false)?;
+        assert_eq!(root.id, registered.id);
+        assert!(
+            engine
+                .list_directory_snapshot(&registered.id, "", 1, 1, Some(&snapshot))
+                .unwrap_err()
+                .is::<DirectorySnapshotExpired>()
+        );
+        let current = engine.list_directory(&registered.id, "", 1, 1)?;
+        assert_eq!(current.entries[0].name, "c.bin");
         Ok(())
     }
 
@@ -2792,6 +2869,39 @@ mod tests {
     }
 
     #[test]
+    fn incremental_scans_respect_excluded_relative_ancestors() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let excluded = folder.path().join("reports/archive/nested");
+        fs::create_dir_all(&excluded)?;
+        let document = excluded.join("hidden.txt");
+        let visible = folder.path().join("reports/visible.txt");
+        fs::write(&document, "ExcludedDocumentMarker")?;
+        fs::write(&visible, "VisibleDocumentMarker")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let mut config = AppConfig::default();
+        config.indexing.exclude_patterns = vec!["reports/archive".into()];
+        engine.scan(&root.id, &config)?;
+        assert_eq!(engine.status()?.documents, 1);
+        engine.scan_paths(&root.id, std::slice::from_ref(&document), &config)?;
+        engine.scan_paths(&root.id, std::slice::from_ref(&excluded), &config)?;
+        assert_eq!(engine.status()?.documents, 1);
+        assert!(
+            engine
+                .keyword_search(&request("ExcludedDocumentMarker"), 10)?
+                .is_empty()
+        );
+        assert_eq!(
+            engine
+                .keyword_search(&request("VisibleDocumentMarker"), 10)?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn incremental_directory_cleanup_respects_path_component_boundaries() -> Result<()> {
         let data = TempDir::new()?;
         let folder = TempDir::new()?;
@@ -2978,6 +3088,43 @@ mod tests {
         assert_eq!(empty.total_characters, 0);
         assert!(empty.document.content.is_empty());
         assert_eq!(empty.next_offset, None);
+        Ok(())
+    }
+
+    #[test]
+    fn document_pages_reject_revision_changes_between_reads() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let path = folder.path().join("document.txt");
+        fs::write(&path, "AlphaMarker first revision")?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_root(folder.path().to_str().unwrap(), None, false)?;
+        let config = AppConfig::default();
+        engine.scan(&root.id, &config)?;
+        let id = engine.keyword_search(&request("AlphaMarker"), 10)?[0]
+            .document_id
+            .clone();
+        let first = engine.get_document_page(&id, 0, 5)?.unwrap();
+        let second = engine
+            .get_document_page_checked(&id, 5, 10, Some(&first.revision))?
+            .unwrap();
+        assert_eq!(first.revision, second.revision);
+        engine.reconcile(&root.id, &config)?;
+        assert_eq!(
+            engine.get_document_page(&id, 0, 5)?.unwrap().revision,
+            first.revision
+        );
+        fs::write(&path, "BetaMarker revised document")?;
+        engine.reconcile(&root.id, &config)?;
+        assert!(
+            engine
+                .get_document_page_checked(&id, 5, 10, Some(&first.revision))
+                .unwrap_err()
+                .is::<DocumentRevisionChanged>()
+        );
+        let current = engine.get_document_page(&id, 0, 5)?.unwrap();
+        assert_ne!(current.revision, first.revision);
+        assert_eq!(current.document.content, "BetaM");
         Ok(())
     }
 

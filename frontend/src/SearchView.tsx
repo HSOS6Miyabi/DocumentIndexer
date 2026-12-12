@@ -114,7 +114,24 @@ export default function SearchView({
     onDirectoryChange(next);
   }
   async function search() {
-    if (!query.trim()) return;
+    const normalizedQuery = query.trim();
+    if (!normalizedQuery) return;
+    if (Array.from(normalizedQuery).length > 8000) {
+      notify('检索内容不能超过 8000 个字符。', 'error');
+      return;
+    }
+    const normalizedExtensions = [
+      ...new Set(
+        extensions
+          .split(/[,，\s]+/)
+          .map((extension) => extension.replace(/^\.+/, '').toLowerCase())
+          .filter(Boolean),
+      ),
+    ];
+    if (normalizedExtensions.length > 100) {
+      notify('最多筛选 100 种文件类型。', 'error');
+      return;
+    }
     if (removedRoot) {
       notify('所选资料库已被移除，请重新选择检索范围。', 'error');
       return;
@@ -134,20 +151,17 @@ export default function SearchView({
     setBusy(true);
     setError('');
     setResult(null);
-    setSubmittedQuery(query.trim());
+    setSubmittedQuery(normalizedQuery);
     try {
       const response = await api<SearchResponse>('/search', {
         method: 'POST',
         body: JSON.stringify({
-          query: query.trim(),
+          query: normalizedQuery,
           mode,
           top_k: top,
           root_ids: directory ? [directory.root_id] : rootId ? [rootId] : [],
           directory,
-          extensions: extensions
-            .split(/[,，\s]+/)
-            .map((extension) => extension.replace(/^\./, '').toLowerCase())
-            .filter(Boolean),
+          extensions: normalizedExtensions,
           rerank: rerank && !!config.rag.reranker_model_id,
         }),
         signal: request.signal,

@@ -303,6 +303,8 @@ pub struct DocumentPage {
     pub offset: usize,
     pub total_characters: usize,
     pub next_offset: Option<usize>,
+    #[serde(default)]
+    pub revision: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

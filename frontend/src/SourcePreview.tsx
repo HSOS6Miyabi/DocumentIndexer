@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Document, PreviewTarget } from './types';
-import { api, errorText } from './api';
+import { ApiError, api, errorText } from './api';
 import { Button, CopyButton, FileBadge, IconButton, formatDate } from './ui';
 import OfficePreview from './OfficePreview';
 import { canPreviewFile, isEmbeddedImage, isImage, visualSourceLabel } from './officeTypes';
@@ -31,7 +31,9 @@ export default function SourcePreview({
   const visualSource = hit?.visual_source;
   const embedded = isEmbeddedImage(reference.extension, visualSource);
   const pdfPage = reference.extension.toLowerCase() === 'pdf' ? Number(/^PDF 第 (\d+) 页$/.exec(visualSource || '')?.[1] || 1) : undefined;
-  const [pageRequest, setPageRequest] = useState({
+  const [pageRequest, setPageRequest] = useState<{
+    documentId: string; offset: number; attempt: number; revision?: string;
+  }>({
     documentId: reference.document_id,
     offset: 0,
     attempt: 0,
@@ -40,10 +42,12 @@ export default function SourcePreview({
   const [requestState, setRequestState] = useState({ key: '', status: 'loading', error: '' });
   const sectionRef = useRef<HTMLElement>(null);
   const requestedOffset = pageRequest.documentId === reference.document_id ? pageRequest.offset : 0;
+  const requestedRevision = pageRequest.documentId === reference.document_id ? pageRequest.revision : undefined;
   const requestKey = `${reference.document_id}:${requestedOffset}:${pageRequest.attempt}`;
   const document = loaded?.documentId === reference.document_id ? loaded.document : null;
   const loading = requestState.key !== requestKey || requestState.status === 'loading';
   const error = requestState.key === requestKey ? requestState.error : '';
+  const changed = requestState.key === requestKey && requestState.status === 'changed';
   const characterCount = useMemo(() => {
     let count = 0;
     for (const _character of document?.content || '') count++;
@@ -64,8 +68,10 @@ export default function SourcePreview({
   useEffect(() => {
     const controller = new AbortController();
     setRequestState({ key: requestKey, status: 'loading', error: '' });
+    const query = new URLSearchParams({ offset: String(requestedOffset), limit: String(PAGE_SIZE) });
+    if (requestedRevision) query.set('revision', requestedRevision);
     api<Document>(
-      `/documents/${encodeURIComponent(reference.document_id)}?offset=${requestedOffset}&limit=${PAGE_SIZE}`,
+      `/documents/${encodeURIComponent(reference.document_id)}?${query}`,
       { signal: controller.signal },
     )
       .then((document) => {
@@ -78,13 +84,14 @@ export default function SourcePreview({
       })
       .catch((error) => {
         if (!controller.signal.aborted) {
-          setRequestState({ key: requestKey, status: 'error', error: errorText(error) });
+          setRequestState({ key: requestKey, status: error instanceof ApiError && error.status === 409 ? 'changed' : 'error', error: errorText(error) });
         }
       });
     return () => controller.abort();
   }, [
     reference.document_id,
     requestedOffset,
+    requestedRevision,
     requestKey,
     pageRequest.documentId,
     pageRequest.attempt,
@@ -98,10 +105,11 @@ export default function SourcePreview({
     return () => window.removeEventListener('keydown', handler);
   }, [onClose, officeOpen]);
 
-  function goToPage(offset: number) {
+  function goToPage(offset: number, revision?: string) {
     setPageRequest((request) => ({
       documentId: reference.document_id,
       offset,
+      revision,
       attempt: request.attempt + 1,
     }));
   }
@@ -166,16 +174,16 @@ export default function SourcePreview({
               <div className="document-page-actions">
                 <Button
                   variant="secondary"
-                  disabled={loading || offset === 0}
-                  onClick={() => goToPage(previousOffset)}
+                  disabled={loading || changed || offset === 0}
+                  onClick={() => goToPage(previousOffset, document.revision)}
                 >
                   <ChevronLeft size={14} />
                   上一页
                 </Button>
                 <Button
                   variant="secondary"
-                  disabled={loading || nextOffset === null}
-                  onClick={() => nextOffset !== null && goToPage(nextOffset)}
+                  disabled={loading || changed || nextOffset === null}
+                  onClick={() => nextOffset !== null && goToPage(nextOffset, document.revision)}
                 >
                   下一页
                   <ChevronRight size={14} />
@@ -189,9 +197,9 @@ export default function SourcePreview({
                 <AlertCircle size={16} />
                 {error}
               </p>
-              <button className="text-button" onClick={() => goToPage(requestedOffset)}>
+              <button className="text-button" onClick={() => changed ? goToPage(0) : goToPage(requestedOffset, requestedRevision)}>
                 <RotateCw size={13} />
-                重试这一页
+                {changed ? '重新读取正文' : '重试这一页'}
               </button>
             </div>
           )}

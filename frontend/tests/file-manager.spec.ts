@@ -129,6 +129,23 @@ test('file and directory menus preserve selection and support keyboard navigatio
   await shot(page, info, 'folder-menu');
 });
 
+test('file dialogs restore keyboard focus when it leaves the dialog', async ({ page }) => {
+  await setup(page);
+  await page.getByRole('button', { name: '新建文件夹', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '新建文件夹', exact: true });
+  await expect(dialog).toBeVisible();
+
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  await page.keyboard.press('Tab');
+  await expect(dialog.getByRole('button', { name: '关闭', exact: true })).toBeFocused();
+
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());
+  await page.keyboard.press('Shift+Tab');
+  await expect(dialog.getByRole('button', { name: '取消', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+});
+
 test('copying a file path reports unavailable clipboard access', async ({ page }) => {
   await setup(page);
   const errors: string[] = [];
@@ -239,6 +256,44 @@ test('transfer destinations preserve directory snapshots, canonical paths and lo
   await expect.poll(() => state.operations.at(-1)).toMatchObject({
     action: 'transfer', paths: ['方案.txt'], directory: 'Reports/Final', destination_root: other.id, move_files: true,
   });
+});
+
+test('transfer destination pagination retries the failed page without discarding loaded directories', async ({ page }) => {
+  await setup(page);
+  const offsets: number[] = [];
+  let failed = false;
+  await page.route('**/api/roots/other/entries?**', (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get('offset') || 0);
+    offsets.push(offset);
+    if (offset && query.get('snapshot_id') !== 'destination-snapshot') {
+      return route.fulfill({ status: 400, json: { error: '目录快照无效' } });
+    }
+    if (offset === 400 && !failed) {
+      failed = true;
+      return route.fulfill({ status: 503, json: { error: '暂时无法读取目录' } });
+    }
+    return route.fulfill({ json: {
+      root_id: other.id, path: '', parent: null,
+      entries: [entry('folder-' + offset, 'directory')],
+      total: 401, offset, next_offset: offset < 400 ? offset + 200 : null,
+      snapshot_id: 'destination-snapshot',
+    } });
+  });
+  await page.getByRole('checkbox', { name: '选择 方案.txt', exact: true }).check();
+  await page.getByRole('button', { name: '移动到…', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '移动到目录' });
+  await dialog.getByRole('combobox', { name: '目标资料库' }).selectOption(other.id);
+  await expect(dialog.getByRole('button', { name: 'folder-0', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: '加载更多目标目录' }).click();
+  await expect(dialog.getByRole('button', { name: 'folder-200', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: '加载更多目标目录' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('暂时无法读取目录');
+  await dialog.getByRole('button', { name: '重试加载目标目录' }).click();
+  await expect(dialog.getByRole('button', { name: 'folder-400', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'folder-0', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'folder-200', exact: true })).toBeVisible();
+  expect(offsets).toEqual([0, 200, 400, 400]);
 });
 
 test('internal dragging moves multiple selected files into the highlighted folder', async ({ page }, info) => {
@@ -425,6 +480,33 @@ test('a failed transfer keeps its destination dialog open for retry', async ({ p
   expect(state.operations.at(-1)).toMatchObject({ paths: ['方案.txt'], destination_root: 'other', move_files: true });
 });
 
+test('a successful trash restore refreshes the directory even if the trash list fails', async ({ page }) => {
+  const state = await setup(page);
+  let restored = false;
+  await page.route('**/api/roots/files/trash', (route) =>
+    restored
+      ? route.fulfill({ status: 503, json: { error: '列表暂时不可用' } })
+      : route.fulfill({ json: [{ id: 'restored-id', original_path: '恢复.txt', original_name: '恢复.txt', kind: 'file', deleted_at: '2026-11-30T10:00:00Z' }] }),
+  );
+  await page.route('**/api/roots/files/operations', (route) => {
+    const body = route.request().postDataJSON();
+    if (body.action !== 'restore') return route.fallback();
+    expect(body.ids).toEqual(['restored-id']);
+    restored = true;
+    state.entries.set('恢复.txt', entry('恢复.txt'));
+    return route.fulfill({ json: report('restored-id') });
+  });
+  await page.getByRole('button', { name: '回收站', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '回收站' });
+  await dialog.getByRole('checkbox', { name: '选择已删除项 恢复.txt' }).check();
+  await dialog.getByRole('button', { name: '恢复到原位置', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('回收站列表刷新失败');
+  await expect(dialog.getByText('回收站为空。')).toBeVisible();
+  await expect(dialog.getByText('操作完成：1 项成功，0 项失败')).toBeVisible();
+  await dialog.getByRole('button', { name: '关闭', exact: true }).last().click();
+  await expect(page.getByRole('checkbox', { name: '选择 恢复.txt', exact: true })).toBeVisible();
+});
+
 test('desktop file list keeps icons aligned when metadata is missing', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const state = await setup(page);
@@ -516,6 +598,34 @@ test('file controls fit narrow screens and folder dates align with file metadata
   expect(fileSize).not.toBeNull();
   expect(Math.abs(folderDate!.x - fileSize!.x)).toBeLessThan(1);
   await shot(page, info, 'narrow-file-controls');
+});
+
+test('file dialogs keep their form and footer accessible on short screens', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 360 });
+  await setup(page);
+  await page.getByRole('checkbox', { name: /选择已显示的文件/ }).check();
+  await page.getByRole('button', { name: '更多操作', exact: true }).click();
+  await page.getByRole('menuitem', { name: '批量重命名', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '批量重命名', exact: true });
+  const body = dialog.locator('.modal-body');
+  const footer = dialog.locator('.modal-actions');
+  await expect(body).toBeVisible();
+  const geometry = await dialog.evaluate((element) => {
+    const body = element.querySelector<HTMLElement>('.modal-body')!;
+    const footer = element.querySelector<HTMLElement>('.modal-actions')!;
+    const panel = element.getBoundingClientRect();
+    const bodyBox = body.getBoundingClientRect();
+    const footerBox = footer.getBoundingClientRect();
+    return {
+      scrollable: body.scrollHeight > body.clientHeight,
+      padded: parseFloat(getComputedStyle(body).paddingLeft) > 0,
+      fits: footerBox.bottom <= panel.bottom + 1 && bodyBox.bottom <= footerBox.top + 1,
+    };
+  });
+  expect(geometry).toEqual({ scrollable: true, padded: true, fits: true });
+  await expect(footer.getByRole('button', { name: '确认', exact: true })).toBeInViewport();
+  await footer.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
 });
 
 test('cancelling the save dialog reports cancellation without creating a ticket', async ({ page }) => {

@@ -295,7 +295,7 @@ export default function LayoutViewer({ file, refresh, onStructured }: {
         <Button type="submit" disabled={!password}>打开 PDF</Button>
       </form>}
       {status && <div className="layout-loading" role="status"><LoaderCircle className="spin" size={20} />{status}</div>}
-      <div key={pdf ? 'document' : 'empty'} ref={sheet} className="layout-page-host" />
+      <div key={pdf ? 'document-' + page : 'empty'} ref={sheet} className="layout-page-host" />
     </div>
     <div className="office-view-footnote">{file.extension.toLowerCase() === 'pdf' ? 'PDF 原始版式' : 'LibreOffice 版式渲染'} · {zoomLabel} · 旋转 {rotation}° · 可选择并复制页面文本</div>
   </>;
