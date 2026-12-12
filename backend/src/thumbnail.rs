@@ -318,7 +318,10 @@ fn local(state: &AppState, path: &FsPath, expected: &Version) -> Result<CachedIm
     );
     let key = Key::new(path, expected, None);
     if let Some(image) = state.thumbnails.cache.get(path, expected, key) {
-        ensure!(cloud::version(path, &expected.path)? == *expected, "文件版本已变化");
+        ensure!(
+            cloud::version(path, &expected.path)? == *expected,
+            "文件版本已变化"
+        );
         return Ok(image);
     }
     let (bytes, mime) = render(state, path)?;
@@ -328,7 +331,10 @@ fn local(state: &AppState, path: &FsPath, expected: &Version) -> Result<CachedIm
         "文件版本已变化或缩略图超过大小限制"
     );
     state.thumbnails.cache.put(path, expected, key, &image);
-    ensure!(cloud::version(path, &expected.path)? == *expected, "文件版本已变化");
+    ensure!(
+        cloud::version(path, &expected.path)? == *expected,
+        "文件版本已变化"
+    );
     Ok(image)
 }
 

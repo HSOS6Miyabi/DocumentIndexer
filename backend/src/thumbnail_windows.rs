@@ -67,7 +67,9 @@ struct Com(NonNull<c_void>);
 impl Com {
     fn checked(status: i32, pointer: *mut c_void) -> Result<Self> {
         ensure!(status >= 0, "Windows 缩略图接口不可用：{status:#x}");
-        Ok(Self(NonNull::new(pointer).ok_or_else(|| anyhow::anyhow!("COM 返回空指针"))?))
+        Ok(Self(
+            NonNull::new(pointer).ok_or_else(|| anyhow::anyhow!("COM 返回空指针"))?,
+        ))
     }
 
     fn raw(&self) -> *mut c_void {
@@ -90,7 +92,10 @@ fn thumbnail(path: &Path, flags: i32) -> Result<Vec<u8>> {
     let result = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED as u32) };
     ensure!(result >= 0, "无法初始化 Windows COM");
     let _apartment = Apartment;
-    let path = crate::types::display_path(path.to_str().ok_or_else(|| anyhow::anyhow!("文件路径无效"))?);
+    let path = crate::types::display_path(
+        path.to_str()
+            .ok_or_else(|| anyhow::anyhow!("文件路径无效"))?,
+    );
     let wide: Vec<u16> = OsStr::new(&path).encode_wide().chain([0]).collect();
     let mut item = ptr::null_mut();
     let status = unsafe {
@@ -99,14 +104,26 @@ fn thumbnail(path: &Path, flags: i32) -> Result<Vec<u8>> {
     let item = Com::checked(status, item)?;
     let mut cache = ptr::null_mut();
     let status = unsafe {
-        CoCreateInstance(&CACHE_CLASS, ptr::null_mut(), CLSCTX_INPROC_SERVER, &CACHE_INTERFACE, &mut cache)
+        CoCreateInstance(
+            &CACHE_CLASS,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &CACHE_INTERFACE,
+            &mut cache,
+        )
     };
     let cache = Com::checked(status, cache)?;
     let mut bitmap = ptr::null_mut();
     let mut cached = 0;
     let status = unsafe {
         (cache.table::<ThumbnailCache>().get_thumbnail)(
-            cache.raw(), item.raw(), 256, flags, &mut bitmap, &mut cached, ptr::null_mut(),
+            cache.raw(),
+            item.raw(),
+            256,
+            flags,
+            &mut bitmap,
+            &mut cached,
+            ptr::null_mut(),
         )
     };
     let bitmap = Com::checked(status, bitmap)?;
@@ -137,7 +154,15 @@ fn thumbnail(path: &Path, flags: i32) -> Result<Vec<u8>> {
     ensure!(!dc.is_null(), "无法创建 Windows 位图设备上下文");
     let mut bgra = vec![0u8; size.cx as usize * size.cy as usize * 4];
     let rows = unsafe {
-        GetDIBits(dc, handle, 0, size.cy as u32, bgra.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS)
+        GetDIBits(
+            dc,
+            handle,
+            0,
+            size.cy as u32,
+            bgra.as_mut_ptr().cast(),
+            &mut info,
+            DIB_RGB_COLORS,
+        )
     };
     unsafe { DeleteDC(dc) };
     ensure!(rows == size.cy, "无法读取 Windows 缩略图像素");
@@ -179,7 +204,9 @@ mod tests {
             let mut encoder = png::Encoder::new(file, 256, 128);
             encoder.set_color(png::ColorType::Rgb);
             encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header()?.write_image_data(&vec![80; 256 * 128 * 3])?;
+            encoder
+                .write_header()?
+                .write_image_data(&vec![80; 256 * 128 * 3])?;
         }
         // The production path only reads; this test first primes the real Shell cache.
         let warm = thumbnail(&path, 0)?;

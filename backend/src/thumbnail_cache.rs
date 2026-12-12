@@ -16,7 +16,7 @@ pub(crate) const MAX_IMAGE: usize = 1024 * 1024;
 pub(crate) const HEADER: usize = 73;
 const MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MEMORY_ENTRIES: usize = 128;
-const PAGE_SIZE: u64 = 8192;
+const PAGE_SIZE: i64 = 8192;
 const MAX_ENTRIES: i64 = 250_000;
 const MAGIC: &[u8; 8] = b"DITHUMB1";
 
@@ -44,7 +44,11 @@ pub(crate) struct Key {
 
 impl Key {
     pub(crate) fn new(path: &Path, version: &Version, remote: Option<&[u8]>) -> Self {
-        let origin = if remote.is_some() { Origin::Cloud } else { Origin::Local };
+        let origin = if remote.is_some() {
+            Origin::Cloud
+        } else {
+            Origin::Local
+        };
         let mut id = blake3::Hasher::new();
         id.update(origin.name().as_bytes());
         id.update(&[0]);
@@ -57,8 +61,11 @@ impl Key {
         stamp.update(&[0]);
         stamp.update(&version.size.to_le_bytes());
         stamp.update(
-            path.extension().and_then(|value| value.to_str()).unwrap_or("")
-                .to_ascii_lowercase().as_bytes(),
+            path.extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_bytes(),
         );
         stamp.update(&[0]);
         if let Some(remote) = remote {
@@ -126,14 +133,15 @@ impl Memory {
     }
 
     fn put(&mut self, key: Key, image: Image) {
-        if let Some(index) = self.entries.iter().position(|(entry, _)| entry.id == key.id)
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(entry, _)| entry.id == key.id)
             && let Some((_, old)) = self.entries.remove(index)
         {
             self.bytes -= old.0.len();
         }
-        while self.entries.len() >= MEMORY_ENTRIES
-            || self.bytes + image.0.len() > MEMORY_BYTES
-        {
+        while self.entries.len() >= MEMORY_ENTRIES || self.bytes + image.0.len() > MEMORY_BYTES {
             let Some((_, old)) = self.entries.pop_front() else {
                 return;
             };
@@ -145,7 +153,10 @@ impl Memory {
 }
 
 fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 struct Disk {
@@ -154,7 +165,7 @@ struct Disk {
 }
 
 impl Disk {
-    fn open(path: &Path, limit: u64) -> Result<Self> {
+    fn open(path: &Path, limit: i64) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_millis(200))?;
         db.pragma_update(None, "page_size", PAGE_SIZE)?;
@@ -184,18 +195,22 @@ impl Disk {
              CREATE TRIGGER IF NOT EXISTS thumbnail_update AFTER UPDATE OF cost ON thumbnails
              BEGIN UPDATE usage SET bytes=bytes+NEW.cost-OLD.cost; END;",
         )?;
-        let disk = Self { db, budget: (limit * 3 / 4) as i64 };
-        let pages: u64 = disk.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-        let page_size: u64 = disk.db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let disk = Self {
+            db,
+            budget: limit * 3 / 4,
+        };
+        let pages: i64 = disk.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let page_size: i64 = disk.db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         let cap = limit / page_size;
         if pages > cap {
             // The cache is derived data; reclaim space when the configured cap shrinks.
             disk.db.execute("DELETE FROM thumbnails", [])?;
-            disk.db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
+            disk.db
+                .execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
-        let actual: u64 = disk.db.query_row(
-            &format!("PRAGMA max_page_count={cap}"), [], |r| r.get(0),
-        )?;
+        let actual: i64 = disk
+            .db
+            .query_row(&format!("PRAGMA max_page_count={cap}"), [], |r| r.get(0))?;
         ensure!(actual <= cap, "缩略图缓存数据库超过容量限制");
         disk.prune(0)?;
         Ok(disk)
@@ -213,7 +228,8 @@ impl Disk {
         loop {
             let (bytes, entries): (i64, i64) = self.db.query_row(
                 "SELECT bytes,entries FROM usage WHERE singleton=1",
-                [], |r| Ok((r.get(0)?, r.get(1)?)),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             if bytes + extra <= self.budget && entries < MAX_ENTRIES {
                 return Ok(());
@@ -223,11 +239,13 @@ impl Disk {
     }
 
     fn get(&self, key: Key) -> Result<Option<Vec<u8>>> {
-        let found: Option<(Vec<u8>, i64)> = self.db
+        let found: Option<(Vec<u8>, i64)> = self
+            .db
             .prepare_cached("SELECT record,touched FROM thumbnails WHERE key=?1 AND stamp=?2")?
             .query_row(params![key.id.as_slice(), key.stamp.as_slice()], |row| {
                 Ok((row.get(0)?, row.get(1)?))
-            }).optional()?;
+            })
+            .optional()?;
         if let Some((record, touched)) = found {
             let time = now();
             if time.saturating_sub(touched) >= 300 {
@@ -243,18 +261,22 @@ impl Disk {
     }
 
     fn remove(&self, key: Key) {
-        let _ = self.db.execute("DELETE FROM thumbnails WHERE key=?1", [key.id.as_slice()]);
+        let _ = self
+            .db
+            .execute("DELETE FROM thumbnails WHERE key=?1", [key.id.as_slice()]);
     }
 
     fn put(&self, key: Key, record: &[u8]) -> Result<()> {
         let cost = record.len() as i64 + 128;
         self.prune(cost)?;
-        let insert = || self.db.execute(
-            "INSERT INTO thumbnails(key,stamp,touched,cost,record) VALUES(?1,?2,?3,?4,?5)
+        let insert = || {
+            self.db.execute(
+                "INSERT INTO thumbnails(key,stamp,touched,cost,record) VALUES(?1,?2,?3,?4,?5)
              ON CONFLICT(key) DO UPDATE SET stamp=excluded.stamp,touched=excluded.touched,
                  cost=excluded.cost,record=excluded.record",
-            params![key.id.as_slice(), key.stamp.as_slice(), now(), cost, record],
-        );
+                params![key.id.as_slice(), key.stamp.as_slice(), now(), cost, record],
+            )
+        };
         if let Err(error) = insert() {
             if error.sqlite_error_code() != Some(rusqlite::ErrorCode::DiskFull) {
                 return Err(error.into());
@@ -276,19 +298,26 @@ impl Cache {
     pub(crate) fn open(directory: &Path) -> Self {
         let mode = std::env::var("DOCUMENT_INDEXER_THUMBNAIL_STORAGE").unwrap_or_default();
         let mib = std::env::var("DOCUMENT_INDEXER_THUMBNAIL_CACHE_MIB")
-            .ok().and_then(|value| value.parse::<u64>().ok())
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
             .filter(|value| *value == 0 || (16..=8192).contains(value))
             .unwrap_or(1024);
-        Self::with_options(directory, mode == "xattr", if mode == "memory" { 0 } else { mib })
+        Self::with_options(
+            directory,
+            mode == "xattr",
+            if mode == "memory" { 0 } else { mib },
+        )
     }
 
     fn with_options(directory: &Path, attached: bool, mib: u64) -> Self {
-        let disk = if mib == 0 { None } else {
+        let disk = if mib == 0 {
+            None
+        } else {
             let open = || -> Result<Disk> {
                 let directory = directory.join("thumbnail-cache");
                 fs::create_dir_all(&directory)?;
                 crate::config::private_directory(&directory)?;
-                Disk::open(&directory.join("v1.sqlite"), mib * 1024 * 1024)
+                Disk::open(&directory.join("v1.sqlite"), mib as i64 * 1024 * 1024)
             };
             match open() {
                 Ok(disk) => Some(Mutex::new(disk)),
@@ -298,7 +327,11 @@ impl Cache {
                 }
             }
         };
-        Self { memory: Mutex::new(Memory::default()), disk, attached }
+        Self {
+            memory: Mutex::new(Memory::default()),
+            disk,
+            attached,
+        }
     }
 
     fn remember(&self, key: Key, image: Image) {
@@ -308,7 +341,12 @@ impl Cache {
     }
 
     pub(crate) fn get(&self, path: &Path, version: &Version, key: Key) -> Option<Image> {
-        if let Some(image) = self.memory.lock().ok().and_then(|mut memory| memory.get(key)) {
+        if let Some(image) = self
+            .memory
+            .lock()
+            .ok()
+            .and_then(|mut memory| memory.get(key))
+        {
             return Some(image);
         }
         if self.attached
@@ -325,12 +363,16 @@ impl Cache {
     }
 
     pub(crate) fn put(&self, path: &Path, version: &Version, key: Key, image: &Image) {
-        let Some(record) = encode(key, image) else { return; };
+        let Some(record) = encode(key, image) else {
+            return;
+        };
         self.remember(key, image.clone());
         if self.attached
             && crate::thumbnail_attached::write(path, version, key.origin, &record).is_ok()
         {
-            if let Some(disk) = &self.disk && let Ok(disk) = disk.lock() {
+            if let Some(disk) = &self.disk
+                && let Ok(disk) = disk.lock()
+            {
                 disk.remove(key);
             }
             return;
@@ -369,11 +411,32 @@ mod tests {
             cache.put(&path, &version, cloud, &image(8, 2048));
         }
         let cache = Cache::with_options(directory.path(), false, 16);
-        assert_eq!(cache.get(&path, &version, local).context("local cache")?, image(7, 1024));
-        assert_eq!(cache.get(&path, &version, cloud).context("cloud cache")?, image(8, 2048));
-        let newer = Version { modified: "1".into(), ..version.clone() };
-        assert!(cache.get(&path, &newer, Key::new(&path, &newer, None)).is_none());
-        assert!(cache.get(&path, &version, Key::new(&path, &version, Some(b"new remote"))).is_none());
+        assert_eq!(
+            cache.get(&path, &version, local).context("local cache")?,
+            image(7, 1024)
+        );
+        assert_eq!(
+            cache.get(&path, &version, cloud).context("cloud cache")?,
+            image(8, 2048)
+        );
+        let newer = Version {
+            modified: "1".into(),
+            ..version.clone()
+        };
+        assert!(
+            cache
+                .get(&path, &newer, Key::new(&path, &newer, None))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(
+                    &path,
+                    &version,
+                    Key::new(&path, &version, Some(b"new remote"))
+                )
+                .is_none()
+        );
         let mut bad = encode(local, &image(7, 1024)).context("record")?;
         bad[HEADER + 8] ^= 1;
         assert!(decode(local, bad).is_none());
@@ -395,10 +458,19 @@ mod tests {
         let next = crate::cloud::version(&moved, "b.png")?;
         assert_eq!(next.modified, version.modified);
         let cache = Cache::with_options(directory.path(), true, 0);
-        assert_eq!(cache.get(&moved, &next, Key::new(&moved, &next, None)).context("attached cache")?, value);
+        assert_eq!(
+            cache
+                .get(&moved, &next, Key::new(&moved, &next, None))
+                .context("attached cache")?,
+            value
+        );
         fs::write(&moved, b"new source")?;
         let next = crate::cloud::version(&moved, "b.png")?;
-        assert!(cache.get(&moved, &next, Key::new(&moved, &next, None)).is_none());
+        assert!(
+            cache
+                .get(&moved, &next, Key::new(&moved, &next, None))
+                .is_none()
+        );
         Ok(())
     }
 
@@ -413,7 +485,10 @@ mod tests {
         let value = image(9, 128 * 1024);
         Cache::with_options(directory.path(), true, 16).put(&path, &version, key, &value);
         let cache = Cache::with_options(directory.path(), true, 16);
-        assert_eq!(cache.get(&path, &version, key).context("disk fallback")?, value);
+        assert_eq!(
+            cache.get(&path, &version, key).context("disk fallback")?,
+            value
+        );
         Ok(())
     }
 
@@ -421,7 +496,11 @@ mod tests {
     fn persistent_budget_and_memory_bound() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let cache = Cache::with_options(directory.path(), false, 16);
-        let version = Version { path: "a.png".into(), modified: "10".into(), size: 12 };
+        let version = Version {
+            path: "a.png".into(),
+            modified: "10".into(),
+            size: 12,
+        };
         let value = image(5, 256 * 1024);
         for index in 0..100 {
             let path = directory.path().join(format!("{index}.png"));
@@ -430,12 +509,19 @@ mod tests {
         let memory = cache.memory.lock().unwrap();
         assert!(memory.bytes <= MEMORY_BYTES);
         assert!(memory.entries.len() <= MEMORY_ENTRIES);
-        let disk = cache.disk.as_ref().context("persistent cache")?.lock().unwrap();
-        let (bytes, count): (i64, i64) = disk.db.query_row(
-            "SELECT bytes,entries FROM usage", [], |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let disk = cache
+            .disk
+            .as_ref()
+            .context("persistent cache")?
+            .lock()
+            .unwrap();
+        let (bytes, count): (i64, i64) =
+            disk.db
+                .query_row("SELECT bytes,entries FROM usage", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
         assert!(bytes <= disk.budget && count > 0 && count < 100);
-        let pages: u64 = disk.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let pages: i64 = disk.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         assert!(pages * PAGE_SIZE <= 16 * 1024 * 1024);
         Ok(())
     }

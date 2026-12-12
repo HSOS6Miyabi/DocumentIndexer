@@ -918,12 +918,19 @@ pub(crate) async fn remote_thumbnail(
     let (remote, hash, key, cached) = tokio::task::spawn_blocking(move || -> Result<_> {
         let (remote, hash) = lookup.observed_version(&local_version)?;
         let identity = serde_json::to_vec(&(
-            &lookup.endpoint, &lookup.root_id, &remote.modified, remote.size, &hash,
+            &lookup.endpoint,
+            &lookup.root_id,
+            &remote.modified,
+            remote.size,
+            &hash,
         ))?;
         let key = crate::thumbnail_cache::Key::new(&local_path, &local_version, Some(&identity));
         let cached = worker.engine.with_file_read(|| {
             let checked = selected(&worker.engine, &lookup.root_id, &local_version.path)?;
-            ensure!(checked == local_path && version(&checked, &local_version.path)? == local_version, "文件版本已变化");
+            ensure!(
+                checked == local_path && version(&checked, &local_version.path)? == local_version,
+                "文件版本已变化"
+            );
             Ok(worker.thumbnails.cache.get(&checked, &local_version, key))
         })?;
         Ok((remote, hash, key, cached))
@@ -949,7 +956,9 @@ pub(crate) async fn remote_thumbnail(
         "image/jpeg" => "image/jpeg",
         _ => return None,
     };
-    let bytes = bounded(response, crate::thumbnail::MAX_THUMBNAIL).await.ok()?;
+    let bytes = bounded(response, crate::thumbnail::MAX_THUMBNAIL)
+        .await
+        .ok()?;
     if crate::vision::mime(&bytes) != Some(mime) {
         return None;
     }
@@ -959,12 +968,18 @@ pub(crate) async fn remote_thumbnail(
     tokio::task::spawn_blocking(move || -> Result<_> {
         worker.engine.with_file_read(|| {
             let checked = selected(&worker.engine, &root_id, &local.path)?;
-            ensure!(checked == path && version(&checked, &local.path)? == local, "文件版本已变化");
+            ensure!(
+                checked == path && version(&checked, &local.path)? == local,
+                "文件版本已变化"
+            );
             worker.thumbnails.cache.put(&checked, &local, key, &image);
             ensure!(version(&checked, &local.path)? == local, "文件版本已变化");
             Ok(image)
         })
-    }).await.ok()?.ok()
+    })
+    .await
+    .ok()?
+    .ok()
 }
 
 #[cfg(test)]
