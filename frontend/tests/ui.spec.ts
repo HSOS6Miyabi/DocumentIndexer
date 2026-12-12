@@ -920,6 +920,12 @@ test('document preview restarts paging when the indexed revision changes', async
   const preview = page.getByRole('complementary', { name: '来源预览' });
   const content = preview.locator('.document-content pre');
   await expect(content).toContainText('旧版正文');
+  // Strict Mode can repeat the initial effect in development.
+  expect(requests.length).toBeGreaterThanOrEqual(1);
+  expect(requests.length).toBeLessThanOrEqual(2);
+  for (const request of requests) expect(request).toEqual({ offset: 0, revision: null });
+  const initialRequestCount = requests.length;
+
   currentRevision = 'second-revision';
   await preview.getByRole('button', { name: '下一页', exact: true }).click();
   await expect(preview.getByRole('alert')).toContainText('文档正文已更新');
@@ -928,12 +934,73 @@ test('document preview restarts paging when the indexed revision changes', async
   await expect(content).toContainText('新版正文');
   await preview.getByRole('button', { name: '下一页', exact: true }).click();
   await expect(content).toHaveText('第二页');
-  expect(requests).toEqual([
-    { offset: 0, revision: null },
+  expect(requests.slice(initialRequestCount)).toEqual([
     { offset: 50000, revision: 'first-revision' },
     { offset: 0, revision: null },
     { offset: 50000, revision: 'second-revision' },
   ]);
+});
+
+test('switching between document previews starts at the first page of each document', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await setup(page);
+  const otherHit = {
+    ...hit,
+    chunk_id: 'chunk2',
+    document_id: 'doc2',
+    title: '其他文档.md',
+    path: '/documents/research/其他文档.md',
+  };
+  await page.route('**/api/search', (route) =>
+    route.fulfill({ json: { results: [hit, otherHit], mode: 'hybrid', took_ms: 8, warnings: [] } }),
+  );
+  const requests: { offset: number; revision: string | null }[] = [];
+  let currentRevision = 'first-revision';
+  await page.route('**/api/documents/doc1**', (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get('offset'));
+    const revision = query.get('revision');
+    requests.push({ offset, revision });
+    if (revision && revision !== currentRevision)
+      return route.fulfill({ status: 409, json: { error: '文档正文已更新，请从第一页重新读取' } });
+    const content = offset === 0
+      ? (currentRevision === 'first-revision' ? '旧版正文' : '新版正文') + '甲'.repeat(49996)
+      : '第二页';
+    return route.fulfill({ json: {
+      id: 'doc1', root_id: 'root1', title: hit.title, path: hit.path, extension: 'md',
+      modified_at: '2026-11-27T10:00:00Z', content, offset,
+      total_characters: 50003, next_offset: offset === 0 ? 50000 : null, revision: currentRevision,
+    } });
+  });
+  await page.route('**/api/documents/doc2**', (route) =>
+    route.fulfill({ json: {
+      id: 'doc2', root_id: 'root1', title: otherHit.title, path: otherHit.path, extension: 'md',
+      modified_at: '2026-11-27T10:00:00Z', content: '其他正文', offset: 0,
+      total_characters: 4, next_offset: null, revision: 'other-revision',
+    } }),
+  );
+  await navigate(page, '搜索文件');
+  await page.getByRole('textbox', { name: '搜索内容' }).fill('中文');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  const firstResult = page.getByRole('button', { name: /项目计划.md/ });
+  const otherResult = page.getByRole('button', { name: /其他文档.md/ });
+  await firstResult.click();
+  const preview = page.getByRole('complementary', { name: '来源预览' });
+  const content = preview.locator('.document-content pre');
+  await expect(content).toContainText('旧版正文');
+  await preview.getByRole('button', { name: '下一页', exact: true }).click();
+  await expect(content).toHaveText('第二页');
+  await otherResult.click();
+  await expect(content).toHaveText('其他正文');
+
+  currentRevision = 'second-revision';
+  const priorRequestCount = requests.length;
+  await firstResult.click();
+  await expect(content).toContainText('新版正文');
+  expect(requests.length).toBeGreaterThan(priorRequestCount);
+  for (const request of requests.slice(priorRequestCount))
+    expect(request).toEqual({ offset: 0, revision: null });
+  await expect(preview.getByRole('button', { name: '上一页', exact: true })).toBeDisabled();
 });
 
 test('search filters and results survive navigation to other workspace pages', async ({ page }) => {

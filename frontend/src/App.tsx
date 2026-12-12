@@ -635,7 +635,13 @@ export default function App() {
             if (file.document_id) setPreview({ type: 'document', document: { ...file, document_id: file.document_id } });
           } : undefined}
         />
-      ) : preview ? <SourcePreview target={preview} onClose={() => setPreview(null)} /> : null}
+      ) : preview ? (
+        <SourcePreview
+          key={preview.type === 'source' ? preview.hit.document_id : preview.document.document_id}
+          target={preview}
+          onClose={() => setPreview(null)}
+        />
+      ) : null}
       {authOpen && (
         <Modal
           title="连接认证"
