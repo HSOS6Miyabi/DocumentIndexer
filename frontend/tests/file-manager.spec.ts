@@ -1,5 +1,5 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { emptyConfig, type DirectoryEntry } from '../src/types';
 import { FILE_DRAG_TYPE } from '../src/fileTransfers';
@@ -22,6 +22,8 @@ async function setup(page: Page, thumbnails = false) {
     entries.set('云端.png', entry('云端.png'));
     entries.set('本地.png', entry('本地.png'));
     entries.set('原始图片.png', entry('原始图片.png'));
+    entries.set('损坏云端.png', entry('损坏云端.png'));
+    entries.set('本地.pdf', entry('本地.pdf'));
   }
   const operations: Record<string, unknown>[] = [];
   const uploads: { path: string; content: Buffer | null }[] = [];
@@ -37,13 +39,20 @@ async function setup(page: Page, thumbnails = false) {
     if (path === '/api/conversations' || path === '/api/jobs') return route.fulfill({ json: [] });
     if (path === '/api/recovery') return route.fulfill({ json: { entries: [], unreadable: 0 } });
     if (path === '/api/ocr/capabilities') return route.fulfill({ json: { image_ocr: false, pdf_ocr: false, languages: [], error: null } });
+    if (thumbnails && path.endsWith('/thumbnail-pdf')) {
+      const pdf = await readFile(join(process.cwd(), '..', 'backend', 'test-data', 'sample.pdf'));
+      return route.fulfill({ contentType: 'application/pdf', body: pdf });
+    }
     if (thumbnails && (path.endsWith('/thumbnail') || path.endsWith('/image'))) {
-      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=', 'base64');
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DA8J8BAAf/Af8Bf4mnAAAAAElFTkSuQmCC', 'base64');
       const name = url.searchParams.get('path');
       if (name === '云端.png' && path.endsWith('/thumbnail')) {
         return route.fulfill({ contentType: 'image/png', body: png, headers: { 'x-thumbnail-source': 'cloud' } });
       }
-      if (name === '本地.png' && url.searchParams.get('local_only') === 'true') {
+      if (name === '损坏云端.png' && !url.searchParams.has('local_only') && path.endsWith('/thumbnail')) {
+        return route.fulfill({ contentType: 'image/png', body: 'invalid image', headers: { 'x-thumbnail-source': 'cloud' } });
+      }
+      if ((name === '本地.png' || name === '损坏云端.png') && url.searchParams.get('local_only') === 'true') {
         return route.fulfill({ contentType: 'image/png', body: png, headers: { 'x-thumbnail-source': 'local' } });
       }
       if (name === '原始图片.png' && path.endsWith('/image')) {
@@ -661,7 +670,12 @@ test('cancelling the save dialog reports cancellation without creating a ticket'
 
 test('file thumbnails prefer the cloud and fall back to local rendering', async ({ page }) => {
   await setup(page, true);
-  await expect(row(page, '云端.png').locator('img[data-thumbnail-source="cloud"]')).toBeVisible();
-  await expect(row(page, '本地.png').locator('img[data-thumbnail-source="local"]')).toBeVisible();
-  await expect(row(page, '原始图片.png').locator('img[data-thumbnail-source="local"]')).toBeVisible();
+  for (const [name, source] of [
+    ['云端.png', 'cloud'], ['本地.png', 'local'], ['原始图片.png', 'local'],
+    ['损坏云端.png', 'local'], ['本地.pdf', 'local'],
+  ]) {
+    const item = row(page, name);
+    await item.scrollIntoViewIfNeeded();
+    await expect(item.locator('img[data-thumbnail-source="' + source + '"]')).toBeVisible({ timeout: 30000 });
+  }
 });

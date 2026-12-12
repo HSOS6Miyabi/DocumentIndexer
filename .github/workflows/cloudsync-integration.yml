@@ -8,6 +8,10 @@ on:
       - 'backend/src/app.rs'
       - 'backend/src/main.rs'
       - 'backend/src/retrieval.rs'
+      - 'backend/src/layout_preview.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'backend/Cargo.toml'
       - 'scripts/test_cloudsync_integration.py'
       - '.github/workflows/cloudsync-integration.yml'
   workflow_dispatch:
@@ -28,6 +32,9 @@ jobs:
   integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4

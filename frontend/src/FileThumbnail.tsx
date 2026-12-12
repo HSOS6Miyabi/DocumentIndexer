@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, authHeaders } from './api';
+import { authHeaders } from './api';
 import { FileBadge } from './ui';
 
 const images = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff'];
@@ -26,51 +26,75 @@ async function imageThumbnail(blob: Blob, signal: AbortSignal) {
 }
 
 async function pdfThumbnail(route: string, signal: AbortSignal) {
-  // Layout tickets refer to the local original PDF or a local Office conversion.
-  const ticket = await api<{ id: string }>(route.replace('/thumbnail', '/layout').replace(/^\/api/, ''), { method: 'POST' });
-  const url = '/api/layout/' + encodeURIComponent(ticket.id);
+  const response = await fetch(route.replace('/thumbnail', '/thumbnail-pdf'), {
+    headers: authHeaders(), signal,
+  });
+  if (!response.ok || signal.aborted || response.headers.get('content-type') !== 'application/pdf') return null;
+  const limit = 64 * 1024 * 1024;
+  const length = Number(response.headers.get('content-length') || 0);
+  if (length > limit) return null;
+  const bytes = await response.arrayBuffer();
+  if (bytes.byteLength > limit || signal.aborted) return null;
+  const { getDocument, GlobalWorkerOptions, version } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  if (signal.aborted) return null;
+  const base = '/pdfjs/' + version + '/';
+  GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.mjs';
+  const task = getDocument({
+    data: new Uint8Array(bytes), cMapUrl: base + 'cmaps/', cMapPacked: true,
+    standardFontDataUrl: base + 'standard_fonts/', wasmUrl: base + 'wasm/',
+    iccUrl: base + 'iccs/', enableXfa: false, maxImageSize: 16_000_000,
+    canvasMaxAreaInBytes: 16_000_000,
+  });
+  const abort = () => { void task.destroy().catch(() => {}); };
+  signal.addEventListener('abort', abort, { once: true });
   try {
+    task.onPassword = abort;
+    const pdf = await task.promise;
     if (signal.aborted) return null;
-    const { getDocument, GlobalWorkerOptions, version } = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    if (signal.aborted) return null;
-    const base = '/pdfjs/' + version + '/';
-    GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.mjs';
-    const task = getDocument({
-      url, httpHeaders: authHeaders(), disableStream: true, disableAutoFetch: true,
-      rangeChunkSize: 256 * 1024, cMapUrl: base + 'cmaps/', cMapPacked: true,
-      standardFontDataUrl: base + 'standard_fonts/', wasmUrl: base + 'wasm/',
-      iccUrl: base + 'iccs/', enableXfa: false, maxImageSize: 16_000_000,
-      canvasMaxAreaInBytes: 16_000_000,
-    });
-    const abort = () => { void task.destroy().catch(() => {}); };
-    signal.addEventListener('abort', abort, { once: true });
+    const page = await pdf.getPage(1);
+    const original = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: Math.min(1, 256 / Math.max(original.width, original.height)) });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.ceil(viewport.width));
+    canvas.height = Math.max(1, Math.ceil(viewport.height));
+    const render = page.render({ canvas, viewport, background: 'white' });
+    const cancel = () => render.cancel();
+    signal.addEventListener('abort', cancel, { once: true });
     try {
-      // Do not prompt for passwords while browsing a directory.
-      task.onPassword = abort;
-      const pdf = await task.promise;
-      if (signal.aborted) return null;
-      const page = await pdf.getPage(1);
-      const original = page.getViewport({ scale: 1 });
-      const viewport = page.getViewport({ scale: Math.min(1, 256 / Math.max(original.width, original.height)) });
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.ceil(viewport.width));
-      canvas.height = Math.max(1, Math.ceil(viewport.height));
-      const render = page.render({ canvas, viewport, background: 'white' });
-      const cancel = () => render.cancel();
-      signal.addEventListener('abort', cancel, { once: true });
-      try {
-        await render.promise;
-        return signal.aborted ? null : await canvasBlob(canvas);
-      } finally {
-        signal.removeEventListener('abort', cancel);
-      }
+      await render.promise;
+      return signal.aborted ? null : await canvasBlob(canvas);
     } finally {
-      signal.removeEventListener('abort', abort);
-      await task.destroy().catch(() => {});
+      signal.removeEventListener('abort', cancel);
     }
   } finally {
-    void fetch(url, { method: 'DELETE', headers: authHeaders(), keepalive: true }).catch(() => {});
+    signal.removeEventListener('abort', abort);
+    await task.destroy().catch(() => {});
   }
+}
+
+// Keep background thumbnail work bounded, even for large directory listings.
+const thumbnailQueue: (() => void)[] = [];
+let activeThumbnails = 0;
+function runThumbnails() {
+  while (activeThumbnails < 3 && thumbnailQueue.length) {
+    thumbnailQueue.shift()?.();
+  }
+}
+function enqueueThumbnail(load: () => Promise<void>, signal: AbortSignal) {
+  const start = () => {
+    if (signal.aborted) return;
+    activeThumbnails++;
+    void load().catch(() => {}).finally(() => {
+      activeThumbnails--;
+      runThumbnails();
+    });
+  };
+  thumbnailQueue.push(start);
+  runThumbnails();
+  signal.addEventListener('abort', () => {
+    const index = thumbnailQueue.indexOf(start);
+    if (index >= 0) thumbnailQueue.splice(index, 1);
+  }, { once: true });
 }
 
 export default function FileThumbnail({ extension, rootId, path, documentId, revision }: {
@@ -133,7 +157,7 @@ export default function FileThumbnail({ extension, rootId, path, documentId, rev
       url = URL.createObjectURL(image.blob);
       setLoaded({ key, url, source: image.source });
     }
-    void load().catch(() => {});
+    enqueueThumbnail(load, signal);
     return () => {
       controller.abort();
       if (url) URL.revokeObjectURL(url);

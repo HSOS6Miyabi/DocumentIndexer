@@ -28,9 +28,18 @@ const EDGE: u32 = 256;
 const CACHE_ENTRIES: usize = 128;
 type Image = (Vec<u8>, &'static str);
 
-#[derive(Default)]
 pub(crate) struct ThumbnailStore {
     cache: Mutex<VecDeque<(PathBuf, Version, Image)>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for ThumbnailStore {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::new(VecDeque::new()),
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -265,6 +274,10 @@ fn render(state: &AppState, path: &FsPath) -> Result<Image> {
             if let Ok(image) = embedded_thumbnail(&bytes) {
                 return Ok(image);
             }
+            ensure!(
+                crate::ocr::executable("DOCUMENT_INDEXER_PDFTOPPM", "pdftoppm").is_some(),
+                "Office 缩略图需要 Poppler"
+            );
             let renderer = std::env::var_os("DOCUMENT_INDEXER_OFFICE_RENDERER")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute() && p.is_file())
@@ -326,7 +339,8 @@ async fn response(
         return Ok(image_response(image, "cloud"));
     }
     let permit = state
-        .office_preview_slots
+        .thumbnails
+        .slots
         .clone()
         .acquire_owned()
         .await
@@ -382,6 +396,73 @@ pub(crate) async fn indexed(
     response(state, root_id, relative, path, request.local_only).await
 }
 
+async fn pdf_source(
+    state: Arc<AppState>,
+    root_id: Option<String>,
+    id_or_path: String,
+) -> ApiResult<Response> {
+    let permit = state
+        .thumbnails
+        .slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| missing())?;
+    let bytes = blocking(move || {
+        let _permit = permit;
+        let (extension, bytes) = state.engine.with_file_read(|| {
+            let path = match root_id {
+                Some(id) => selected(&state.engine, &id, &id_or_path)?,
+                None => indexed_path(&state.engine, &id_or_path)?,
+            };
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            Ok((extension, read_preview_file(&path, MAX_SOURCE)?))
+        })?;
+        let pdf = if extension == "pdf" {
+            bytes
+        } else {
+            let renderer = std::env::var_os("DOCUMENT_INDEXER_OFFICE_RENDERER")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && path.is_file())
+                .context("Office 缩略图需要 LibreOffice")?;
+            crate::layout_preview::convert(
+                &renderer,
+                state.engine.data_directory(),
+                &extension,
+                &bytes,
+                &state.shutdown,
+            )?
+        };
+        ensure!(
+            pdf.len() as u64 <= MAX_SOURCE && crate::layout_preview::is_pdf(&pdf),
+            "无效的缩略图 PDF 或文件超过大小限制"
+        );
+        Ok(pdf)
+    })
+    .await
+    .map_err(|_| missing())?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], Body::from(bytes)).into_response())
+}
+
+pub(crate) async fn original_pdf(
+    State(state): State<Arc<AppState>>,
+    Path(root_id): Path<String>,
+    Query(request): Query<Original>,
+) -> ApiResult<Response> {
+    pdf_source(state, Some(root_id), request.path).await
+}
+
+pub(crate) async fn indexed_pdf(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    pdf_source(state, None, id).await
+}
+
 pub(crate) async fn export(
     State(state): State<Arc<AppState>>,
     Query(request): Query<ExportFile>,
@@ -389,7 +470,8 @@ pub(crate) async fn export(
     let root_id = cloud::export_root(&state, &request.workspace)?;
     let expected = request.version();
     let permit = state
-        .office_preview_slots
+        .thumbnails
+        .slots
         .clone()
         .acquire_owned()
         .await

@@ -345,6 +345,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/cloud-export/thumbnail", get(crate::thumbnail::export))
         .route("/api/roots/{id}/thumbnail", get(crate::thumbnail::original))
         .route(
+            "/api/roots/{id}/thumbnail-pdf",
+            get(crate::thumbnail::original_pdf),
+        )
+        .route(
+            "/api/documents/{id}/thumbnail-pdf",
+            get(crate::thumbnail::indexed_pdf),
+        )
+        .route(
             "/api/documents/{id}/thumbnail",
             get(crate::thumbnail::indexed),
         )

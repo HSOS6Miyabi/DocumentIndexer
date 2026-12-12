@@ -249,7 +249,7 @@ fn filter(extension: &str) -> Option<&'static str> {
     }
 }
 
-fn is_pdf(bytes: &[u8]) -> bool {
+pub(crate) fn is_pdf(bytes: &[u8]) -> bool {
     bytes
         .get(..bytes.len().min(1024))
         .is_some_and(|prefix| prefix.windows(5).any(|window| window == b"%PDF-"))
