@@ -175,7 +175,11 @@ fn register_root(state: &AppState, directory: &Path) -> Result<SourceRoot> {
         .into_iter()
         .find(|root| Path::new(&root.path) == directory)
     {
-        root
+        state.engine.set_root_watch(&root.id, true)?;
+        SourceRoot {
+            watch: true,
+            ..root
+        }
     } else {
         state.engine.add_root(path, None, true)?
     };

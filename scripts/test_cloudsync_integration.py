@@ -70,9 +70,14 @@ def png(rgb, width=512, height=128, pixels=None):
             + chunk(b"IEND", b""))
 
 
-def terminate(process):
+def terminate(process, tree=True):
     if process.poll() is None:
-        process.terminate()
+        if os.name == "nt" and tree:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=20, check=False)
+        if process.poll() is None:
+            process.terminate()
         try:
             process.wait(timeout=20)
         except subprocess.TimeoutExpired:
@@ -82,7 +87,7 @@ def terminate(process):
 
 def run(document_indexer, cloudsync, managed=False, pipe_only=False):
     with tempfile.TemporaryDirectory(prefix="cloudsync-document-indexer-") as temporary:
-        directory = Path(temporary)
+        directory = Path(temporary).resolve()
         server_root = directory / "server-files"
         local_root = directory / "desktop-files"
         server_root.mkdir()
@@ -194,7 +199,7 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                 assert hits[0]["document_id"].startswith("cloud-"), hits
                 document = json_request(desktop_url, "/api/documents/" + hits[0]["document_id"], DESKTOP_TOKEN)
                 assert "cloudindexneedle" in document["content"], document
-                assert document["path"] == str(local_root / "report.txt"), document
+                assert Path(document["path"]).resolve() == (local_root / "report.txt").resolve(), document
 
                 thumbnail = f"/api/roots/{root_id}/thumbnail?" + urllib.parse.urlencode({"path": "image.png"})
 
@@ -233,7 +238,8 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                       == (local_root / "image.png").read_bytes())
                 updated_thumbnail = until("updated cloud thumbnail", cloud_thumbnail)
                 assert updated_thumbnail == local_thumbnail
-                terminate(indexer)
+                # Closing the parent alone must also stop its managed server.
+                terminate(indexer, tree=False)
                 if managed:
                     def server_stopped():
                         with socket.socket() as client:

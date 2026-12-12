@@ -32,18 +32,35 @@ concurrency:
 
 jobs:
   integration:
-    runs-on: ubuntu-24.04
+    name: Integration / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            exe: ''
+          - os: macos-latest
+            exe: ''
+          - os: windows-latest
+            exe: '.exe'
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+      PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: HSOS6Miyabi/CloudSync
-          ref: ${{ inputs.cloudsync_ref || 'ae37a0820b813acbd5e597c7069b26f7af217d1b' }}
+          ref: ${{ inputs.cloudsync_ref || '658abf476865dea49797b4c2a6868248a1287538' }}
           path: cloudsync-source
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -62,6 +79,6 @@ jobs:
       - run: cargo build --locked
       - run: cargo build --locked
         working-directory: cloudsync-source
-      - run: python3 scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer --cloudsync cloudsync-source/target/debug/cloudsync
-      - run: python3 scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer --cloudsync cloudsync-source/target/debug/cloudsync --managed
-      - run: python3 scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer --cloudsync cloudsync-source/target/debug/cloudsync --managed --pipe-only
+      - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }}
+      - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }} --managed
+      - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }} --managed --pipe-only
