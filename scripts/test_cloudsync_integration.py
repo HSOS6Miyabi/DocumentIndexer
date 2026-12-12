@@ -85,6 +85,47 @@ def terminate(process, tree=True):
             process.wait()
 
 
+@contextlib.contextmanager
+def managed_server_exit(parent, executable):
+    """Wait for the actual child process on Windows, including handle release."""
+    if os.name != "nt":
+        yield
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    query = (
+        f"Get-CimInstance Win32_Process -Filter 'ParentProcessId = {parent.pid}' | "
+        f"Where-Object {{ $_.Name -eq '{executable.name.replace(chr(39), chr(39) * 2)}' }} | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    children = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query],
+        text=True, timeout=20,
+    ).split()
+    assert len(children) == 1, children
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x00100000, False, int(children[0]))
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+        result = kernel.WaitForSingleObject(handle, 20000)
+        if result == 0xFFFFFFFF:
+            raise ctypes.WinError(ctypes.get_last_error())
+        assert result == 0, f"Managed CloudSync server did not exit: {result}"
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def run(document_indexer, cloudsync, managed=False, pipe_only=False):
     with tempfile.TemporaryDirectory(prefix="cloudsync-document-indexer-") as temporary:
         directory = Path(temporary).resolve()
@@ -239,7 +280,11 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                 updated_thumbnail = until("updated cloud thumbnail", cloud_thumbnail)
                 assert updated_thumbnail == local_thumbnail
                 # Closing the parent alone must also stop its managed server.
-                terminate(indexer, tree=False)
+                if managed:
+                    with managed_server_exit(indexer, cloudsync):
+                        terminate(indexer, tree=False)
+                else:
+                    terminate(indexer, tree=False)
                 if managed:
                     def server_stopped():
                         with socket.socket() as client:
