@@ -55,7 +55,10 @@ fn image_response(image: Image, source: &'static str) -> Response {
         [
             (header::CONTENT_TYPE, image.1),
             (header::CACHE_CONTROL, "private, no-store"),
-            (header::HeaderName::from_static("x-thumbnail-source"), source),
+            (
+                header::HeaderName::from_static("x-thumbnail-source"),
+                source,
+            ),
         ],
         Body::from(image.0),
     )
