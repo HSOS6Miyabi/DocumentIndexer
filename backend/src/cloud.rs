@@ -902,18 +902,45 @@ pub(crate) async fn read_document(
 pub(crate) async fn remote_thumbnail(
     state: &Arc<AppState>,
     root_id: &str,
+    path: &Path,
     local: &Version,
-) -> Option<(Vec<u8>, &'static str)> {
+) -> Option<crate::thumbnail_cache::Image> {
     let desktop = state.cloud.desktop.get()?.clone();
     if desktop.root_id != root_id {
         return None;
     }
     let local = local.clone();
+    let path = path.to_owned();
     let lookup = desktop.clone();
-    let (remote, hash) = tokio::task::spawn_blocking(move || lookup.observed_version(&local))
-        .await
-        .ok()?
-        .ok()?;
+    let worker = state.clone();
+    let local_version = local.clone();
+    let local_path = path.clone();
+    let (remote, hash, key, cached) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (remote, hash) = lookup.observed_version(&local_version)?;
+        let identity = serde_json::to_vec(&(
+            &lookup.endpoint,
+            &lookup.root_id,
+            &remote.modified,
+            remote.size,
+            &hash,
+        ))?;
+        let key = crate::thumbnail_cache::Key::new(&local_path, &local_version, Some(&identity));
+        let cached = worker.engine.with_file_read(|| {
+            let checked = selected(&worker.engine, &lookup.root_id, &local_version.path)?;
+            ensure!(
+                checked == local_path && version(&checked, &local_version.path)? == local_version,
+                "文件版本已变化"
+            );
+            Ok(worker.thumbnails.cache.get(&checked, &local_version, key))
+        })?;
+        Ok((remote, hash, key, cached))
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if let Some(image) = cached {
+        return Some(image);
+    }
     let response = desktop
         .request(reqwest::Method::GET, "/v1/thumbnail")
         .query(&remote)
@@ -932,7 +959,27 @@ pub(crate) async fn remote_thumbnail(
     let bytes = bounded(response, crate::thumbnail::MAX_THUMBNAIL)
         .await
         .ok()?;
-    (crate::vision::mime(&bytes) == Some(mime)).then_some((bytes, mime))
+    if crate::vision::mime(&bytes) != Some(mime) {
+        return None;
+    }
+    let image = (axum::body::Bytes::from(bytes), mime);
+    let worker = state.clone();
+    let root_id = root_id.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        worker.engine.with_file_read(|| {
+            let checked = selected(&worker.engine, &root_id, &local.path)?;
+            ensure!(
+                checked == path && version(&checked, &local.path)? == local,
+                "文件版本已变化"
+            );
+            worker.thumbnails.cache.put(&checked, &local, key, &image);
+            ensure!(version(&checked, &local.path)? == local, "文件版本已变化");
+            Ok(image)
+        })
+    })
+    .await
+    .ok()?
+    .ok()
 }
 
 #[cfg(test)]

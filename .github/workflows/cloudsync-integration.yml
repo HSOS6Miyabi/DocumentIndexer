@@ -7,6 +7,9 @@ on:
       - 'backend/src/cloud_pipe.rs'
       - 'backend/src/cloud_shared_memory.rs'
       - 'backend/src/thumbnail.rs'
+      - 'backend/src/thumbnail_cache.rs'
+      - 'backend/src/thumbnail_attached.rs'
+      - 'backend/src/thumbnail_windows.rs'
       - 'backend/src/app.rs'
       - 'backend/src/main.rs'
       - 'backend/src/retrieval.rs'
@@ -83,3 +86,5 @@ jobs:
       - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }}
       - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }} --managed
       - run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }} --managed --pipe-only
+      - if: runner.os != 'macOS'
+        run: python scripts/test_cloudsync_integration.py --document-indexer target/debug/document-indexer${{ matrix.exe }} --cloudsync cloudsync-source/target/debug/cloudsync${{ matrix.exe }} --managed --attached

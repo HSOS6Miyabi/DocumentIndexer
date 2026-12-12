@@ -421,3 +421,25 @@ JPEG、GIF、WebP 等图片可通过 ImageMagick（可选设置
 `DOCUMENT_INDEXER_IMAGEMAGICK` 为 magick 的绝对路径）生成缩略图，
 桌面浏览器也可以使用内置图片解码器处理常见图片，并通过 PDF.js 生成本地 PDF 首页缩略图。本地及云端均无法生成
 缩略图时显示文件类型图标。缩略图最长边为 256 像素，内嵌 JPEG 保留原图。
+
+缩略图默认按需生成并持久化至应用数据目录的 `thumbnail-cache/v1.sqlite`。
+独立 SQLite 数据库采用 WAL、8 KiB 页面、内存映射读取及按访问时间淘汰，
+数据库页面容量默认 1024 MiB（通过 `DOCUMENT_INDEXER_THUMBNAIL_CACHE_MIB`
+设置为 16–8192，0 表示禁用磁盘数据库），另有最多 128 条、16 MiB 的内存 LRU。
+已验证的云端缩略图也保存在桌面缓存中，离线时可以直接使用与当前文件版本匹配的
+云端缓存。文件修改后自动重新生成；本地与云端缓存分别保存，保持云端优先策略。
+
+设置 `DOCUMENT_INDEXER_THUMBNAIL_STORAGE=xattr` 时，Linux 优先使用
+`user.documentindexer.thumbnail` 和 `user.documentindexer.cloud-thumbnail`
+扩展属性，Windows 优先使用对应的 NTFS 备用数据流。记录包含由文件修改时间、
+大小及格式版本派生的版本标识和数据校验值；云端记录还包含同步版本标识。
+同一文件系统内保持文件版本不变的重命名可复用记录。Linux 单个扩展属性最多 64 KiB
+（实际容量取决于文件系统）；过大、只读、有多个硬链接或属性写入失败时
+使用 SQLite。Windows 仅修改专用数据流，并保留主文件修改时间。
+扩展属性模式会改变文件系统元数据，且附着于文件的记录不计入 SQLite 容量；
+同步或复制工具可能丢弃扩展属性或备用数据流。设置
+`DOCUMENT_INDEXER_THUMBNAIL_STORAGE=memory` 可仅使用内存缓存。
+
+Windows 通过公开的 `IThumbnailCache` 接口读取系统已有的缩略图，
+不直接访问系统缩略图数据库，也不主动调用第三方缩略图提取程序。
+设置 `DOCUMENT_INDEXER_WINDOWS_THUMBNAILS=0` 可关闭系统缩略图复用。

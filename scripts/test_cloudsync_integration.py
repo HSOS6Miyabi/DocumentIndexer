@@ -126,7 +126,7 @@ def managed_server_exit(parent, executable):
         kernel.CloseHandle(handle)
 
 
-def run(document_indexer, cloudsync, managed=False, pipe_only=False):
+def run(document_indexer, cloudsync, managed=False, pipe_only=False, attached=False):
     with tempfile.TemporaryDirectory(prefix="cloudsync-document-indexer-") as temporary:
         directory = Path(temporary).resolve()
         server_root = directory / "server-files"
@@ -155,6 +155,18 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
         desktop_url = f"http://127.0.0.1:{desktop_port}"
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("DOCUMENT_INDEXER_", "CLOUDSYNC_"))}
+        env["DOCUMENT_INDEXER_WINDOWS_THUMBNAILS"] = "0"
+        if attached:
+            env["DOCUMENT_INDEXER_THUMBNAIL_STORAGE"] = "xattr"
+
+        def attached_image(path, cloud=False):
+            name = "documentindexer." + ("cloud-thumbnail" if cloud else "thumbnail")
+            if os.name == "nt":
+                record = Path(str(path) + ":" + name).read_bytes()
+            else:
+                record = os.getxattr(path, "user." + name)
+            assert record.startswith(b"DITHUMB1") and len(record) > 73
+            return record[73:]
         logs = []
 
         with contextlib.ExitStack() as stack:
@@ -186,7 +198,7 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                     assert status["mode"] == "server" and status["transport"] == "pipe", status
                     assert status["shared_memory"] == (not pipe_only), status
                 else:
-                    start("sync", cloudsync,
+                    sync_server = start("sync", cloudsync,
                           ["server", "--root", str(server_root), "--state", str(directory / "sync-state"),
                            "--listen", f"127.0.0.1:{sync_port}", "--interval", "1"],
                           {"CLOUDSYNC_TOKEN": SYNC_TOKEN, "CLOUDSYNC_DOCUMENT_INDEXER_URL": index_url,
@@ -223,13 +235,15 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                     else:
                         assert stats["shared_responses"] >= 2 and stats["shared_bytes"] >= 128 * 1024, stats
                     print("IPC response counts:", stats)
-                start("desktop", document_indexer,
-                      ["serve", "--listen", f"127.0.0.1:{desktop_port}", "--data-dir", str(desktop_data)],
-                      {"DOCUMENT_INDEXER_TOKEN": DESKTOP_TOKEN,
-                       "DOCUMENT_INDEXER_CLOUDSYNC_EXECUTABLE": str(cloudsync),
-                       "DOCUMENT_INDEXER_CLOUDSYNC_ROOT": str(local_root),
-                       "DOCUMENT_INDEXER_CLOUDSYNC_URL": sync_url,
-                       "CLOUDSYNC_TOKEN": SYNC_TOKEN})
+                desktop_args = ["serve", "--listen", f"127.0.0.1:{desktop_port}", "--data-dir", str(desktop_data)]
+                desktop_env = {
+                    "DOCUMENT_INDEXER_TOKEN": DESKTOP_TOKEN,
+                    "DOCUMENT_INDEXER_CLOUDSYNC_EXECUTABLE": str(cloudsync),
+                    "DOCUMENT_INDEXER_CLOUDSYNC_ROOT": str(local_root),
+                    "DOCUMENT_INDEXER_CLOUDSYNC_URL": sync_url,
+                    "CLOUDSYNC_TOKEN": SYNC_TOKEN,
+                }
+                desktop = start("desktop", document_indexer, desktop_args, desktop_env)
                 roots = until("desktop root", lambda: json_request(desktop_url, "/api/roots", DESKTOP_TOKEN))
                 root_id = roots[0]["id"]
                 until("download", lambda: (local_root / "report.txt").exists()
@@ -252,7 +266,14 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                     assert struct.unpack(">II", image[16:24]) == (256, 64)
                     return image
 
+                source_stat = (server_root / "image.png").stat()
+                local_stat = (local_root / "image.png").stat()
                 first_thumbnail = until("cloud thumbnail", cloud_thumbnail)
+                if attached:
+                    assert attached_image(server_root / "image.png") == first_thumbnail
+                    assert attached_image(local_root / "image.png", cloud=True) == first_thumbnail
+                    assert (server_root / "image.png").stat().st_mtime_ns == source_stat.st_mtime_ns
+                    assert (local_root / "image.png").stat().st_mtime_ns == local_stat.st_mtime_ns
                 def concurrent_query(i):
                     if i % 2:
                         return json_request(sync_url, "/v1/index/search", SYNC_TOKEN,
@@ -285,6 +306,7 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                         terminate(indexer, tree=False)
                 else:
                     terminate(indexer, tree=False)
+                    terminate(sync_server)
                 if managed:
                     def server_stopped():
                         with socket.socket() as client:
@@ -292,11 +314,25 @@ def run(document_indexer, cloudsync, managed=False, pipe_only=False):
                             return client.connect_ex(("127.0.0.1", sync_port)) != 0
                     until("managed server exit", server_stopped, timeout=20)
                 headers, image = request(desktop_url, thumbnail, DESKTOP_TOKEN)
-                assert headers.get("x-thumbnail-source") == "local", headers
+                assert headers.get("x-thumbnail-source") == "cloud", headers
                 assert struct.unpack(">II", image[16:24]) == (256, 64)
                 assert image == updated_thumbnail
+                headers, image = request(desktop_url, thumbnail + "&local_only=true", DESKTOP_TOKEN)
+                assert headers.get("x-thumbnail-source") == "local", headers
+                assert image == updated_thumbnail
+                # Restart the desktop with no reachable server. A cloud-sourced
+                # result now requires the validated persistent client cache.
+                terminate(desktop)
+                desktop = start("desktop-restart", document_indexer, desktop_args, desktop_env)
+                assert until("offline persistent cloud thumbnail", cloud_thumbnail) == updated_thumbnail
+                headers, image = request(desktop_url, thumbnail + "&local_only=true", DESKTOP_TOKEN)
+                assert headers.get("x-thumbnail-source") == "local", headers
+                assert image == updated_thumbnail
+                if attached:
+                    assert attached_image(local_root / "image.png", cloud=True) == updated_thumbnail
+                    assert attached_image(local_root / "image.png") == updated_thumbnail
                 mode = ("pipes only" if pipe_only else "shared memory and pipes") if managed else "independent services"
-                print("CloudSync integration passed:", mode)
+                print("CloudSync integration passed:", mode, "attached cache" if attached else "SQLite cache")
             except BaseException:
                 for log in logs:
                     print(f"\n--- {log.name} ---\n{log.read_text(errors='replace')[-12000:]}")
@@ -309,7 +345,8 @@ if __name__ == "__main__":
     parser.add_argument("--cloudsync", type=Path, required=True)
     parser.add_argument("--managed", action="store_true")
     parser.add_argument("--pipe-only", action="store_true")
+    parser.add_argument("--attached", action="store_true")
     args = parser.parse_args()
     if args.pipe_only and not args.managed:
         parser.error("--pipe-only requires --managed")
-    run(args.document_indexer.resolve(), args.cloudsync.resolve(), args.managed, args.pipe_only)
+    run(args.document_indexer.resolve(), args.cloudsync.resolve(), args.managed, args.pipe_only, args.attached)
