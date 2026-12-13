@@ -43,7 +43,12 @@ pub(crate) struct Key {
 }
 
 impl Key {
-    pub(crate) fn new(path: &Path, version: &Version, remote: Option<&[u8]>) -> Self {
+    pub(crate) fn new(
+        path: &Path,
+        version: &Version,
+        file_identity: &str,
+        remote: Option<&[u8]>,
+    ) -> Self {
         let origin = if remote.is_some() {
             Origin::Cloud
         } else {
@@ -55,6 +60,8 @@ impl Key {
         id.update(path.as_os_str().as_encoded_bytes());
         let mut stamp = blake3::Hasher::new();
         stamp.update(b"document-indexer-thumbnail-v1-256");
+        stamp.update(file_identity.as_bytes());
+        stamp.update(&[0]);
         stamp.update(origin.name().as_bytes());
         stamp.update(&[0]);
         stamp.update(version.modified.as_bytes());
@@ -162,10 +169,50 @@ fn now() -> i64 {
 struct Disk {
     db: Connection,
     budget: i64,
+    _lock: fs::File,
 }
 
 impl Disk {
     fn open(path: &Path, limit: i64) -> Result<Self> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        match Self::open_db(path, limit, lock.try_clone()?) {
+            Ok(disk) => Ok(disk),
+            Err(error) => {
+                let corrupt = error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code)
+                    .is_some_and(|code| {
+                        matches!(
+                            code,
+                            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                        )
+                    });
+                if !corrupt {
+                    return Err(error);
+                }
+                // Derived records can be rebuilt. Never remove files on a busy,
+                // read-only, permission or general I/O error.
+                for suffix in ["-wal", "-shm", "-journal", ""] {
+                    let mut name = path.as_os_str().to_os_string();
+                    name.push(suffix);
+                    match fs::remove_file(&name) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Self::open_db(path, limit, lock)
+            }
+        }
+    }
+
+    fn open_db(path: &Path, limit: i64, lock: fs::File) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_millis(200))?;
         db.pragma_update(None, "page_size", PAGE_SIZE)?;
@@ -198,6 +245,7 @@ impl Disk {
         let disk = Self {
             db,
             budget: limit * 3 / 4,
+            _lock: lock,
         };
         let pages: i64 = disk.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         let page_size: i64 = disk.db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
@@ -403,8 +451,9 @@ mod tests {
         let path = directory.path().join("file.png");
         fs::write(&path, b"source")?;
         let version = crate::cloud::version(&path, "file.png")?;
-        let local = Key::new(&path, &version, None);
-        let cloud = Key::new(&path, &version, Some(b"remote version"));
+        let identity = crate::file_metadata::source_identity(&path)?;
+        let local = Key::new(&path, &version, &identity, None);
+        let cloud = Key::new(&path, &version, &identity, Some(b"remote version"));
         {
             let cache = Cache::with_options(directory.path(), false, 16);
             cache.put(&path, &version, local, &image(7, 1024));
@@ -425,7 +474,7 @@ mod tests {
         };
         assert!(
             cache
-                .get(&path, &newer, Key::new(&path, &newer, None))
+                .get(&path, &newer, Key::new(&path, &newer, &identity, None))
                 .is_none()
         );
         assert!(
@@ -433,7 +482,7 @@ mod tests {
                 .get(
                     &path,
                     &version,
-                    Key::new(&path, &version, Some(b"new remote"))
+                    Key::new(&path, &version, &identity, Some(b"new remote"))
                 )
                 .is_none()
         );
@@ -451,7 +500,8 @@ mod tests {
         let moved = directory.path().join("b.png");
         fs::write(&path, b"source")?;
         let version = crate::cloud::version(&path, "a.png")?;
-        let key = Key::new(&path, &version, None);
+        let identity = crate::file_metadata::source_identity(&path)?;
+        let key = Key::new(&path, &version, &identity, None);
         let value = image(3, 512);
         Cache::with_options(directory.path(), true, 0).put(&path, &version, key, &value);
         fs::rename(&path, &moved)?;
@@ -460,7 +510,7 @@ mod tests {
         let cache = Cache::with_options(directory.path(), true, 0);
         assert_eq!(
             cache
-                .get(&moved, &next, Key::new(&moved, &next, None))
+                .get(&moved, &next, Key::new(&moved, &next, &identity, None))
                 .context("attached cache")?,
             value
         );
@@ -468,7 +518,7 @@ mod tests {
         let next = crate::cloud::version(&moved, "b.png")?;
         assert!(
             cache
-                .get(&moved, &next, Key::new(&moved, &next, None))
+                .get(&moved, &next, Key::new(&moved, &next, &identity, None))
                 .is_none()
         );
         Ok(())
@@ -481,7 +531,8 @@ mod tests {
         let path = directory.path().join("large.png");
         fs::write(&path, b"source")?;
         let version = crate::cloud::version(&path, "large.png")?;
-        let key = Key::new(&path, &version, None);
+        let identity = crate::file_metadata::source_identity(&path)?;
+        let key = Key::new(&path, &version, &identity, None);
         let value = image(9, 128 * 1024);
         Cache::with_options(directory.path(), true, 16).put(&path, &version, key, &value);
         let cache = Cache::with_options(directory.path(), true, 16);
@@ -499,7 +550,8 @@ mod tests {
         let path = directory.path().join("medium.png");
         fs::write(&path, b"source")?;
         let version = crate::cloud::version(&path, "medium.png")?;
-        let key = Key::new(&path, &version, None);
+        let identity = crate::file_metadata::source_identity(&path)?;
+        let key = Key::new(&path, &version, &identity, None);
         let value = image(6, 16 * 1024);
         Cache::with_options(directory.path(), true, 16).put(&path, &version, key, &value);
         let attached = crate::thumbnail_attached::read(&path, &version, Origin::Local)
@@ -521,6 +573,61 @@ mod tests {
     }
 
     #[test]
+    fn replacement_with_identical_metadata_misses_old_cache() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("source.png");
+        let old = directory.path().join("original.png");
+        fs::write(&path, b"old")?;
+        let modified = fs::metadata(&path)?.modified()?;
+        let version = crate::cloud::version(&path, "source.png")?;
+        let identity = crate::file_metadata::source_identity(&path)?;
+        let key = Key::new(&path, &version, &identity, None);
+        Cache::with_options(directory.path(), false, 16).put(
+            &path,
+            &version,
+            key,
+            &image(1, 512),
+        );
+        fs::rename(&path, &old)?;
+        fs::write(&path, b"new")?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_times(fs::FileTimes::new().set_modified(modified))?;
+        assert_eq!(crate::cloud::version(&path, "source.png")?, version);
+        let replacement = crate::file_metadata::source_identity(&path)?;
+        assert_ne!(identity, replacement);
+        let cache = Cache::with_options(directory.path(), false, 16);
+        assert!(
+            cache
+                .get(&path, &version, Key::new(&path, &version, &replacement, None))
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_cache_is_recreated_without_touching_index() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cache_dir = directory.path().join("thumbnail-cache");
+        fs::create_dir(&cache_dir)?;
+        fs::write(cache_dir.join("v1.sqlite"), b"not a SQLite database")?;
+        let main_index = directory.path().join("document-indexer.sqlite");
+        fs::write(&main_index, b"main index")?;
+        let path = directory.path().join("source.png");
+        fs::write(&path, b"source")?;
+        let version = crate::cloud::version(&path, "source.png")?;
+        let identity = crate::file_metadata::source_identity(&path)?;
+        let key = Key::new(&path, &version, &identity, None);
+        let value = image(4, 1024);
+        Cache::with_options(directory.path(), false, 16).put(&path, &version, key, &value);
+        let cache = Cache::with_options(directory.path(), false, 16);
+        assert_eq!(cache.get(&path, &version, key).context("recovered cache")?, value);
+        assert_eq!(fs::read(main_index)?, b"main index");
+        Ok(())
+    }
+
+    #[test]
     fn persistent_budget_and_memory_bound() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let cache = Cache::with_options(directory.path(), false, 16);
@@ -532,7 +639,7 @@ mod tests {
         let value = image(5, 256 * 1024);
         for index in 0..100 {
             let path = directory.path().join(format!("{index}.png"));
-            cache.put(&path, &version, Key::new(&path, &version, None), &value);
+            cache.put(&path, &version, Key::new(&path, &version, "test-file", None), &value);
         }
         let memory = cache.memory.lock().unwrap();
         assert!(memory.bytes <= MEMORY_BYTES);

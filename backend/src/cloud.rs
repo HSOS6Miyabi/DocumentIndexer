@@ -68,6 +68,8 @@ struct SyncEntry {
     hash: String,
     size: u64,
     modified: u64,
+    #[serde(default)]
+    file_key: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -499,24 +501,25 @@ impl Desktop {
             .bearer_auth(&self.token)
     }
 
-    fn observed_version(&self, local: &Version) -> Result<(Version, String)> {
+    fn observed_version(&self, local: &Version, identity: &str) -> Result<(Version, String)> {
         let db = Connection::open_with_flags(
             self.state.join("index.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         db.busy_timeout(Duration::from_millis(200))?;
+        let snapshot = db.unchecked_transaction()?;
         let endpoint: String =
-            db.query_row("SELECT value FROM meta WHERE key='endpoint'", [], |row| {
+            snapshot.query_row("SELECT value FROM meta WHERE key='endpoint'", [], |row| {
                 row.get(0)
             })?;
-        let root: String = db.query_row("SELECT value FROM meta WHERE key='root'", [], |row| {
+        let root: String = snapshot.query_row("SELECT value FROM meta WHERE key='root'", [], |row| {
             row.get(0)
         })?;
         ensure!(
             endpoint == self.endpoint && Path::new(&root) == self.root,
             "同步状态与当前工作区不匹配"
         );
-        let (observed, remote): (String, String) = db.query_row(
+        let (observed, remote): (String, String) = snapshot.query_row(
             "SELECT l.entry,r.entry FROM client_entries l JOIN client_entries r
              ON r.path=l.path AND r.scope=1 WHERE l.scope=2 AND l.path=?1",
             params![local.path],
@@ -527,6 +530,8 @@ impl Desktop {
         ensure!(
             observed.kind == "file"
                 && remote.kind == "file"
+                && observed.file_key == identity
+                && !identity.is_empty()
                 && observed.size == local.size
                 && observed.modified.to_string() == local.modified
                 && remote.size == local.size
@@ -778,7 +783,8 @@ pub(crate) async fn augment_keyword(
             let result = (|| -> Result<SearchHit> {
                 let path = selected(&engine, &desktop.root_id, &hit.version.path)?;
                 let local = version(&path, &hit.version.path)?;
-                let (_, hash) = desktop.observed_version(&local)?;
+                let identity = crate::file_metadata::source_identity(&path)?;
+                let (_, hash) = desktop.observed_version(&local, &identity)?;
                 ensure!(
                     hash == hit.hash && local.size == hit.version.size,
                     "文件版本已变化"
@@ -874,7 +880,8 @@ pub(crate) async fn read_document(
     let path = blocking(move || {
         let path = local_document_path(&engine, &owned_id)?.context("文件不存在")?;
         let local = version(&path, &reference.version.path)?;
-        let (_, hash) = desktop_clone.observed_version(&local)?;
+        let identity = crate::file_metadata::source_identity(&path)?;
+        let (_, hash) = desktop_clone.observed_version(&local, &identity)?;
         ensure!(hash == reference.hash, "文件版本已变化");
         Ok(path)
     })
@@ -915,8 +922,9 @@ pub(crate) async fn remote_thumbnail(
     let worker = state.clone();
     let local_version = local.clone();
     let local_path = path.clone();
-    let (remote, hash, key, cached) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let (remote, hash) = lookup.observed_version(&local_version)?;
+    let (remote, hash, key, file_identity, cached) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let file_identity = crate::file_metadata::source_identity(&local_path)?;
+        let (remote, hash) = lookup.observed_version(&local_version, &file_identity)?;
         let identity = serde_json::to_vec(&(
             &lookup.endpoint,
             &lookup.root_id,
@@ -924,16 +932,23 @@ pub(crate) async fn remote_thumbnail(
             remote.size,
             &hash,
         ))?;
-        let key = crate::thumbnail_cache::Key::new(&local_path, &local_version, Some(&identity));
+        let key = crate::thumbnail_cache::Key::new(
+            &local_path,
+            &local_version,
+            &file_identity,
+            Some(&identity),
+        );
         let cached = worker.engine.with_file_read(|| {
             let checked = selected(&worker.engine, &lookup.root_id, &local_version.path)?;
             ensure!(
-                checked == local_path && version(&checked, &local_version.path)? == local_version,
+                checked == local_path
+                    && version(&checked, &local_version.path)? == local_version
+                    && crate::file_metadata::source_identity(&checked)? == file_identity,
                 "文件版本已变化"
             );
             Ok(worker.thumbnails.cache.get(&checked, &local_version, key))
         })?;
-        Ok((remote, hash, key, cached))
+        Ok((remote, hash, key, file_identity, cached))
     })
     .await
     .ok()?
@@ -969,11 +984,17 @@ pub(crate) async fn remote_thumbnail(
         worker.engine.with_file_read(|| {
             let checked = selected(&worker.engine, &root_id, &local.path)?;
             ensure!(
-                checked == path && version(&checked, &local.path)? == local,
+                checked == path
+                    && version(&checked, &local.path)? == local
+                    && crate::file_metadata::source_identity(&checked)? == file_identity,
                 "文件版本已变化"
             );
             worker.thumbnails.cache.put(&checked, &local, key, &image);
-            ensure!(version(&checked, &local.path)? == local, "文件版本已变化");
+            ensure!(
+                version(&checked, &local.path)? == local
+                    && crate::file_metadata::source_identity(&checked)? == file_identity,
+                "文件版本已变化"
+            );
             Ok(image)
         })
     })
@@ -1002,7 +1023,7 @@ mod tests {
                 "INSERT INTO client_entries VALUES(?1,'a.png',?2)",
                 params![
                     scope,
-                    json!({"kind":"file","hash":"same","size":12,"modified":modified}).to_string()
+                    json!({"kind":"file","hash":"same","size":12,"modified":modified,"file_key":"test-file"}).to_string()
                 ],
             )?;
         }
@@ -1020,9 +1041,11 @@ mod tests {
             modified: "20".into(),
             size: 12,
         };
-        assert_eq!(desktop.observed_version(&local)?.0.modified, "10");
+        assert_eq!(desktop.observed_version(&local, "test-file")?.0.modified, "10");
+        assert!(desktop.observed_version(&local, "replacement").is_err());
+        assert!(desktop.observed_version(&local, "").is_err());
         local.modified = "21".into();
-        assert!(desktop.observed_version(&local).is_err());
+        assert!(desktop.observed_version(&local, "test-file").is_err());
         Ok(())
     }
 }

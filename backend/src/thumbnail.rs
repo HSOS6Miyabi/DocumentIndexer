@@ -316,10 +316,12 @@ fn local(state: &AppState, path: &FsPath, expected: &Version) -> Result<CachedIm
         cloud::version(path, &expected.path)? == *expected,
         "文件版本已变化"
     );
-    let key = Key::new(path, expected, None);
+    let identity = crate::file_metadata::source_identity(path)?;
+    let key = Key::new(path, expected, &identity, None);
     if let Some(image) = state.thumbnails.cache.get(path, expected, key) {
         ensure!(
-            cloud::version(path, &expected.path)? == *expected,
+            cloud::version(path, &expected.path)? == *expected
+                && crate::file_metadata::source_identity(path)? == identity,
             "文件版本已变化"
         );
         return Ok(image);
@@ -327,12 +329,15 @@ fn local(state: &AppState, path: &FsPath, expected: &Version) -> Result<CachedIm
     let (bytes, mime) = render(state, path)?;
     let image = (axum::body::Bytes::from(bytes), mime);
     ensure!(
-        image.0.len() <= MAX_THUMBNAIL && cloud::version(path, &expected.path)? == *expected,
+        image.0.len() <= MAX_THUMBNAIL
+            && cloud::version(path, &expected.path)? == *expected
+            && crate::file_metadata::source_identity(path)? == identity,
         "文件版本已变化或缩略图超过大小限制"
     );
     state.thumbnails.cache.put(path, expected, key, &image);
     ensure!(
-        cloud::version(path, &expected.path)? == *expected,
+        cloud::version(path, &expected.path)? == *expected
+            && crate::file_metadata::source_identity(path)? == identity,
         "文件版本已变化"
     );
     Ok(image)
