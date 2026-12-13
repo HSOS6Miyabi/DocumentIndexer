@@ -59,7 +59,7 @@ impl Key {
         id.update(&[0]);
         id.update(path.as_os_str().as_encoded_bytes());
         let mut stamp = blake3::Hasher::new();
-        stamp.update(b"document-indexer-thumbnail-v1-256");
+        stamp.update(b"document-indexer-thumbnail-v2-256");
         stamp.update(file_identity.as_bytes());
         stamp.update(&[0]);
         stamp.update(origin.name().as_bytes());

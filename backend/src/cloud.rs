@@ -986,9 +986,12 @@ pub(crate) async fn remote_thumbnail(
         return None;
     }
     let image = (axum::body::Bytes::from(bytes), mime);
+    let permit = state.thumbnails.slots.clone().acquire_owned().await.ok()?;
     let worker = state.clone();
     let root_id = root_id.to_owned();
     tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
+        crate::thumbnail::validate_thumbnail(&image.0, image.1)?;
         worker.engine.with_file_read(|| {
             let checked = selected(&worker.engine, &root_id, &local.path)?;
             ensure!(

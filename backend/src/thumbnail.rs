@@ -29,7 +29,7 @@ type Image = (Vec<u8>, &'static str);
 
 pub(crate) struct ThumbnailStore {
     pub(crate) cache: Cache,
-    slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) slots: Arc<tokio::sync::Semaphore>,
     requests: [tokio::sync::Mutex<()>; 64],
 }
 
@@ -200,6 +200,42 @@ fn rasterize(state: &AppState, bytes: &[u8], pdf: bool, extension: &str) -> Resu
     Ok((resize_png(&output)?, "image/png"))
 }
 
+pub(crate) fn validate_thumbnail(bytes: &[u8], mime: &str) -> Result<()> {
+    ensure!(
+        bytes.len() <= MAX_THUMBNAIL && crate::vision::mime(bytes) == Some(mime),
+        "缩略图格式或大小无效"
+    );
+    match mime {
+        "image/png" => {
+            let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info()?;
+            let info = reader.info();
+            ensure!(
+                info.width > 0 && info.height > 0 && info.width <= EDGE && info.height <= EDGE,
+                "PNG 缩略图尺寸无效"
+            );
+            let mut pixels = vec![0; reader.output_buffer_size()];
+            reader.next_frame(&mut pixels)?;
+            reader.finish()?;
+        }
+        "image/jpeg" => {
+            let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+            decoder.set_max_decoding_buffer_size(64_000_000);
+            decoder.read_info()?;
+            let info = decoder.info().context("JPEG 缩略图信息无效")?;
+            ensure!(
+                info.width > 0
+                    && info.height > 0
+                    && u64::from(info.width) * u64::from(info.height) <= 16_000_000,
+                "JPEG 缩略图尺寸无效"
+            );
+            let pixels = decoder.decode()?;
+            ensure!(!pixels.is_empty(), "JPEG 缩略图没有像素");
+        }
+        _ => anyhow::bail!("不支持此缩略图格式"),
+    }
+    Ok(())
+}
+
 fn embedded_thumbnail(bytes: &[u8]) -> Result<Image> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     for name in [
@@ -208,24 +244,31 @@ fn embedded_thumbnail(bytes: &[u8]) -> Result<Image> {
         "docProps/thumbnail.png",
         "Thumbnails/thumbnail.png",
     ] {
-        let Ok(entry) = archive.by_name(name) else {
-            continue;
-        };
-        if entry.size() > MAX_THUMBNAIL as u64 {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        entry
-            .take(MAX_THUMBNAIL as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= MAX_THUMBNAIL, "缩略图超过大小限制");
-        match crate::vision::mime(&bytes) {
-            Some("image/png") => return Ok((resize_png(&bytes)?, "image/png")),
-            Some("image/jpeg") => return Ok((bytes, "image/jpeg")),
-            _ => {}
+        let candidate = (|| -> Result<Image> {
+            let entry = archive.by_name(name)?;
+            ensure!(
+                entry.size() <= MAX_THUMBNAIL as u64 && !entry.is_dir(),
+                "缩略图资源无效"
+            );
+            let mut bytes = Vec::new();
+            entry
+                .take(MAX_THUMBNAIL as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= MAX_THUMBNAIL, "缩略图超过大小限制");
+            match crate::vision::mime(&bytes) {
+                Some("image/png") => Ok((resize_png(&bytes)?, "image/png")),
+                Some("image/jpeg") => {
+                    validate_thumbnail(&bytes, "image/jpeg")?;
+                    Ok((bytes, "image/jpeg"))
+                }
+                _ => anyhow::bail!("不支持此缩略图格式"),
+            }
+        })();
+        if let Ok(image) = candidate {
+            return Ok(image);
         }
     }
-    anyhow::bail!("文档没有内嵌缩略图")
+    anyhow::bail!("文档没有可用的内嵌缩略图")
 }
 
 fn render(state: &AppState, path: &FsPath) -> Result<Image> {
@@ -527,6 +570,21 @@ pub(crate) async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_jpeg_and_rejects_undecodable_images() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let jpeg = STANDARD.decode(concat!(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/",
+            "wAALCAACAAIBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0Kx",
+            "wRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKzt",
+            "LW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AEr/2Q=="
+        ))?;
+        validate_thumbnail(&jpeg, "image/jpeg")?;
+        assert!(validate_thumbnail(&[0xff, 0xd8, 0xff, 0xd9], "image/jpeg").is_err());
+        assert!(validate_thumbnail(b"\x89PNG\r\n\x1a\n", "image/png").is_err());
+        Ok(())
+    }
 
     #[test]
     fn png_thumbnail_preserves_aspect_ratio_and_bounds() -> Result<()> {
