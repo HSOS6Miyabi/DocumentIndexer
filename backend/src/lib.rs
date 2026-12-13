@@ -20,5 +20,9 @@ pub mod providers;
 mod recovery;
 pub mod retrieval;
 mod thumbnail;
+mod thumbnail_attached;
+mod thumbnail_cache;
+#[cfg(windows)]
+mod thumbnail_windows;
 pub mod types;
 mod vision;

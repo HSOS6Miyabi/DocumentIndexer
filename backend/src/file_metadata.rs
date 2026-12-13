@@ -54,6 +54,53 @@ pub(crate) fn read_preview_file(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// File identity compatible with CloudSync's observed file records.
+#[cfg(unix)]
+pub(crate) fn source_identity(path: &Path) -> Result<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        crate::file_manager::ordinary(&metadata) && metadata.is_file(),
+        "请选择普通文件"
+    );
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+pub(crate) fn source_identity(path: &Path) -> Result<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_READ_DATA)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        crate::file_manager::ordinary(&metadata) && metadata.is_file(),
+        "请选择普通文件"
+    );
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok(format!("{:x}:{id:x}", info.dwVolumeSerialNumber))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn source_identity(_path: &Path) -> Result<String> {
+    anyhow::bail!("无法识别文件身份")
+}
+
 #[cfg(unix)]
 pub(crate) fn hard_link_count(file: &File) -> io::Result<u64> {
     use std::os::unix::fs::MetadataExt;

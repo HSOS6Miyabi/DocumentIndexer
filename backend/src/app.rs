@@ -64,10 +64,11 @@ impl AppState {
         let engine = Arc::new(Engine::open(directory)?);
         let shutdown = engine.shutdown_token();
         let monitor = Arc::new(spawn_monitor(engine.clone(), config.current.clone())?);
+        let thumbnails = crate::thumbnail::ThumbnailStore::open(engine.data_directory());
         Ok(Arc::new(Self {
             engine,
             cloud: Default::default(),
-            thumbnails: Default::default(),
+            thumbnails,
             config,
             providers: ProviderClient::new()?,
             conversations: ConversationStore::open(directory)?,
