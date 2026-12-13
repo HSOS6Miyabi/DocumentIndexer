@@ -255,8 +255,15 @@ impl Disk {
         if pages > cap {
             // The cache is derived data; reclaim space when the configured cap shrinks.
             disk.db.execute("DELETE FROM thumbnails", [])?;
-            disk.db
-                .execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
+            {
+                let mut statement = disk.db.prepare("PRAGMA incremental_vacuum")?;
+                let mut rows = statement.query([])?;
+                while rows.next()?.is_some() {}
+            }
+            let busy: i64 = disk
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+            ensure!(busy == 0, "缩略图缓存检查点尚未完成");
         }
         let actual: i64 = disk
             .db
