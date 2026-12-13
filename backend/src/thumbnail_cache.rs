@@ -657,7 +657,12 @@ mod tests {
             let cache = Cache::with_options(directory.path(), false, 64);
             for index in 0..100 {
                 let path = directory.path().join(format!("{index}.png"));
-                cache.put(&path, &version, Key::new(&path, &version, "test-file", None), &value);
+                cache.put(
+                    &path,
+                    &version,
+                    Key::new(&path, &version, "test-file", None),
+                    &value,
+                );
             }
             let disk = cache.disk.as_ref().context("large cache")?.lock().unwrap();
             let pages: i64 = disk.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;

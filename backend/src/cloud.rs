@@ -949,12 +949,12 @@ pub(crate) async fn remote_thumbnail(
                     "文件版本已变化"
                 );
                 let image = worker.thumbnails.cache.get(&checked, &local_version, key);
-            ensure!(
-                version(&checked, &local_version.path)? == local_version
-                    && crate::file_metadata::source_identity(&checked)? == file_identity,
-                "文件版本已变化"
-            );
-            Ok(image)
+                ensure!(
+                    version(&checked, &local_version.path)? == local_version
+                        && crate::file_metadata::source_identity(&checked)? == file_identity,
+                    "文件版本已变化"
+                );
+                Ok(image)
             })?;
             Ok((remote, hash, key, file_identity, cached))
         })
