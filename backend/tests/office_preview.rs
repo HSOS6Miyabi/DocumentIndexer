@@ -207,3 +207,70 @@ async fn spreadsheet_formulas_sheet_switching_and_access_controls() {
     .await;
     assert_eq!(status, 400);
 }
+
+#[tokio::test]
+async fn thumbnail_uses_valid_embedded_image_when_other_candidates_are_damaged() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let library = directory.path().join("documents");
+    fs::create_dir(&library).unwrap();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 64, 32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![42; 64 * 32 * 3])
+            .unwrap();
+    }
+    let mut archive = zip::ZipWriter::new(fs::File::create(library.join("preview.docx")).unwrap());
+    for (name, contents) in [
+        ("docProps/thumbnail.jpeg", &[0xff, 0xd8, 0xff, 0xd9][..]),
+        ("docProps/thumbnail.png", &b"\x89PNG\r\n\x1a\n"[..]),
+        ("Thumbnails/thumbnail.png", png.as_slice()),
+    ] {
+        archive
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(contents).unwrap();
+    }
+    archive.finish().unwrap();
+    let data = directory.path().join("data");
+    let state = AppState::open(
+        &data,
+        Some("test-token".into()),
+        vec!["localhost".into()],
+        vec![],
+    )
+    .unwrap();
+    let root = state
+        .engine
+        .add_root(library.to_str().unwrap(), None, false)
+        .unwrap();
+    let path = format!("/api/roots/{}/thumbnail?path=preview.docx", root.id);
+    for _ in 0..2 {
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(&path)
+                    .header("host", "localhost")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        let frame = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((frame.width, frame.height), (64, 32));
+        assert!(pixels[..frame.buffer_size()].iter().all(|pixel| *pixel == 42));
+    }
+}

@@ -28,6 +28,7 @@ encoding_rs = "0.8"
 zip = { version = "6", default-features = false, features = ["deflate"] }
 quick-xml = "0.38"
 png = "0.17"
+jpeg-decoder = { version = "0.3.2", default-features = false }
 pdf-extract = "0.12.1"
 lopdf = { version = "0.42", default-features = false }
 calamine = "0.32"
