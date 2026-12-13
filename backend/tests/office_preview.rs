@@ -271,6 +271,10 @@ async fn thumbnail_uses_valid_embedded_image_when_other_candidates_are_damaged()
         let mut pixels = vec![0; reader.output_buffer_size()];
         let frame = reader.next_frame(&mut pixels).unwrap();
         assert_eq!((frame.width, frame.height), (64, 32));
-        assert!(pixels[..frame.buffer_size()].iter().all(|pixel| *pixel == 42));
+        assert!(
+            pixels[..frame.buffer_size()]
+                .iter()
+                .all(|pixel| *pixel == 42)
+        );
     }
 }
