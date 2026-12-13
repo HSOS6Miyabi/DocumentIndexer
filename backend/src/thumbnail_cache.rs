@@ -7,7 +7,7 @@ use std::{
     collections::VecDeque,
     fs,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -169,7 +169,7 @@ fn now() -> i64 {
 struct Disk {
     db: Connection,
     budget: i64,
-    _lock: fs::File,
+    _lock: Arc<fs::File>,
 }
 
 impl Disk {
@@ -181,7 +181,8 @@ impl Disk {
             .truncate(false)
             .open(path.with_extension("lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        match Self::open_db(path, limit, lock.try_clone()?) {
+        let lock = Arc::new(lock);
+        match Self::open_db(path, limit, lock.clone()) {
             Ok(disk) => Ok(disk),
             Err(error) => {
                 let corrupt = error
@@ -190,7 +191,8 @@ impl Disk {
                     .is_some_and(|code| {
                         matches!(
                             code,
-                            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                            rusqlite::ErrorCode::DatabaseCorrupt
+                                | rusqlite::ErrorCode::NotADatabase
                         )
                     });
                 if !corrupt {
@@ -212,7 +214,7 @@ impl Disk {
         }
     }
 
-    fn open_db(path: &Path, limit: i64, lock: fs::File) -> Result<Self> {
+    fn open_db(path: &Path, limit: i64, lock: Arc<fs::File>) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_millis(200))?;
         db.pragma_update(None, "page_size", PAGE_SIZE)?;
@@ -582,12 +584,7 @@ mod tests {
         let version = crate::cloud::version(&path, "source.png")?;
         let identity = crate::file_metadata::source_identity(&path)?;
         let key = Key::new(&path, &version, &identity, None);
-        Cache::with_options(directory.path(), false, 16).put(
-            &path,
-            &version,
-            key,
-            &image(1, 512),
-        );
+        Cache::with_options(directory.path(), false, 16).put(&path, &version, key, &image(1, 512));
         fs::rename(&path, &old)?;
         fs::write(&path, b"new")?;
         fs::File::options()
@@ -600,7 +597,11 @@ mod tests {
         let cache = Cache::with_options(directory.path(), false, 16);
         assert!(
             cache
-                .get(&path, &version, Key::new(&path, &version, &replacement, None))
+                .get(
+                    &path,
+                    &version,
+                    Key::new(&path, &version, &replacement, None)
+                )
                 .is_none()
         );
         Ok(())
@@ -622,8 +623,50 @@ mod tests {
         let value = image(4, 1024);
         Cache::with_options(directory.path(), false, 16).put(&path, &version, key, &value);
         let cache = Cache::with_options(directory.path(), false, 16);
-        assert_eq!(cache.get(&path, &version, key).context("recovered cache")?, value);
+        assert_eq!(
+            cache.get(&path, &version, key).context("recovered cache")?,
+            value
+        );
         assert_eq!(fs::read(main_index)?, b"main index");
+        Ok(())
+    }
+
+    #[test]
+    fn cache_lock_is_held_until_connection_closes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("v1.sqlite");
+        let first = Disk::open(&path, 16 * 1024 * 1024)?;
+        assert!(Disk::open(&path, 16 * 1024 * 1024).is_err());
+        drop(first);
+        let second = Disk::open(&path, 16 * 1024 * 1024)?;
+        assert!(Disk::open(&path, 16 * 1024 * 1024).is_err());
+        drop(second);
+        Ok(())
+    }
+
+    #[test]
+    fn smaller_capacity_reclaims_database_pages() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let version = Version {
+            path: "source.png".into(),
+            modified: "10".into(),
+            size: 12,
+        };
+        let value = image(5, 256 * 1024);
+        {
+            let cache = Cache::with_options(directory.path(), false, 64);
+            for index in 0..100 {
+                let path = directory.path().join(format!("{index}.png"));
+                cache.put(&path, &version, Key::new(&path, &version, "test-file", None), &value);
+            }
+            let disk = cache.disk.as_ref().context("large cache")?.lock().unwrap();
+            let pages: i64 = disk.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            assert!(pages * PAGE_SIZE > 16 * 1024 * 1024);
+        }
+        let cache = Cache::with_options(directory.path(), false, 16);
+        let disk = cache.disk.as_ref().context("small cache")?.lock().unwrap();
+        let pages: i64 = disk.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        assert!(pages * PAGE_SIZE <= 16 * 1024 * 1024);
         Ok(())
     }
 
@@ -639,7 +682,12 @@ mod tests {
         let value = image(5, 256 * 1024);
         for index in 0..100 {
             let path = directory.path().join(format!("{index}.png"));
-            cache.put(&path, &version, Key::new(&path, &version, "test-file", None), &value);
+            cache.put(
+                &path,
+                &version,
+                Key::new(&path, &version, "test-file", None),
+                &value,
+            );
         }
         let memory = cache.memory.lock().unwrap();
         assert!(memory.bytes <= MEMORY_BYTES);

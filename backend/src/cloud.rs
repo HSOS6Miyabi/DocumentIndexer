@@ -512,9 +512,10 @@ impl Desktop {
             snapshot.query_row("SELECT value FROM meta WHERE key='endpoint'", [], |row| {
                 row.get(0)
             })?;
-        let root: String = snapshot.query_row("SELECT value FROM meta WHERE key='root'", [], |row| {
-            row.get(0)
-        })?;
+        let root: String =
+            snapshot.query_row("SELECT value FROM meta WHERE key='root'", [], |row| {
+                row.get(0)
+            })?;
         ensure!(
             endpoint == self.endpoint && Path::new(&root) == self.root,
             "同步状态与当前工作区不匹配"
@@ -922,37 +923,44 @@ pub(crate) async fn remote_thumbnail(
     let worker = state.clone();
     let local_version = local.clone();
     let local_path = path.clone();
-    let (remote, hash, key, file_identity, cached) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let file_identity = crate::file_metadata::source_identity(&local_path)?;
-        let (remote, hash) = lookup.observed_version(&local_version, &file_identity)?;
-        let identity = serde_json::to_vec(&(
-            &lookup.endpoint,
-            &lookup.root_id,
-            &remote.modified,
-            remote.size,
-            &hash,
-        ))?;
-        let key = crate::thumbnail_cache::Key::new(
-            &local_path,
-            &local_version,
-            &file_identity,
-            Some(&identity),
-        );
-        let cached = worker.engine.with_file_read(|| {
-            let checked = selected(&worker.engine, &lookup.root_id, &local_version.path)?;
+    let (remote, hash, key, file_identity, cached) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let file_identity = crate::file_metadata::source_identity(&local_path)?;
+            let (remote, hash) = lookup.observed_version(&local_version, &file_identity)?;
+            let identity = serde_json::to_vec(&(
+                &lookup.endpoint,
+                &lookup.root_id,
+                &remote.modified,
+                remote.size,
+                &hash,
+            ))?;
+            let key = crate::thumbnail_cache::Key::new(
+                &local_path,
+                &local_version,
+                &file_identity,
+                Some(&identity),
+            );
+            let cached = worker.engine.with_file_read(|| {
+                let checked = selected(&worker.engine, &lookup.root_id, &local_version.path)?;
+                ensure!(
+                    checked == local_path
+                        && version(&checked, &local_version.path)? == local_version
+                        && crate::file_metadata::source_identity(&checked)? == file_identity,
+                    "文件版本已变化"
+                );
+                let image = worker.thumbnails.cache.get(&checked, &local_version, key);
             ensure!(
-                checked == local_path
-                    && version(&checked, &local_version.path)? == local_version
+                version(&checked, &local_version.path)? == local_version
                     && crate::file_metadata::source_identity(&checked)? == file_identity,
                 "文件版本已变化"
             );
-            Ok(worker.thumbnails.cache.get(&checked, &local_version, key))
-        })?;
-        Ok((remote, hash, key, file_identity, cached))
-    })
-    .await
-    .ok()?
-    .ok()?;
+            Ok(image)
+            })?;
+            Ok((remote, hash, key, file_identity, cached))
+        })
+        .await
+        .ok()?
+        .ok()?;
     if let Some(image) = cached {
         return Some(image);
     }
@@ -1041,7 +1049,10 @@ mod tests {
             modified: "20".into(),
             size: 12,
         };
-        assert_eq!(desktop.observed_version(&local, "test-file")?.0.modified, "10");
+        assert_eq!(
+            desktop.observed_version(&local, "test-file")?.0.modified,
+            "10"
+        );
         assert!(desktop.observed_version(&local, "replacement").is_err());
         assert!(desktop.observed_version(&local, "").is_err());
         local.modified = "21".into();

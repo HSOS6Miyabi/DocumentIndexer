@@ -9,6 +9,7 @@ on:
       - 'backend/src/thumbnail.rs'
       - 'backend/src/thumbnail_cache.rs'
       - 'backend/src/thumbnail_attached.rs'
+      - 'backend/src/file_metadata.rs'
       - 'backend/src/thumbnail_windows.rs'
       - 'backend/src/app.rs'
       - 'backend/src/main.rs'
