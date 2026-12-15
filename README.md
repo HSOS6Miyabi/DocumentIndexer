@@ -454,9 +454,9 @@ Windows 通过公开的 `IThumbnailCache` 接口读取系统已有的缩略图�
 
 - **Linux**：通过 `FICLONE` ioctl 使用文件系统 Reflink。适用于启用了 Reflink 的 Btrfs、XFS，以及其他实现该接口的文件系统。
 - **macOS**：通过 `clonefile` 使用 APFS 克隆。
-- **Windows**：通过 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 使用支持块克隆的 NTFS / ReFS 卷；同时枚举 Windows Volume Shadow Copy Service（VSS）卷影副本。两类版本会合并显示。
+- **Windows**：通过 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 在 ReFS 卷上使用块克隆；同时枚举 Windows Volume Shadow Copy Service（VSS）卷影副本。NTFS 等 Windows 文件系统可通过 VSS 提供系统历史版本。两类版本会合并显示。
 - **其他文件系统**：只有底层文件系统明确支持 CoW 克隆时才会生成本地历史版本。程序不会以完整文件复制伪装 CoW 历史记录。
 
 CoW 历史记录保存在原文件同级的隐藏程序目录中。VSS 版本由 Windows 管理，DocumentIndexer 可以读取和恢复，无法通过应用删除系统卷影副本。历史版本预览目前支持不超过 2 MiB 的 UTF-8 文本；其他文件类型可以恢复。
 
-在 Windows 上，VSS 版本的可见性取决于系统是否已创建卷影副本，以及当前进程是否有权读取对应内容。NTFS 卷只有在系统版本、卷配置和文件状态满足块克隆要求时，才会创建应用管理的 CoW 版本。
+在 Windows 上，VSS 版本的可见性取决于系统是否已创建卷影副本，以及当前进程是否有权读取对应内容。ReFS 块克隆受系统版本、卷格式、簇对齐和文件状态限制；其他 Windows 文件系统可以通过已配置的 VSS 提供历史版本。
