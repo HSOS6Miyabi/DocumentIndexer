@@ -184,19 +184,20 @@ export default function LibraryExplorer({
             const target = event.target as HTMLElement;
             const box = target.getBoundingClientRect();
             manager.current?.showMenu(box.left, box.bottom, entryAt(target));
-          } else manager.current?.shortcut(event);
+          } else if (!root.read_only) manager.current?.shortcut(event);
         }}
         onDragStart={(event) => {
+          if (root.read_only) { event.preventDefault(); return; }
           const entry = entryAt(event.target);
           if (!entry || !manager.current?.startDrag(event.dataTransfer, entry)) event.preventDefault();
         }}
         onDragOver={(event) => {
-          if (!fileDrag(event.dataTransfer)) return;
+          if (root.read_only || !fileDrag(event.dataTransfer)) return;
           event.preventDefault();
           manager.current?.dragOver(event.dataTransfer, directoryAt(event.target));
         }}
         onDrop={(event) => {
-          if (!fileDrag(event.dataTransfer)) return;
+          if (root.read_only || !fileDrag(event.dataTransfer)) return;
           event.preventDefault();
           event.stopPropagation();
           manager.current?.drop(event.dataTransfer, directoryAt(event.target));
@@ -299,7 +300,7 @@ export default function LibraryExplorer({
               onSelection={setSelection}
               clipboard={clipboard}
               onClipboard={onClipboard}
-              disabled={busy}
+              disabled={busy || root.read_only}
               onBusy={(active) => { setManaging(active); onOperationStateChange(active); }}
               onChanged={async () => {
                 setSelection([]);
