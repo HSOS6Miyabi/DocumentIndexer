@@ -438,7 +438,8 @@ fn existing_file_path(root: &FsPath, relative: &FsPath) -> Result<Option<PathBuf
             bail!("Synology 同步清单包含无效目录成分");
         };
         file_manager::validate_name(
-            name.to_str().context("Synology 目录名称需要使用有效的 Unicode 字符")?,
+            name.to_str()
+                .context("Synology 目录名称需要使用有效的 Unicode 字符")?,
         )?;
         current.push(name);
         match fs::symlink_metadata(&current) {
@@ -496,13 +497,8 @@ fn ensure_download_output(path: &FsPath, expected_size: u64) -> Result<()> {
             metadata.is_file() && !metadata.file_type().is_symlink(),
             "Synology 下载结果不是普通文件"
         ),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound && expected_size == 0 =>
-        {
-            let empty = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && expected_size == 0 => {
+            let empty = OpenOptions::new().write(true).create_new(true).open(path)?;
             empty.sync_all()?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -727,9 +723,7 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
             && let Some(Some(old_key)) = previous_by_id.get(&remote.node.file_id)
             && old_key != &key
         {
-            if let Some(old_path) =
-                existing_file_path(&root, &relative_from_key(old_key)?)?
-            {
+            if let Some(old_path) = existing_file_path(&root, &relative_from_key(old_key)?)? {
                 move_cached_file(&old_path, &target)?;
                 moved_old_paths.insert(old_key.clone());
                 moved += 1;
@@ -800,7 +794,10 @@ mod tests {
 
     #[test]
     fn remote_paths_are_normalized_and_reject_traversal() {
-        assert_eq!(normalize_remote_path(" //Team//Research/ ").unwrap(), "/Team/Research");
+        assert_eq!(
+            normalize_remote_path(" //Team//Research/ ").unwrap(),
+            "/Team/Research"
+        );
         assert_eq!(normalize_remote_path("/").unwrap(), "/");
         assert!(normalize_remote_path("/Team/../Secrets").is_err());
         assert!(normalize_remote_path("/Team\\Secrets").is_err());
@@ -852,9 +849,9 @@ mod tests {
         assert!(cached_file_matches(&path, &entry)?);
         fs::write(&path, "modified")?;
         let changed = OpenOptions::new().write(true).open(&path)?;
-        changed.set_times(std::fs::FileTimes::new().set_modified(
-            UNIX_EPOCH + Duration::from_secs(modified + 2),
-        ))?;
+        changed.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified + 2)),
+        )?;
         assert!(!cached_file_matches(&path, &entry)?);
         Ok(())
     }
@@ -1050,9 +1047,7 @@ pub(crate) async fn delete_source(
         write_sources(&engine, &sources)?;
         if let Err(error) = engine.remove_root(&source.root_id) {
             if let Err(rollback) = write_sources(&engine, &original_sources) {
-                return Err(error.context(format!(
-                    "恢复 Synology 资料库配置失败：{rollback:#}"
-                )));
+                return Err(error.context(format!("恢复 Synology 资料库配置失败：{rollback:#}")));
             }
             return Err(error);
         }
@@ -1107,4 +1102,3 @@ mod tests {
         Ok(())
     }
 }
-
