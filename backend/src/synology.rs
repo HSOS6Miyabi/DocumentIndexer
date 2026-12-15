@@ -203,6 +203,8 @@ struct SyncEntry {
     hash: String,
     size: u64,
     mtime: u64,
+    #[serde(default)]
+    local_hash: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -509,6 +511,13 @@ fn ensure_download_output(path: &FsPath, expected_size: u64) -> Result<()> {
     Ok(())
 }
 
+fn hash_file(path: &FsPath) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn cached_file_matches(path: &FsPath, entry: &SyncEntry) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -518,15 +527,8 @@ fn cached_file_matches(path: &FsPath, entry: &SyncEntry) -> Result<bool> {
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != entry.size {
         return Ok(false);
     }
-    if entry.mtime > 0 {
-        let modified = metadata
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if modified != entry.mtime {
-            return Ok(false);
-        }
+    if entry.local_hash.is_empty() || hash_file(path)? != entry.local_hash {
+        return Ok(false);
     }
     Ok(true)
 }
@@ -726,6 +728,7 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
                 hash: remote.node.hash.clone(),
                 size: remote.node.file_size,
                 mtime: remote.node.mtime,
+                local_hash: String::new(),
             },
         );
     }
@@ -769,19 +772,31 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
                 .and_then(|old_key| previous.entries.get(old_key))
         });
         let unchanged = if let Some(entry) = previous_entry {
-            entry.file_id == remote.node.file_id
-                && entry.hash == remote.node.hash
-                && entry.size == remote.node.file_size
-                && entry.mtime == remote.node.mtime
-                && cached_file_matches(&target, entry)?
+            let remote_content_unchanged = if !entry.hash.is_empty() && !remote.node.hash.is_empty() {
+                entry.hash == remote.node.hash && entry.size == remote.node.file_size
+            } else {
+                entry.file_id == remote.node.file_id
+                    && entry.size == remote.node.file_size
+                    && entry.mtime == remote.node.mtime
+            };
+            remote_content_unchanged && cached_file_matches(&target, entry)?
         } else {
             false
         };
         if unchanged {
+            set_remote_modified(&target, remote.node.mtime)?;
+            current
+                .get_mut(&key)
+                .context("Synology 同步清单缺少当前文件")?
+                .local_hash = hash_file(&target)?;
             skipped += 1;
             continue;
         }
         download_file(client, &root, &remote.relative_path, &remote.node).await?;
+        current
+            .get_mut(&key)
+            .context("Synology 同步清单缺少当前文件")?
+            .local_hash = hash_file(&target)?;
         downloaded += 1;
     }
 
@@ -858,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_file_validation_detects_local_changes() -> Result<()> {
+    fn cached_file_validation_detects_content_changes_even_when_size_and_mtime_match() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let path = temporary.path().join("document.txt");
         fs::write(&path, "original")?;
@@ -871,12 +886,13 @@ mod tests {
             hash: "remote-hash".into(),
             size: 8,
             mtime: modified,
+            local_hash: hash_file(&path)?,
         };
         assert!(cached_file_matches(&path, &entry)?);
         fs::write(&path, "modified")?;
         let changed = OpenOptions::new().write(true).open(&path)?;
         changed.set_times(
-            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified + 2)),
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified)),
         )?;
         assert!(!cached_file_matches(&path, &entry)?);
         Ok(())
