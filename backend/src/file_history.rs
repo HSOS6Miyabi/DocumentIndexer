@@ -859,7 +859,7 @@ mod application_diff_tests {
         let path = temporary_directory.path().join("document.bin");
         let history_dir = directory(&path).unwrap();
         fs::create_dir(&history_dir).unwrap();
-        let original = vec![b'A'; DIFF_CHUNK_SIZE + 17];
+        let original = vec![b'A'; DIFF_MAX_CHUNK_SIZE + 17];
         fs::write(&path, &original).unwrap();
 
         let chunks = fingerprint_chunks(&path).unwrap();
