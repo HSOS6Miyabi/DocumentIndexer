@@ -10,7 +10,6 @@ use axum::{
     extract::{Path, State},
 };
 use chrono::{DateTime, Utc};
-use fs2::FileExt;
 use sproto::{
     Client, TlsMode,
     actions::list::{FileType, NodeInfo, ShareInfo},
@@ -297,7 +296,7 @@ async fn connect(
         })
         .credentials(credentials)
         .build();
-    Ok(Client::connect(config).await?)
+    Ok(Client::connect(config).await.map_err(anyhow::Error::from)?)
 }
 
 async fn connect_input(input: &ConnectionInput) -> Result<Client> {
@@ -439,7 +438,8 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
     crate::file_history::relocate(source, target)?;
     if let Err(error) = fs::rename(source, target) {
         if let Err(rollback) = crate::file_history::relocate(target, source) {
-            return Err(error.into()).context(format!("历史版本目录回滚失败：{rollback:#}"));
+            return Err(anyhow::Error::from(error)
+                .context(format!("历史版本目录回滚失败：{rollback:#}")));
         }
         return Err(error.into());
     }
@@ -462,7 +462,10 @@ async fn collect_remote_files(
             visited.insert(remote_directory.clone()),
             "Synology 目录结构包含循环引用"
         );
-        let nodes = client.list_dir(view_id, &remote_directory).await?;
+        let nodes = client
+            .list_dir(view_id, &remote_directory)
+            .await
+            .map_err(anyhow::Error::from)?;
         for node in nodes {
             if node.is_removed {
                 continue;
@@ -507,8 +510,11 @@ async fn download_file(
         .prefix(".document-indexer-synology-")
         .tempdir_in(parent)?;
     let temporary_path = temporary_directory.path().join("download");
-    client.download(&node.file_id, &temporary_path).await?;
-    let mut downloaded = OpenOptions::new()
+    client
+        .download(&node.file_id, &temporary_path)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let downloaded = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&temporary_path)?;
@@ -663,7 +669,7 @@ pub(crate) async fn shares(
     Json(request): Json<ConnectionInput>,
 ) -> ApiResult<Json<Vec<ShareInfoResponse>>> {
     let client = connect_input(&request).await?;
-    let shares = client.list_shares().await?;
+    let shares = client.list_shares().await.map_err(anyhow::Error::from)?;
     Ok(Json(shares.into_iter().map(Into::into).collect()))
 }
 
@@ -701,11 +707,16 @@ pub(crate) async fn add_source(
         .into_iter()
         .find(|share| share.view_id == request.view_id)
         .context("Synology 共享文件夹不存在或当前账号无权访问")?;
-    ensure!(
-        share.can_download && share.can_sync,
-        "当前账号没有同步此 Synology 共享文件夹的权限"
-    );
-    client.list_dir(share.view_id, &remote_path).await?;
+    if !share.can_download || !share.can_sync {
+        return Err(anyhow::anyhow!(
+            "当前账号没有同步此 Synology 共享文件夹的权限"
+        )
+        .into());
+    }
+    client
+        .list_dir(share.view_id, &remote_path)
+        .await
+        .map_err(anyhow::Error::from)?;
 
     let engine = state.engine.clone();
     let host = request.connection.host.trim().to_owned();
@@ -714,7 +725,9 @@ pub(crate) async fn add_source(
     let view_id = share.view_id;
     let share_name = share.name;
     let source_name = request.name.trim().to_owned();
-    ensure!(!source_name.is_empty(), "请输入资料库名称");
+    if source_name.is_empty() {
+        return Err(anyhow::anyhow!("请输入资料库名称").into());
+    }
     let source_name_for_root = source_name.clone();
     let local_path = request.local_path.clone();
     let root = blocking(move || {
