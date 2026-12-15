@@ -228,4 +228,5 @@ export interface FileClipboard {
 export interface FileOperationReport {
   items: { path: string; error: string | null }[];
   index_errors: string[];
+  history_errors?: string[];
 }
