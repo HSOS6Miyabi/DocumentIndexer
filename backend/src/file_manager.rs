@@ -437,6 +437,14 @@ fn copy_link(source: &FsPath, target: &FsPath) -> Result<()> {
 }
 
 fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
+    copy_tree_with_history(source, target, false)
+}
+
+fn copy_tree_with_history(
+    source: &FsPath,
+    target: &FsPath,
+    preserve_history: bool,
+) -> Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
         return copy_link(source, target);
@@ -456,7 +464,7 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
             .follow_links(false)
             .follow_root_links(false)
             .into_iter()
-            .filter_entry(|entry| !history_storage_directory(entry.file_name()))
+            .filter_entry(|entry| preserve_history || !history_storage_directory(entry.file_name()))
         {
             let entry = entry?;
             let path = entry.path();
@@ -464,7 +472,8 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
             let metadata = fs::symlink_metadata(path)?;
             ensure!(
                 (ordinary(&metadata) || metadata.file_type().is_symlink())
-                    && !internal_name(entry.file_name()),
+                    && (!internal_name(entry.file_name())
+                        || preserve_history && history_storage_directory(entry.file_name())),
                 "目录包含特殊文件或程序临时文件"
             );
             if metadata.file_type().is_symlink() {
@@ -581,8 +590,26 @@ fn move_new(source: &FsPath, target: &FsPath) -> Result<()> {
             ) => {}
         Err(error) => return Err(error.into()),
     }
-    copy_tree(source, target)?;
+    copy_tree_with_history(source, target, true)?;
     remove(source).context("文件已复制，但未能完全删除源文件")
+}
+
+fn move_with_history(source: &FsPath, target: &FsPath, alias: bool) -> Result<()> {
+    crate::file_history::relocate(source, target)?;
+    let result = if alias {
+        fs::rename(source, target).map_err(anyhow::Error::from)
+    } else {
+        move_new(source, target)
+    };
+    if let Err(error) = result {
+        if let Err(rollback) = crate::file_history::relocate(target, source) {
+            return Err(error.context(format!(
+                "移动失败，历史版本目录回滚也失败：{rollback:#}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> Result<()> {
@@ -660,18 +687,8 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                     Err(error) => return Err(error.into()),
                 };
-                let regular_file = fs::symlink_metadata(&source)?.is_file();
                 report.changed.extend([source.clone(), target.clone()]);
-                if alias {
-                    fs::rename(&source, &target)?;
-                } else {
-                    move_new(&source, &target)?;
-                }
-                if regular_file && let Err(error) = crate::file_history::relocate(&source, &target)
-                {
-                    report.history_errors.push(format!("{path}：{error:#}"));
-                }
-                Ok(())
+                move_with_history(&source, &target, alias)
             })();
             report.record(path, result);
         }
@@ -697,15 +714,8 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     };
                     let target = destination(&parent, filename)?;
                     if move_files {
-                        let metadata = fs::symlink_metadata(&source)?;
-                        let regular_file = metadata.is_file() && !metadata.file_type().is_symlink();
                         report.changed.extend([source.clone(), target.clone()]);
                         transfer(engine, &source, &target, true)?;
-                        if regular_file
-                            && let Err(error) = crate::file_history::relocate(&source, &target)
-                        {
-                            report.history_errors.push(format!("{path}：{error:#}"));
-                        }
                         Ok(())
                     } else {
                         transfer(engine, &source, &target, false)?;
@@ -866,7 +876,13 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     protect_registered_roots(engine, &source)?;
                     validate_tree(engine, &source, true)?;
                     report.changed.push(source.clone());
-                    remove(&source)
+                    remove(&source)?;
+                    if let Err(error) = crate::file_history::discard(&source) {
+                        report
+                            .history_errors
+                            .push(format!("{}：{error:#}", source.display()));
+                    }
+                    Ok(())
                 })();
                 report.record(path, result);
             }
@@ -952,7 +968,7 @@ fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) 
         serde_json::to_writer(&mut info, &record)?;
         info.sync_all()?;
         changed.push(source.clone());
-        move_new(&source, &content)
+        move_with_history(&source, &content, false)
     })();
     if result.is_err() && fs::symlink_metadata(&content).is_err() {
         let _ = fs::remove_dir_all(&folder);
@@ -979,7 +995,7 @@ fn restore(
     )?;
     absent(&target)?;
     changed.push(target.clone());
-    move_new(&content, &target)?;
+    move_with_history(&content, &target, false)?;
     fs::remove_dir_all(folder)?;
     Ok(())
 }
