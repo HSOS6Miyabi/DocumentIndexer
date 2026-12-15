@@ -9,6 +9,7 @@ pub mod core;
 mod download;
 pub mod extract;
 mod file_manager;
+mod file_history;
 mod file_metadata;
 mod file_properties;
 mod layout_preview;
