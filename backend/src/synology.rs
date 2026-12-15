@@ -565,8 +565,23 @@ fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
     Ok(())
 }
 
+fn is_case_only_rename(source: &FsPath, target: &FsPath) -> Result<bool> {
+    let same_parent = source.parent() == target.parent();
+    let same_name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .zip(target.file_name().and_then(|value| value.to_str()))
+        .is_some_and(|(source_name, target_name)| {
+            source_name.to_lowercase() == target_name.to_lowercase()
+        });
+    if !same_parent || !same_name || !target.exists() {
+        return Ok(false);
+    }
+    Ok(same_file::is_same_file(source, target)?)
+}
+
 fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
-    let case_only_rename = target.exists() && same_file::is_same_file(source, target)?;
+    let case_only_rename = is_case_only_rename(source, target)?;
     ensure!(
         !target.exists() || case_only_rename,
         "Synology 目标路径已存在：{}",
@@ -807,8 +822,7 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
             && old_key != &key
             && let Some(old_path) = existing_file_path(&root, &relative_from_key(old_key)?)?
         {
-            let target_is_same_file =
-                target.exists() && same_file::is_same_file(&old_path, &target)?;
+            let target_is_same_file = is_case_only_rename(&old_path, &target)?;
             if !target.exists() || target_is_same_file {
                 move_cached_file(&old_path, &target)?;
                 moved_old_paths.insert(old_key.clone());
