@@ -241,8 +241,7 @@ fn read_sources(engine: &Engine) -> Result<Vec<SourceConfig>> {
                 && source.port > 0
                 && !source.name.trim().is_empty()
                 && FsPath::new(&source.local_path).is_absolute()
-                && blake3::hash(source.local_path.as_bytes()).to_hex().as_str()
-                    == source.root_id,
+                && blake3::hash(source.local_path.as_bytes()).to_hex().as_str() == source.root_id,
             "Synology 资料库配置包含无效字段"
         );
     }
@@ -541,8 +540,8 @@ fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
     let file = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
         };
         OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
