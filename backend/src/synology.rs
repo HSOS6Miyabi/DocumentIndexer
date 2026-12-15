@@ -530,15 +530,10 @@ fn cached_file_matches(path: &FsPath, entry: &SyncEntry) -> Result<bool> {
     if entry.local_hash.is_empty() {
         return Ok(false);
     }
-    if entry.mtime > 0 {
-        let modified = metadata
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if modified == entry.mtime {
-            return Ok(true);
-        }
+    if entry.mtime > 0
+        && metadata.modified()? == UNIX_EPOCH + Duration::from_secs(entry.mtime)
+    {
+        return Ok(true);
     }
     Ok(hash_file(path)? == entry.local_hash)
 }
