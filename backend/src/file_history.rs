@@ -124,6 +124,19 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
     Ok(chunks)
 }
 
+fn read_manifest_file(path: &Path) -> Result<Option<Manifest>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "历史版本清单必须是普通文件"
+    );
+    Ok(Some(serde_json::from_reader(File::open(path)?)?))
+}
+
 fn manifest_identity_valid(path: &Path, manifest: &Manifest) -> bool {
     let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
         return false;
@@ -138,7 +151,7 @@ fn previous_chunks(dir: &Path) -> Option<Vec<ChunkRef>> {
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| {
             let path = entry.path();
-            let manifest = serde_json::from_reader::<_, Manifest>(File::open(&path).ok()?).ok()?;
+            let manifest = read_manifest_file(&path).ok()??;
             (manifest_identity_valid(&path, &manifest)
                 && matches!(
                     manifest.version.source.as_str(),
@@ -249,7 +262,9 @@ fn referenced_chunks(dir: &Path) -> Result<std::collections::HashSet<String>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.path().extension().is_some_and(|ext| ext == "json") {
-            let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
+            let Some(manifest) = read_manifest_file(&entry.path())? else {
+                continue;
+            };
             if !manifest_identity_valid(&entry.path(), &manifest) {
                 continue;
             }
@@ -304,7 +319,7 @@ fn prune_history(dir: &Path) -> Result<()> {
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| {
             let path = entry.path();
-            let manifest = serde_json::from_reader::<_, Manifest>(File::open(&path).ok()?).ok()?;
+            let manifest = read_manifest_file(&path).ok()??;
             (manifest_identity_valid(&path, &manifest)
                 && matches!(
                     manifest.version.source.as_str(),
@@ -555,7 +570,9 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
         for entry in entries {
             let entry = entry?;
             if entry.path().extension().is_some_and(|ext| ext == "json") {
-                let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
+                let Some(manifest) = read_manifest_file(&entry.path())? else {
+                    continue;
+                };
                 if !manifest_identity_valid(&entry.path(), &manifest) {
                     continue;
                 }
@@ -591,9 +608,7 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
     ensure!(uuid::Uuid::parse_str(id).is_ok(), "历史版本编号无效");
     let dir = directory(path)?;
     let manifest_path = dir.join(format!("{id}.json"));
-    if manifest_path.is_file() {
-        let manifest: Manifest =
-            serde_json::from_reader(File::open(&manifest_path).context("历史版本不存在")?)?;
+    if let Some(manifest) = read_manifest_file(&manifest_path)? {
         ensure!(
             manifest_identity_valid(&manifest_path, &manifest),
             "历史版本信息无效"
@@ -610,6 +625,11 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
             for chunk in manifest.chunks {
                 ensure!(valid_chunk(&chunk), "历史版本数据块信息无效");
                 let object = dir.join(format!(".chunk-{}", chunk.hash));
+                let object_metadata = fs::symlink_metadata(&object)?;
+                ensure!(
+                    object_metadata.is_file() && !object_metadata.file_type().is_symlink(),
+                    "历史版本数据块必须是普通文件"
+                );
                 let mut input = File::open(object)?;
                 let mut bytes = vec![0u8; chunk.length as usize];
                 input.read_exact(&mut bytes)?;
@@ -626,6 +646,11 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
             );
         } else {
             let snapshot = dir.join(format!("{id}.cow"));
+            let snapshot_metadata = fs::symlink_metadata(&snapshot)?;
+            ensure!(
+                snapshot_metadata.is_file() && !snapshot_metadata.file_type().is_symlink(),
+                "历史版本快照必须是普通文件"
+            );
             let mut input = File::open(snapshot)?;
             ensure!(
                 input.metadata()?.len() == manifest.version.size,
@@ -662,8 +687,7 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
     let dir = directory(path)?;
     let manifest = dir.join(format!("{id}.json"));
     let snapshot = dir.join(format!("{id}.cow"));
-    if manifest.is_file() {
-        let stored: Manifest = serde_json::from_reader(File::open(&manifest)?)?;
+    if let Some(stored) = read_manifest_file(&manifest)? {
         ensure!(
             manifest_identity_valid(&manifest, &stored),
             "历史版本信息无效"
