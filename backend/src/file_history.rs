@@ -163,7 +163,7 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn restore(path: &Path, id: &str) -> Result<()> {
     let snapshot = version_path(path, id)?;
     let mut input = File::open(snapshot)?;
@@ -348,7 +348,9 @@ fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
 #[cfg(windows)]
 fn vss_versions(path: &Path) -> Result<Vec<Version>> {
     let mut versions = Vec::new();
-    let (_, relative) = vss_volume_path(path)?;
+    let Ok((_, relative)) = vss_volume_path(path) else {
+        return Ok(versions);
+    };
     for shadow in vss_copies(path)? {
         let id = shadow.id.trim_matches(['{', '}']).to_ascii_lowercase();
         let Ok(parsed) = uuid::Uuid::parse_str(&id) else {
@@ -379,11 +381,10 @@ fn clone_file(_source: &Path, _target: &Path) -> Result<()> {
     anyhow::bail!("当前操作系统尚未实现原生 CoW 克隆")
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cow_versions_can_be_listed_restored_and_deleted() {
         let dir = tempfile::tempdir().unwrap();
