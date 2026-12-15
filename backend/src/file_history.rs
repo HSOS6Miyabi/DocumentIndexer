@@ -30,6 +30,9 @@ fn directory(path: &Path) -> Result<PathBuf> {
 }
 
 pub fn capture(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    { let _ = path; return Ok(()); }
+    #[cfg(not(windows))]
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "历史版本仅支持普通文件");
     let dir = directory(path)?;
@@ -79,6 +82,8 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
             }
         }
     }
+    #[cfg(windows)]
+    versions.extend(vss_versions(path)?);
     versions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Ok(versions)
 }
@@ -86,9 +91,14 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
 pub fn version_path(path: &Path, id: &str) -> Result<PathBuf> {
     ensure!(uuid::Uuid::parse_str(id).is_ok(), "历史版本编号无效");
     let dir = directory(path)?;
-    let manifest: Manifest = serde_json::from_reader(
-        File::open(dir.join(format!("{id}.json"))).context("历史版本不存在")?
-    )?;
+    let manifest_path = dir.join(format!("{id}.json"));
+    if !manifest_path.is_file() {
+        #[cfg(windows)]
+        { return vss_path(path, id); }
+        #[cfg(not(windows))]
+        { anyhow::bail!("历史版本不存在"); }
+    }
+    let manifest: Manifest = serde_json::from_reader(File::open(manifest_path).context("历史版本不存在")?)?;
     ensure!(manifest.version.id == id, "历史版本信息无效");
     let snapshot = dir.join(format!("{id}.cow"));
     ensure!(snapshot.is_file(), "历史版本内容不存在");
@@ -138,6 +148,70 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
 #[cfg(windows)]
 fn clone_file(_source: &Path, _target: &Path) -> Result<()> {
     anyhow::bail!("Windows 本地 CoW 克隆暂不可用；可以读取系统 VSS 历史版本")
+}
+
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ShadowCopy {
+    id: String,
+    device_object: String,
+    install_date: String,
+}
+
+#[cfg(windows)]
+fn vss_copies(path: &Path) -> Result<Vec<ShadowCopy>> {
+    use std::process::Command;
+    let drive = path.components().next().context("无法确定文件所在卷")?.as_os_str().to_string_lossy().to_string();
+    let script = format!(
+        "$d='{}'; $v=Get-CimInstance Win32_Volume | Where-Object {{$_.DriveLetter -eq $d}}; if ($v) {{ @(Get-CimInstance Win32_ShadowCopy | Where-Object {{$_.VolumeName -eq $v.DeviceID}} | Select-Object ID,DeviceObject,InstallDate) | ConvertTo-Json -Compress }}",
+        drive.replace('\\', "").replace(''', "''")
+    );
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .output()?;
+    ensure!(output.status.success(), "无法读取 Windows 卷影副本");
+    if output.stdout.iter().all(u8::is_ascii_whitespace) { return Ok(Vec::new()); }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let values = if value.is_array() { value } else { serde_json::Value::Array(vec![value]) };
+    Ok(serde_json::from_value(values)?)
+}
+
+#[cfg(windows)]
+fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
+    let requested = uuid::Uuid::parse_str(id)?;
+    let drive = path.components().next().context("无法确定文件所在卷")?.as_os_str().to_string_lossy().to_string();
+    let root = PathBuf::from(format!("{}\\", drive));
+    let relative = path.strip_prefix(&root).context("文件不在卷根目录下")?;
+    for shadow in vss_copies(path)? {
+        let shadow_id = shadow.id.trim_matches(['{', '}']);
+        if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
+            let candidate = PathBuf::from(shadow.device_object).join(relative);
+            ensure!(candidate.is_file(), "卷影副本中不存在该文件");
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("Windows 卷影副本已不存在")
+}
+
+#[cfg(windows)]
+fn vss_versions(path: &Path) -> Result<Vec<Version>> {
+    let mut versions = Vec::new();
+    let drive = path.components().next().context("无法确定文件所在卷")?.as_os_str().to_string_lossy().to_string();
+    let root = PathBuf::from(format!("{}\\", drive));
+    let Ok(relative) = path.strip_prefix(&root) else { return Ok(versions); };
+    for shadow in vss_copies(path)? {
+        let id = shadow.id.trim_matches(['{', '}']).to_ascii_lowercase();
+        let Ok(parsed) = uuid::Uuid::parse_str(&id) else { continue; };
+        let candidate = PathBuf::from(shadow.device_object).join(relative);
+        let Ok(metadata) = fs::metadata(&candidate) else { continue; };
+        let date = shadow.install_date.get(..14).and_then(|value|
+            chrono::NaiveDateTime::parse_from_str(value, "%Y%m%d%H%M%S").ok()
+        ).map(|value| DateTime::<Utc>::from_naive_utc_and_offset(value, Utc)).unwrap_or_else(Utc::now);
+        versions.push(Version { id: parsed.to_string(), created_at: date, size: metadata.len(), source: "vss".into() });
+    }
+    Ok(versions)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
