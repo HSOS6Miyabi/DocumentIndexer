@@ -67,6 +67,7 @@ function errors(report: FileOperationReport) {
   return [
     ...report.items.filter((item) => item.error).map((item) => item.path + '：' + item.error),
     ...report.index_errors.map((error) => '索引更新：' + error),
+    ...(report.history_errors || []).map((error) => '历史版本：' + error),
   ];
 }
 
