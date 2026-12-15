@@ -107,6 +107,24 @@ pub fn version_path(path: &Path, id: &str) -> Result<PathBuf> {
     Ok(snapshot)
 }
 
+pub fn delete(path: &Path, id: &str) -> Result<()> {
+    ensure!(uuid::Uuid::parse_str(id).is_ok(), "历史版本编号无效");
+    let dir = directory(path)?;
+    let manifest = dir.join(format!("{id}.json"));
+    let snapshot = dir.join(format!("{id}.cow"));
+    if manifest.is_file() {
+        let stored: Manifest = serde_json::from_reader(File::open(&manifest)?)?;
+        ensure!(stored.version.id == id, "历史版本信息无效");
+        fs::remove_file(&manifest)?;
+        if snapshot.is_file() { fs::remove_file(snapshot)?; }
+        return Ok(());
+    }
+    #[cfg(windows)]
+    anyhow::bail!("Windows VSS 历史版本由系统管理，不能从此处删除");
+    #[cfg(not(windows))]
+    anyhow::bail!("历史版本不存在")
+}
+
 pub fn restore(path: &Path, id: &str) -> Result<()> {
     let snapshot = version_path(path, id)?;
     let mut input = File::open(snapshot)?;
