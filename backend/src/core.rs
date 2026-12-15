@@ -287,7 +287,8 @@ impl Engine {
             INSERT OR IGNORE INTO meta(key,value) VALUES('generation','0');
             CREATE TABLE IF NOT EXISTS roots (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
-                watch INTEGER NOT NULL, status TEXT NOT NULL, last_scan TEXT, error TEXT);
+                watch INTEGER NOT NULL, status TEXT NOT NULL, last_scan TEXT, error TEXT,
+                read_only INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS documents (
                 id TEXT PRIMARY KEY, root_id TEXT NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
                 title TEXT NOT NULL, path TEXT NOT NULL, extension TEXT NOT NULL, modified_at TEXT NOT NULL,
@@ -308,6 +309,17 @@ impl Engine {
                 PRIMARY KEY(namespace,chunk_id));
             CREATE INDEX IF NOT EXISTS embeddings_chunk ON embeddings(chunk_id);
             CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, data TEXT NOT NULL, started_at TEXT NOT NULL);")?;
+        let has_read_only: bool = db.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('roots') WHERE name='read_only'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_read_only {
+            db.execute(
+                "ALTER TABLE roots ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         initialize_index_counts(&db)?;
         let has_visual_source: bool = db.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name='visual_source'",
@@ -379,7 +391,7 @@ impl Engine {
 
     pub fn list_roots(&self) -> Result<Vec<SourceRoot>> {
         let db = lock(&self.db)?;
-        let mut stmt = db.prepare("SELECT r.id,r.name,r.path,r.watch,r.status,r.last_scan,
+        let mut stmt = db.prepare("SELECT r.id,r.name,r.path,r.watch,r.read_only,r.status,r.last_scan,
             COALESCE((SELECT value FROM index_counts WHERE kind='root_documents' AND scope=r.id),0),r.error FROM roots r ORDER BY r.name,r.path")?;
         let roots = stmt
             .query_map([], |r| {
@@ -388,10 +400,11 @@ impl Engine {
                     name: r.get(1)?,
                     path: r.get(2)?,
                     watch: r.get(3)?,
-                    status: r.get(4)?,
-                    last_scan: r.get(5)?,
-                    file_count: r.get::<_, i64>(6)? as usize,
-                    error: r.get(7)?,
+                    read_only: r.get(4)?,
+                    status: r.get(5)?,
+                    last_scan: r.get(6)?,
+                    file_count: r.get::<_, i64>(7)? as usize,
+                    error: r.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -399,6 +412,24 @@ impl Engine {
     }
 
     pub fn add_root(&self, path: &str, name: Option<&str>, watch: bool) -> Result<SourceRoot> {
+        self.add_root_with_access(path, name, watch, false)
+    }
+
+    pub(crate) fn add_read_only_root(
+        &self,
+        path: &str,
+        name: Option<&str>,
+    ) -> Result<SourceRoot> {
+        self.add_root_with_access(path, name, false, true)
+    }
+
+    fn add_root_with_access(
+        &self,
+        path: &str,
+        name: Option<&str>,
+        watch: bool,
+        read_only: bool,
+    ) -> Result<SourceRoot> {
         let _mutation = lock(&self.mutation)?;
         let _access = self
             .file_access
@@ -426,10 +457,11 @@ impl Engine {
             .trim();
         let db = lock(&self.db)?;
         let id: String = db.query_row(
-            "INSERT INTO roots(id,name,path,watch,status) VALUES(?1,?2,?3,?4,'pending')
-            ON CONFLICT(path) DO UPDATE SET name=excluded.name,watch=excluded.watch
+            "INSERT INTO roots(id,name,path,watch,status,read_only) VALUES(?1,?2,?3,?4,'pending',?5)
+            ON CONFLICT(path) DO UPDATE SET name=excluded.name,watch=excluded.watch,
+                read_only=excluded.read_only
             RETURNING id",
-            params![id, name, path_string, watch],
+            params![id, name, path_string, watch, read_only],
             |row| row.get(0),
         )?;
         drop(db);
@@ -473,6 +505,13 @@ impl Engine {
         self.mark_text_current()
     }
 
+    pub(crate) fn root_is_read_only(&self, id: &str) -> Result<bool> {
+        let value: Option<bool> = lock(&self.db)?
+            .query_row("SELECT read_only FROM roots WHERE id=?1", [id], |row| row.get(0))
+            .optional()?;
+        value.context("资料库不存在")
+    }
+
     pub(crate) fn root_exists(&self, id: &str) -> Result<bool> {
         Ok(lock(&self.db)?.query_row(
             "SELECT EXISTS(SELECT 1 FROM roots WHERE id=?1)",
@@ -482,6 +521,10 @@ impl Engine {
     }
 
     pub fn set_root_watch(&self, id: &str, watch: bool) -> Result<()> {
+        ensure!(
+            !watch || !self.root_is_read_only(id)?,
+            "Synology Drive 资料库通过手动同步更新"
+        );
         let changed =
             lock(&self.db)?.execute("UPDATE roots SET watch=?2 WHERE id=?1", params![id, watch])?;
         if changed == 0 {
