@@ -434,7 +434,7 @@ fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
     for shadow in vss_copies(path)? {
         let shadow_id = shadow
             .id
-            .trim_matches(|character| character == '{' || character == '}');
+            .trim_matches(&['{', '}'][..]);
         if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
             let candidate = PathBuf::from(shadow.device_object).join(&relative);
             ensure!(candidate.is_file(), "卷影副本中不存在该文件");
