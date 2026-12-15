@@ -161,7 +161,11 @@ fn store_diff_chunks(path: &Path, dir: &Path, chunks: &[ChunkRef]) -> Result<u64
             "文件在生成历史版本时发生变化"
         );
         let object = dir.join(format!(".chunk-{}", chunk.hash));
-        match OpenOptions::new().write(true).create_new(true).open(&object) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&object)
+        {
             Ok(mut output) => {
                 output.write_all(&buffer[..length])?;
                 output.sync_all()?;
@@ -239,7 +243,9 @@ fn prune_history(dir: &Path) -> Result<()> {
     let mut manifests = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| serde_json::from_reader::<_, Manifest>(File::open(entry.path()).ok()?).ok())
+        .filter_map(|entry| {
+            serde_json::from_reader::<_, Manifest>(File::open(entry.path()).ok()?).ok()
+        })
         .collect::<Vec<_>>();
     manifests.sort_by_key(|item| item.version.created_at);
     while manifests.len() > 1
@@ -421,18 +427,13 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
     Ok(versions)
 }
 
-pub fn write_version(
-    path: &Path,
-    id: &str,
-    output: &mut impl Write,
-) -> Result<()> {
+pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<()> {
     ensure!(uuid::Uuid::parse_str(id).is_ok(), "历史版本编号无效");
     let dir = directory(path)?;
     let manifest_path = dir.join(format!("{id}.json"));
     if manifest_path.is_file() {
-        let manifest: Manifest = serde_json::from_reader(
-            File::open(&manifest_path).context("历史版本不存在")?,
-        )?;
+        let manifest: Manifest =
+            serde_json::from_reader(File::open(&manifest_path).context("历史版本不存在")?)?;
         ensure!(manifest.version.id == id, "历史版本信息无效");
         if manifest.version.source == "application-diff" {
             let mut reconstructed_size = 0u64;
@@ -479,10 +480,7 @@ pub fn read_version(path: &Path, id: &str, limit: usize) -> Result<Vec<u8>> {
         .into_iter()
         .find(|version| version.id == id)
         .context("历史版本不存在")?;
-    ensure!(
-        version.size <= limit as u64,
-        "历史版本超过允许的读取大小"
-    );
+    ensure!(version.size <= limit as u64, "历史版本超过允许的读取大小");
     let mut bytes = Vec::with_capacity(version.size as usize);
     write_version(path, id, &mut bytes)?;
     ensure!(bytes.len() as u64 == version.size, "历史版本内容长度不匹配");
@@ -848,7 +846,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod application_diff_tests {
     use super::*;
@@ -877,7 +874,10 @@ mod application_diff_tests {
         };
         serde_json::to_writer(
             File::create(history_dir.join(format!("{id}.json"))).unwrap(),
-            &Manifest { version, chunks: chunks.clone() },
+            &Manifest {
+                version,
+                chunks: chunks.clone(),
+            },
         )
         .unwrap();
 
@@ -906,7 +906,10 @@ mod application_diff_tests {
             };
             serde_json::to_writer(
                 File::create(directory.path().join(format!("{id}.json"))).unwrap(),
-                &Manifest { version, chunks: Vec::new() },
+                &Manifest {
+                    version,
+                    chunks: Vec::new(),
+                },
             )
             .unwrap();
         }
@@ -915,9 +918,11 @@ mod application_diff_tests {
         let remaining = fs::read_dir(directory.path()).unwrap().count();
         assert_eq!(remaining, HISTORY_MAX_VERSIONS);
         assert!(!directory.path().join(format!("{}.json", ids[0])).exists());
-        assert!(directory
-            .path()
-            .join(format!("{}.json", ids[HISTORY_MAX_VERSIONS]))
-            .exists());
+        assert!(
+            directory
+                .path()
+                .join(format!("{}.json", ids[HISTORY_MAX_VERSIONS]))
+                .exists()
+        );
     }
 }
