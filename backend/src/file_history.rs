@@ -460,7 +460,7 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
         if manifest.version.source == "application-diff" {
             let mut reconstructed_size = 0u64;
             for chunk in manifest.chunks {
-                ensure!(valid_chunk_hash(&chunk.hash), "历史版本数据块编号无效");
+                ensure!(valid_chunk(&chunk), "历史版本数据块信息无效");
                 let object = dir.join(format!(".chunk-{}", chunk.hash));
                 let mut input = File::open(object)?;
                 let mut bytes = vec![0u8; chunk.length as usize];
