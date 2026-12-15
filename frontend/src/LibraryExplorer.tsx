@@ -166,6 +166,7 @@ export default function LibraryExplorer({
     <div className="page-scroll">
       <div className="page-content explorer-page" tabIndex={0}
         onContextMenu={(event) => {
+          if (root.read_only) return;
           if (event.defaultPrevented || (event.target as Element).closest('input, textarea, [contenteditable="true"]')) return;
           event.preventDefault();
           const row = (event.target as Element).closest<HTMLElement>('[data-file-path]');
