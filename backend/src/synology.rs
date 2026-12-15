@@ -432,7 +432,7 @@ fn relative_from_key(key: &str) -> Result<PathBuf> {
 
 fn existing_file_path(root: &FsPath, relative: &FsPath) -> Result<Option<PathBuf>> {
     let mut current = root.to_path_buf();
-    let parent = relative.parent().unwrap_or_else(|| FsFsPath::new(""));
+    let parent = relative.parent().unwrap_or_else(|| FsPath::new(""));
     for component in parent.components() {
         let Component::Normal(name) = component else {
             bail!("Synology 同步清单包含无效目录成分");
@@ -473,7 +473,7 @@ fn existing_file_path(root: &FsPath, relative: &FsPath) -> Result<Option<PathBuf
 }
 
 fn safe_file_path(root: &FsPath, relative: &FsPath) -> Result<PathBuf> {
-    let parent = relative.parent().unwrap_or_else(|| FsFsPath::new(""));
+    let parent = relative.parent().unwrap_or_else(|| FsPath::new(""));
     let directory = safe_directory(root, parent)?;
     let name = relative
         .file_name()
@@ -826,8 +826,8 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("linked"))?;
 
         #[cfg(unix)]
-        assert!(existing_file_path(&root, FsFsPath::new("linked/document.txt")).is_err());
-        assert!(existing_file_path(&root, FsFsPath::new("missing/document.txt"))?.is_none());
+        assert!(existing_file_path(&root, FsPath::new("linked/document.txt")).is_err());
+        assert!(existing_file_path(&root, FsPath::new("missing/document.txt"))?.is_none());
         Ok(())
     }
 
@@ -1059,7 +1059,7 @@ pub(crate) async fn delete_source(
 }
 
 #[cfg(test)]
-mod tests {
+mod manifest_path_tests {
     use super::*;
 
     #[test]
@@ -1083,8 +1083,8 @@ mod tests {
         fs::write(outside.join("secret.txt"), "private")?;
         symlink(&outside, root.join("linked"))?;
 
-        assert!(existing_file_path(&root, FsFsPath::new("linked/secret.txt")).is_err());
-        assert!(existing_file_path(&root, FsFsPath::new("missing/secret.txt"))?.is_none());
+        assert!(existing_file_path(&root, FsPath::new("linked/secret.txt")).is_err());
+        assert!(existing_file_path(&root, FsPath::new("missing/secret.txt"))?.is_none());
         Ok(())
     }
 
@@ -1095,10 +1095,10 @@ mod tests {
         fs::write(root.join("document.txt"), "content")?;
 
         assert_eq!(
-            existing_file_path(root, FsFsPath::new("document.txt"))?,
+            existing_file_path(root, FsPath::new("document.txt"))?,
             Some(root.join("document.txt"))
         );
-        assert!(existing_file_path(root, FsFsPath::new("missing.txt"))?.is_none());
+        assert!(existing_file_path(root, FsPath::new("missing.txt"))?.is_none());
         Ok(())
     }
 }
