@@ -247,7 +247,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         return Ok(());
     }
     let mut data = DuplicateExtentsData {
-        file_handle: input.as_raw_handle() as *mut std::ffi::c_void,
+        file_handle: input.as_raw_handle(),
         source_file_offset: 0,
         target_file_offset: 0,
         byte_count: i64::try_from(length)?,
@@ -255,7 +255,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
     let mut returned = 0u32;
     let result = unsafe {
         DeviceIoControl(
-            output.as_raw_handle() as *mut std::ffi::c_void,
+            output.as_raw_handle(),
             FSCTL_DUPLICATE_EXTENTS_TO_FILE,
             (&mut data as *mut DuplicateExtentsData).cast(),
             std::mem::size_of::<DuplicateExtentsData>() as u32,
@@ -332,9 +332,9 @@ fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
     let requested = uuid::Uuid::parse_str(id)?;
     let (_drive, relative) = vss_volume_path(path)?;
     for shadow in vss_copies(path)? {
-        let shadow_id = shadow.id.trim_matches(['{', '}']);
+        let shadow_id = shadow.id.trim_matches(|character| character == '{' || character == '}');
         if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
-            let candidate = PathBuf::from(shadow.device_object).join(relative);
+            let candidate = PathBuf::from(shadow.device_object).join(&relative);
             ensure!(
                 candidate.is_file(),
                 "卷影副本中不存在该文件"
