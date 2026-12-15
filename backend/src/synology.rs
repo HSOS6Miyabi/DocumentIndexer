@@ -521,8 +521,8 @@ async fn collect_remote_files(
             visited.insert(remote_directory.clone()),
             "Synology 目录结构包含循环引用"
         );
-        let nodes = client
-            .list_dir(view_id, &remote_directory)
+        let (nodes, _) = client
+            .list_sync(view_id, &remote_directory, None)
             .await
             .map_err(anyhow::Error::from)?;
         for node in nodes {
@@ -569,6 +569,22 @@ async fn download_file(
         .download(&node.file_id, &temporary_path)
         .await
         .map_err(anyhow::Error::from)?;
+    match fs::symlink_metadata(&temporary_path) {
+        Ok(metadata) => ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "Synology 下载结果不是普通文件"
+        ),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && node.file_size == 0 =>
+        {
+            let empty = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary_path)?;
+            empty.sync_all()?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     let downloaded = OpenOptions::new()
         .read(true)
         .write(true)
@@ -623,8 +639,14 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
 
     let mut current = HashMap::new();
     for remote in &files {
+        ensure!(!remote.node.file_id.is_empty(), "Synology 文件缺少 file_id");
+        let key = relative_key(&remote.relative_path)?;
+        ensure!(
+            !current.contains_key(&key),
+            "Synology 目录中存在重复路径：{key}"
+        );
         current.insert(
-            relative_key(&remote.relative_path)?,
+            key,
             SyncEntry {
                 file_id: remote.node.file_id.clone(),
                 hash: remote.node.hash.clone(),
@@ -712,6 +734,61 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
         warnings: std::mem::take(&mut warnings),
         completed_at: Utc::now(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_paths_are_normalized_and_reject_traversal() {
+        assert_eq!(normalize_remote_path(" //Team//Research/ ").unwrap(), "/Team/Research");
+        assert_eq!(normalize_remote_path("/").unwrap(), "/");
+        assert!(normalize_remote_path("/Team/../Secrets").is_err());
+        assert!(normalize_remote_path("/Team\\Secrets").is_err());
+    }
+
+    #[test]
+    fn stored_relative_paths_reject_traversal_and_empty_components() {
+        assert_eq!(
+            relative_from_key("Research/notes.txt").unwrap(),
+            PathBuf::from("Research").join("notes.txt")
+        );
+        assert!(relative_from_key("../outside.txt").is_err());
+        assert!(relative_from_key("Research//notes.txt").is_err());
+        assert!(relative_from_key("/outside.txt").is_err());
+    }
+
+    #[test]
+    fn existing_cache_paths_reject_symlinked_parent_directories() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().join("cache");
+        let outside = temporary.path().join("outside");
+        fs::create_dir(&root)?;
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("document.txt"), "outside")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("linked"))?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&outside, root.join("linked"))?;
+
+        assert!(existing_file_path(&root, FsPath::new("linked/document.txt")).is_err());
+        assert!(existing_file_path(&root, FsPath::new("missing/document.txt"))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_download_targets_can_be_created_without_protocol_payload() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("empty");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.sync_all()?;
+        assert_eq!(fs::metadata(path)?.len(), 0);
+        Ok(())
+    }
 }
 
 pub(crate) async fn shares(
