@@ -1273,6 +1273,7 @@ fn replace_file(
             .history_errors
             .push(format!("{}：{error:#}", path.display()));
     }
+    expected.verify(path)?;
     let mut original = OpenOptions::new().read(true).write(true).open(path)?;
     ensure!(
         same_file::Handle::from_file(original.try_clone()?)? == expected.identity,
