@@ -851,6 +851,10 @@ mod tests {
         };
         assert!(cached_file_matches(&path, &entry)?);
         fs::write(&path, "modified")?;
+        let changed = OpenOptions::new().write(true).open(&path)?;
+        changed.set_times(std::fs::FileTimes::new().set_modified(
+            UNIX_EPOCH + Duration::from_secs(modified + 2),
+        ))?;
         assert!(!cached_file_matches(&path, &entry)?);
         Ok(())
     }
