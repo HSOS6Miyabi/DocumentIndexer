@@ -21,6 +21,7 @@ pub mod providers;
 mod recovery;
 pub mod retrieval;
 mod thumbnail;
+mod synology;
 mod thumbnail_attached;
 mod thumbnail_cache;
 #[cfg(windows)]
