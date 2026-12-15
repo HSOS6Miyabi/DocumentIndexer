@@ -577,8 +577,7 @@ fn is_case_only_rename(source: &FsPath, target: &FsPath) -> Result<bool> {
         .and_then(|value| value.to_str())
         .zip(target.file_name().and_then(|value| value.to_str()))
         .is_some_and(|(source_name, target_name)| {
-            source_name != target_name
-                && source_name.to_lowercase() == target_name.to_lowercase()
+            source_name != target_name && source_name.to_lowercase() == target_name.to_lowercase()
         });
     if !same_parent || !same_name || !target.exists() {
         return Ok(false);
@@ -587,11 +586,10 @@ fn is_case_only_rename(source: &FsPath, target: &FsPath) -> Result<bool> {
         .file_name()
         .and_then(|value| value.to_str())
         .context("Synology 目标文件名称无效")?;
-    let has_distinct_target_entry = fs::read_dir(
-        target.parent().context("Synology 目标文件没有上级目录")?
-    )?
-    .filter_map(std::result::Result::ok)
-    .any(|entry| entry.file_name().to_str() == Some(target_name));
+    let has_distinct_target_entry =
+        fs::read_dir(target.parent().context("Synology 目标文件没有上级目录")?)?
+            .filter_map(std::result::Result::ok)
+            .any(|entry| entry.file_name().to_str() == Some(target_name));
     if has_distinct_target_entry {
         return Ok(false);
     }
