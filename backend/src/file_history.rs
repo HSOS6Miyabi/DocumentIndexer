@@ -244,7 +244,6 @@ fn clone_file(source: &Path, target: &Path) -> Result<bool> {
 #[cfg(windows)]
 fn clone_file(source: &Path, target: &Path) -> Result<bool> {
     use std::{
-        ffi::OsStr,
         io::{Read, Seek, SeekFrom},
         os::windows::{ffi::OsStrExt, io::AsRawHandle},
     };
