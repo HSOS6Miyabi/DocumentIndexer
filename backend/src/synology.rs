@@ -1,0 +1,824 @@
+use crate::{
+    app::{ApiError, ApiResult, AppState, blocking},
+    core::Engine,
+    file_manager,
+    file_metadata,
+};
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use chrono::{DateTime, Utc};
+use fs2::FileExt;
+use sproto::{
+    Client, TlsMode,
+    actions::list::{FileType, NodeInfo, ShareInfo},
+    client::{Config, Credentials},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Component, Path as FsPath, PathBuf},
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Deserialize)]
+pub(crate) struct ConnectionInput {
+    host: String,
+    #[serde(default = "default_port")]
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    session: Option<String>,
+    restore_id: Option<String>,
+    otp: Option<String>,
+    #[serde(default)]
+    insecure_tls: bool,
+}
+
+fn default_port() -> u16 {
+    6690
+}
+
+impl ConnectionInput {
+    fn credentials(&self) -> Result<Credentials> {
+        match (&self.session, &self.restore_id) {
+            (Some(session), Some(restore_id))
+                if !session.trim().is_empty() && !restore_id.trim().is_empty() =>
+            {
+                Ok(Credentials::Session {
+                    session: session.clone(),
+                    restore_id: restore_id.clone(),
+                })
+            }
+            (None, None) => {
+                let username = self.username.as_deref().unwrap_or_default().trim();
+                let password = self.password.as_deref().unwrap_or_default();
+                ensure!(!username.is_empty(), "请输入 Synology 用户名");
+                ensure!(!password.is_empty(), "请输入 Synology 密码");
+                Ok(Credentials::Password {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                    otp: self.otp.clone().filter(|value| !value.trim().is_empty()),
+                })
+            }
+            _ => bail!("会话凭据需要同时填写 session 和 restore_id"),
+        }
+    }
+
+    fn stored(&self) -> Result<StoredCredentials> {
+        match (&self.session, &self.restore_id) {
+            (Some(session), Some(restore_id))
+                if !session.trim().is_empty() && !restore_id.trim().is_empty() =>
+            {
+                Ok(StoredCredentials::Session {
+                    session: session.clone(),
+                    restore_id: restore_id.clone(),
+                })
+            }
+            (None, None) => {
+                let username = self.username.as_deref().unwrap_or_default().trim();
+                let password = self.password.as_deref().unwrap_or_default();
+                ensure!(!username.is_empty(), "请输入 Synology 用户名");
+                ensure!(!password.is_empty(), "请输入 Synology 密码");
+                Ok(StoredCredentials::Password {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                })
+            }
+            _ => bail!("会话凭据需要同时填写 session 和 restore_id"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StoredCredentials {
+    Password { username: String, password: String },
+    Session { session: String, restore_id: String },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SourceConfig {
+    id: String,
+    name: String,
+    host: String,
+    port: u16,
+    credentials: StoredCredentials,
+    insecure_tls: bool,
+    view_id: u64,
+    share_name: String,
+    remote_path: String,
+    local_path: String,
+    root_id: String,
+    last_sync: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SourceInfo {
+    id: String,
+    name: String,
+    host: String,
+    port: u16,
+    share_name: String,
+    view_id: u64,
+    remote_path: String,
+    local_path: String,
+    root_id: String,
+    last_sync: Option<DateTime<Utc>>,
+}
+
+impl From<&SourceConfig> for SourceInfo {
+    fn from(source: &SourceConfig) -> Self {
+        Self {
+            id: source.id.clone(),
+            name: source.name.clone(),
+            host: source.host.clone(),
+            port: source.port,
+            share_name: source.share_name.clone(),
+            view_id: source.view_id,
+            remote_path: source.remote_path.clone(),
+            local_path: source.local_path.clone(),
+            root_id: source.root_id.clone(),
+            last_sync: source.last_sync,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ShareInfoResponse {
+    view_id: u64,
+    name: String,
+    can_download: bool,
+    can_sync: bool,
+}
+
+impl From<ShareInfo> for ShareInfoResponse {
+    fn from(share: ShareInfo) -> Self {
+        Self {
+            view_id: share.view_id,
+            name: share.name,
+            can_download: share.can_download,
+            can_sync: share.can_sync,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AddSourceRequest {
+    #[serde(flatten)]
+    connection: ConnectionInput,
+    view_id: u64,
+    remote_path: String,
+    local_path: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SyncRequest {
+    otp: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SyncReport {
+    source_id: String,
+    downloaded: usize,
+    skipped: usize,
+    moved: usize,
+    removed: usize,
+    warnings: Vec<String>,
+    completed_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SyncEntry {
+    file_id: String,
+    hash: String,
+    size: u64,
+    mtime: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SyncManifest {
+    #[serde(default)]
+    entries: HashMap<String, SyncEntry>,
+}
+
+struct RemoteFile {
+    relative_path: PathBuf,
+    node: NodeInfo,
+}
+
+fn source_store_path(engine: &Engine) -> PathBuf {
+    engine.data_directory().join("synology-sources.json")
+}
+
+fn manifest_path(engine: &Engine, source_id: &str) -> PathBuf {
+    engine
+        .data_directory()
+        .join("synology-manifests")
+        .join(format!("{source_id}.json"))
+}
+
+fn read_sources(engine: &Engine) -> Result<Vec<SourceConfig>> {
+    let path = source_store_path(engine);
+    match File::open(path) {
+        Ok(file) => Ok(serde_json::from_reader(file)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_json_atomic(path: &FsPath, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("配置文件没有上级目录")?;
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut temporary, value)?;
+    temporary.flush()?;
+    temporary.as_file().sync_all()?;
+    let temporary_path = temporary.into_temp_path();
+    if path.exists() {
+        file_metadata::replace(path, &temporary_path)?;
+    } else {
+        fs::rename(&temporary_path, path)?;
+    }
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn write_sources(engine: &Engine, sources: &[SourceConfig]) -> Result<()> {
+    write_json_atomic(&source_store_path(engine), &sources)
+}
+
+fn read_manifest(engine: &Engine, source_id: &str) -> Result<SyncManifest> {
+    let path = manifest_path(engine, source_id);
+    match File::open(path) {
+        Ok(file) => Ok(serde_json::from_reader(file)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(SyncManifest::default())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_manifest(engine: &Engine, source_id: &str, manifest: &SyncManifest) -> Result<()> {
+    write_json_atomic(&manifest_path(engine, source_id), manifest)
+}
+
+async fn connect(
+    host: String,
+    port: u16,
+    credentials: Credentials,
+    insecure_tls: bool,
+) -> Result<Client> {
+    ensure!(!host.trim().is_empty(), "请输入 Synology NAS 地址");
+    let config = Config::builder()
+        .host(host)
+        .port(port)
+        .tls(if insecure_tls {
+            TlsMode::Insecure
+        } else {
+            TlsMode::Verified
+        })
+        .credentials(credentials)
+        .build();
+    Ok(Client::connect(config).await?)
+}
+
+async fn connect_input(input: &ConnectionInput) -> Result<Client> {
+    connect(
+        input.host.clone(),
+        input.port,
+        input.credentials()?,
+        input.insecure_tls,
+    )
+    .await
+}
+
+async fn connect_source(source: &SourceConfig, otp: Option<String>) -> Result<Client> {
+    let credentials = match &source.credentials {
+        StoredCredentials::Password { username, password } => Credentials::Password {
+            username: username.clone(),
+            password: password.clone(),
+            otp: otp.filter(|value| !value.trim().is_empty()),
+        },
+        StoredCredentials::Session {
+            session,
+            restore_id,
+        } => Credentials::Session {
+            session: session.clone(),
+            restore_id: restore_id.clone(),
+        },
+    };
+    connect(
+        source.host.clone(),
+        source.port,
+        credentials,
+        source.insecure_tls,
+    )
+    .await
+}
+
+fn normalize_remote_path(path: &str) -> Result<String> {
+    let mut parts = Vec::new();
+    for part in path.trim().split('/') {
+        if part.is_empty() {
+            continue;
+        }
+        ensure!(
+            !matches!(part, "." | "..")
+                && !part.contains(['\\', '\0'])
+                && !part.chars().any(char::is_control),
+            "Synology 远程路径包含无效目录名称"
+        );
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        Ok("/".into())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+fn join_remote(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", parent.trim_end_matches('/'))
+    }
+}
+
+fn relative_key(path: &FsPath) -> Result<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => {
+                parts.push(
+                    value
+                        .to_str()
+                        .context("Synology 文件名称需要使用有效的 Unicode 字符")?,
+                );
+            }
+            _ => bail!("Synology 文件路径包含无效目录成分"),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn safe_directory(root: &FsPath, relative: &FsPath) -> Result<PathBuf> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            bail!("Synology 文件路径包含无效目录成分");
+        };
+        file_manager::validate_name(
+            name.to_str()
+                .context("Synology 文件名称需要使用有效的 Unicode 字符")?,
+        )?;
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "本地同步目录包含符号链接或非目录条目：{}",
+                current.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(current)
+}
+
+fn safe_file_path(root: &FsPath, relative: &FsPath) -> Result<PathBuf> {
+    let parent = relative.parent().unwrap_or_else(|| FsPath::new(""));
+    let directory = safe_directory(root, parent)?;
+    let name = relative
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("Synology 文件名称无效")?;
+    file_manager::validate_name(name)?;
+    let path = directory.join(name);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "本地同步目标不是普通文件：{}",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
+    if timestamp == 0 {
+        return Ok(());
+    }
+    let modified = UNIX_EPOCH + Duration::from_secs(timestamp);
+    File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    Ok(())
+}
+
+fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
+    ensure!(!target.exists(), "Synology 目标路径已存在：{}", target.display());
+    crate::file_history::relocate(source, target)?;
+    if let Err(error) = fs::rename(source, target) {
+        if let Err(rollback) = crate::file_history::relocate(target, source) {
+            return Err(error.into()).context(format!("历史版本目录回滚失败：{rollback:#}"));
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+async fn collect_remote_files(
+    client: &Client,
+    view_id: u64,
+    remote_root: &str,
+) -> Result<(Vec<PathBuf>, Vec<RemoteFile>, Vec<String>)> {
+    let mut directories = Vec::new();
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    let mut queue = VecDeque::from([(remote_root.to_owned(), PathBuf::new())]);
+    let mut visited = HashSet::new();
+
+    while let Some((remote_directory, relative_directory)) = queue.pop_front() {
+        ensure!(
+            visited.insert(remote_directory.clone()),
+            "Synology 目录结构包含循环引用"
+        );
+        let nodes = client.list_dir(view_id, &remote_directory).await?;
+        for node in nodes {
+            if node.is_removed {
+                continue;
+            }
+            file_manager::validate_name(&node.name)?;
+            let relative_path = relative_directory.join(&node.name);
+            match node.file_type {
+                FileType::Dir => {
+                    directories.push(relative_path.clone());
+                    queue.push_back((
+                        join_remote(&remote_directory, &node.name),
+                        relative_path,
+                    ));
+                }
+                FileType::File => files.push(RemoteFile {
+                    relative_path,
+                    node,
+                }),
+                FileType::Symlink => warnings.push(format!(
+                    "已跳过符号链接：{}",
+                    relative_key(&relative_path)?
+                )),
+            }
+            ensure!(
+                files.len() + directories.len() <= 1_000_000,
+                "Synology 目录包含超过 100 万个条目"
+            );
+        }
+    }
+    Ok((directories, files, warnings))
+}
+
+async fn download_file(
+    client: &Client,
+    root: &FsPath,
+    relative: &FsPath,
+    node: &NodeInfo,
+) -> Result<()> {
+    let target = safe_file_path(root, relative)?;
+    let parent = target.parent().context("本地同步文件没有上级目录")?;
+    let temporary_directory = tempfile::Builder::new()
+        .prefix(".document-indexer-synology-")
+        .tempdir_in(parent)?;
+    let temporary_path = temporary_directory.path().join("download");
+    client.download(&node.file_id, &temporary_path).await?;
+    let mut downloaded = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&temporary_path)?;
+    let metadata = downloaded.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() == node.file_size,
+        "Synology 下载文件长度与服务器信息不一致：{}",
+        relative.display()
+    );
+    downloaded.sync_all()?;
+
+    if target.exists() {
+        let original = OpenOptions::new().read(true).write(true).open(&target)?;
+        crate::file_history::capture(&target)
+            .context("保存同步前的本地历史版本失败")?;
+        file_metadata::prepare_replacement(&original, &downloaded)?;
+        drop(original);
+        drop(downloaded);
+        file_metadata::replace(&target, &temporary_path)?;
+    } else {
+        drop(downloaded);
+        fs::rename(&temporary_path, &target)?;
+    }
+    set_remote_modified(&target, node.mtime)?;
+    Ok(())
+}
+
+async fn sync_tree(
+    engine: &Engine,
+    source: &SourceConfig,
+    client: &Client,
+) -> Result<SyncReport> {
+    let root = fs::canonicalize(&source.local_path).context("Synology 本地缓存目录不可用")?;
+    ensure!(root.is_dir(), "Synology 本地缓存路径不是目录");
+    ensure!(
+        engine.root_is_read_only(&source.root_id)?,
+        "Synology 资料库已失去只读属性"
+    );
+
+    let previous = read_manifest(engine, &source.id)?;
+    let (directories, files, mut warnings) =
+        collect_remote_files(client, source.view_id, &source.remote_path).await?;
+    for directory in &directories {
+        safe_directory(&root, directory)?;
+    }
+
+    let mut current = HashMap::new();
+    for remote in &files {
+        current.insert(
+            relative_key(&remote.relative_path)?,
+            SyncEntry {
+                file_id: remote.node.file_id.clone(),
+                hash: remote.node.hash.clone(),
+                size: remote.node.file_size,
+                mtime: remote.node.mtime,
+            },
+        );
+    }
+
+    let mut previous_by_id = HashMap::new();
+    for (path, entry) in &previous.entries {
+        if !entry.file_id.is_empty() {
+            previous_by_id.insert(entry.file_id.clone(), path.clone());
+        }
+    }
+
+    let mut moved_old_paths = HashSet::new();
+    let mut moved = 0usize;
+    for remote in &files {
+        let key = relative_key(&remote.relative_path)?;
+        let target = safe_file_path(&root, &remote.relative_path)?;
+        if !target.exists()
+            && let Some(old_key) = previous_by_id.get(&remote.node.file_id)
+            && old_key != &key
+        {
+            let old_path = root.join(old_key.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if old_path.is_file() {
+                move_cached_file(&old_path, &target)?;
+                moved_old_paths.insert(old_key.clone());
+                moved += 1;
+            }
+        }
+    }
+
+    let mut downloaded = 0usize;
+    let mut skipped = 0usize;
+    for remote in &files {
+        let key = relative_key(&remote.relative_path)?;
+        let target = safe_file_path(&root, &remote.relative_path)?;
+        let previous_entry = previous
+            .entries
+            .get(&key)
+            .or_else(|| {
+                previous_by_id
+                    .get(&remote.node.file_id)
+                    .and_then(|old_key| previous.entries.get(old_key))
+            });
+        let unchanged = previous_entry.is_some_and(|entry| {
+            entry.file_id == remote.node.file_id
+                && entry.hash == remote.node.hash
+                && entry.size == remote.node.file_size
+                && entry.mtime == remote.node.mtime
+                && target.is_file()
+        });
+        if unchanged {
+            skipped += 1;
+            continue;
+        }
+        download_file(client, &root, &remote.relative_path, &remote.node).await?;
+        downloaded += 1;
+    }
+
+    let current_paths = current.keys().cloned().collect::<HashSet<_>>();
+    let mut removed = 0usize;
+    for old_key in previous.entries.keys() {
+        if current_paths.contains(old_key) || moved_old_paths.contains(old_key) {
+            continue;
+        }
+        let old_path = root.join(old_key.replace('/', std::path::MAIN_SEPARATOR_STR));
+        match fs::symlink_metadata(&old_path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                fs::remove_file(&old_path)?;
+                crate::file_history::discard(&old_path)?;
+                removed += 1;
+            }
+            Ok(_) => bail!("待移除的 Synology 缓存路径类型发生变化：{}", old_path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::file_history::discard(&old_path)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let manifest = SyncManifest { entries: current };
+    write_manifest(engine, &source.id, &manifest)?;
+    Ok(SyncReport {
+        source_id: source.id.clone(),
+        downloaded,
+        skipped,
+        moved,
+        removed,
+        warnings: std::mem::take(&mut warnings),
+        completed_at: Utc::now(),
+    })
+}
+
+pub(crate) async fn shares(
+    State(_state): State<Arc<AppState>>,
+    Json(request): Json<ConnectionInput>,
+) -> ApiResult<Json<Vec<ShareInfoResponse>>> {
+    let client = connect_input(&request).await?;
+    let shares = client.list_shares().await?;
+    Ok(Json(shares.into_iter().map(Into::into).collect()))
+}
+
+pub(crate) async fn list_sources(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<SourceInfo>>> {
+    Ok(Json(
+        blocking(move || {
+            Ok(read_sources(&state.engine)?
+                .iter()
+                .map(SourceInfo::from)
+                .collect())
+        })
+        .await?,
+    ))
+}
+
+pub(crate) async fn add_source(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AddSourceRequest>,
+) -> ApiResult<Json<SourceInfo>> {
+    let _guard = state.synology_sync_lock.lock().await;
+    let remote_path = normalize_remote_path(&request.remote_path)?;
+    let credentials = request.connection.credentials()?;
+    let stored_credentials = request.connection.stored()?;
+    let client = connect(
+        request.connection.host.clone(),
+        request.connection.port,
+        credentials,
+        request.connection.insecure_tls,
+    )
+    .await?;
+    let shares = client.list_shares().await?;
+    let share = shares
+        .into_iter()
+        .find(|share| share.view_id == request.view_id)
+        .context("Synology 共享文件夹不存在或当前账号无权访问")?;
+    ensure!(
+        share.can_download && share.can_sync,
+        "当前账号没有同步此 Synology 共享文件夹的权限"
+    );
+    client.list_dir(share.view_id, &remote_path).await?;
+
+    let engine = state.engine.clone();
+    let host = request.connection.host.trim().to_owned();
+    let port = request.connection.port;
+    let insecure_tls = request.connection.insecure_tls;
+    let view_id = share.view_id;
+    let share_name = share.name;
+    let source_name = request.name.trim().to_owned();
+    ensure!(!source_name.is_empty(), "请输入资料库名称");
+    let local_path = request.local_path.clone();
+    let root = blocking(move || {
+        let path = PathBuf::from(&local_path);
+        ensure!(path.is_absolute(), "本地缓存路径必须是绝对路径");
+        fs::create_dir_all(&path)?;
+        let path = fs::canonicalize(&path)?;
+        ensure!(
+            !path.starts_with(engine.data_directory())
+                && !file_manager::internal_path(&path),
+            "Synology 缓存目录不能位于应用数据目录或程序临时目录中"
+        );
+        ensure!(
+            fs::read_dir(&path)?.next().is_none(),
+            "Synology 缓存目录必须为空"
+        );
+        for existing in engine.list_roots()? {
+            let existing_path = PathBuf::from(existing.path);
+            ensure!(
+                !path.starts_with(&existing_path) && !existing_path.starts_with(&path),
+                "Synology 缓存目录不能与现有资料库重叠"
+            );
+        }
+        engine.add_read_only_root(
+            path.to_str().context("本地缓存路径需要使用有效的 Unicode 字符")?,
+            Some(&source_name),
+        )
+    })
+    .await?;
+
+    let source = SourceConfig {
+        id: Uuid::new_v4().to_string(),
+        name: source_name,
+        host,
+        port,
+        credentials: stored_credentials,
+        insecure_tls,
+        view_id,
+        share_name,
+        remote_path,
+        local_path: root.path.clone(),
+        root_id: root.id,
+        last_sync: None,
+    };
+    let engine = state.engine.clone();
+    let source_for_store = source.clone();
+    if let Err(error) = blocking(move || {
+        let mut sources = read_sources(&engine)?;
+        sources.push(source_for_store);
+        write_sources(&engine, &sources)
+    })
+    .await
+    {
+        let engine = state.engine.clone();
+        let root_id = source.root_id.clone();
+        let _ = blocking(move || engine.remove_root(&root_id)).await;
+        return Err(error);
+    }
+    Ok(Json(SourceInfo::from(&source)))
+}
+
+pub(crate) async fn sync_source(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<SyncRequest>,
+) -> ApiResult<Json<SyncReport>> {
+    let _guard = state.synology_sync_lock.lock().await;
+    let engine = state.engine.clone();
+    let source = blocking(move || {
+        read_sources(&engine)?
+            .into_iter()
+            .find(|source| source.id == id)
+            .context("Synology 资料库不存在")
+    })
+    .await?;
+    let client = connect_source(&source, request.otp).await?;
+    let report = sync_tree(&state.engine, &source, &client).await?;
+    let engine = state.engine.clone();
+    let source_id = source.id.clone();
+    let root_id = source.root_id.clone();
+    blocking(move || {
+        let mut sources = read_sources(&engine)?;
+        let stored = sources
+            .iter_mut()
+            .find(|item| item.id == source_id)
+            .context("Synology 资料库配置已被移除")?;
+        stored.last_sync = Some(report.completed_at);
+        write_sources(&engine, &sources)
+    })
+    .await?;
+    state.monitor.request_scan(&root_id)?;
+    Ok(Json(report))
+}
+
+pub(crate) async fn delete_source(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SourceInfo>> {
+    let _guard = state.synology_sync_lock.lock().await;
+    let engine = state.engine.clone();
+    let removed = blocking(move || {
+        let mut sources = read_sources(&engine)?;
+        let index = sources
+            .iter()
+            .position(|source| source.id == id)
+            .context("Synology 资料库不存在")?;
+        let source = sources.remove(index);
+        engine.remove_root(&source.root_id)?;
+        write_sources(&engine, &sources)?;
+        Ok(SourceInfo::from(&source))
+    })
+    .await?;
+    Ok(Json(removed))
+}
+
