@@ -2446,6 +2446,29 @@ mod tests {
     }
 
     #[test]
+    fn read_only_roots_cannot_be_made_writable_by_re_registering_them() -> Result<()> {
+        let data = TempDir::new()?;
+        let folder = TempDir::new()?;
+        let engine = Engine::open(data.path())?;
+        let root = engine.add_read_only_root(folder.path().to_str().unwrap(), Some("Remote"))?;
+        assert!(root.read_only);
+        assert!(!root.watch);
+        assert!(engine.root_is_read_only(&root.id)?);
+        assert!(engine.set_root_watch(&root.id, true).is_err());
+
+        let registered = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+        assert!(registered.read_only);
+        assert!(!registered.watch);
+        assert!(engine.root_is_read_only(&registered.id)?);
+
+        engine.remove_root(&root.id)?;
+        let local = engine.add_root(folder.path().to_str().unwrap(), None, true)?;
+        assert!(!local.read_only);
+        assert!(local.watch);
+        Ok(())
+    }
+
+    #[test]
     fn embedding_batches_advance_past_completed_chunks_and_include_new_documents() -> Result<()> {
         let data = TempDir::new()?;
         let folder = TempDir::new()?;
