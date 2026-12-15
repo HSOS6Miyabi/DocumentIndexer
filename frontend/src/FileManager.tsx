@@ -744,11 +744,11 @@ export default function FileManager(props: Props) {
               )}
               {dialog === 'history' && (
                 <div className="file-advanced-fields">
-                  <p className="field-hint">历史版本由文件系统 CoW 克隆保存；Windows 还会列出系统卷影副本中的版本。</p>
+                  <p className="field-hint">优先使用文件系统 CoW；不支持时使用 BLAKE3 分块增量 Diff。每个文件默认保留最多 200 个版本，预算为 512 MiB，并优先清理变化较小的旧版本。Windows 同时读取系统已有的 VSS 版本，不会主动创建卷影副本。</p>
                   {history.length === 0 && !dialogError && <p className="field-hint">当前文件没有可用的历史版本。</p>}
                   {history.map((version) => (
                     <div className="trash-entry" key={version.id}>
-                      <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : version.source === 'application-diff' ? '应用级增量 Diff' : '文件系统 CoW'} · 变化 {version.changed_bytes.toLocaleString()} B · 占用约 {version.storage_bytes.toLocaleString()} B</small></span>
+                      <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : version.source === 'application-diff' ? '应用级增量 Diff' : version.source === 'filesystem-copy' ? '历史文件副本' : '文件系统 CoW'} · 变化 {version.changed_bytes.toLocaleString()} B · 占用约 {version.storage_bytes.toLocaleString()} B</small></span>
                       <div className="file-actions">
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void previewHistory(version)}>预览</Button>
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void restoreHistory(version)}>恢复</Button>
