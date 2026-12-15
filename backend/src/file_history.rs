@@ -91,16 +91,15 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
             break;
         }
         for byte in &read_buffer[..count] {
-            let outgoing = if window_length == DIFF_ROLLING_WINDOW_SIZE {
-                window[window_position]
+            let outgoing_hash = if window_length == DIFF_ROLLING_WINDOW_SIZE {
+                table[usize::from(window[window_position])]
             } else {
                 0
             };
             window[window_position] = *byte;
             window_position = (window_position + 1) % DIFF_ROLLING_WINDOW_SIZE;
             window_length = (window_length + 1).min(DIFF_ROLLING_WINDOW_SIZE);
-            rolling =
-                rolling.rotate_left(1) ^ table[usize::from(*byte)] ^ table[usize::from(outgoing)];
+            rolling = rolling.rotate_left(1) ^ table[usize::from(*byte)] ^ outgoing_hash;
             current.push(*byte);
             if current.len() >= DIFF_MIN_CHUNK_SIZE
                 && (rolling & boundary_mask == 0 || current.len() >= DIFF_MAX_CHUNK_SIZE)
