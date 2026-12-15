@@ -361,6 +361,11 @@ fn vss_versions(path: &Path) -> Result<Vec<Version>> {
             .get(..14)
             .and_then(|value| chrono::NaiveDateTime::parse_from_str(value, "%Y%m%d%H%M%S").ok())
             .map(|value| DateTime::<Utc>::from_naive_utc_and_offset(value, Utc))
+            .or_else(|| {
+                DateTime::parse_from_rfc3339(&shadow.install_date)
+                    .ok()
+                    .map(|value| value.with_timezone(&Utc))
+            })
             .unwrap_or_else(Utc::now);
         versions.push(Version {
             id: parsed.to_string(),
