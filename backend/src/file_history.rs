@@ -372,15 +372,16 @@ pub fn capture(path: &Path) -> Result<()> {
         fs::rename(&temporary, &manifest)?;
         #[cfg(unix)]
         File::open(&dir)?.sync_all()?;
-        prune_history(&dir)?;
         Ok(())
     })();
     if result.is_err() {
+        let _ = fs::remove_file(&manifest);
         let _ = fs::remove_file(&snapshot);
         let _ = fs::remove_file(&temporary);
         let _ = collect_orphan_chunks(&dir);
+        return result;
     }
-    result
+    prune_history(&dir)
 }
 
 pub(crate) fn is_storage_directory(name: &std::ffi::OsStr) -> bool {
