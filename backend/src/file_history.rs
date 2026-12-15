@@ -504,8 +504,12 @@ mod tests {
             fs::write(&path, "changed").unwrap();
             restore(&path, &versions[0].id).unwrap();
             assert_eq!(fs::read(&path).unwrap(), b"original");
-            delete(&path, &versions[0].id).unwrap();
-            assert!(list(&path).unwrap().is_empty());
+            let renamed = dir.path().join("renamed.txt");
+            fs::rename(&path, &renamed).unwrap();
+            relocate(&path, &renamed).unwrap();
+            assert_eq!(list(&renamed).unwrap().len(), 1);
+            delete(&renamed, &versions[0].id).unwrap();
+            assert!(list(&renamed).unwrap().is_empty());
         } else {
             assert!(list(&path).unwrap().is_empty());
         }
