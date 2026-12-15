@@ -432,9 +432,7 @@ fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
     let requested = uuid::Uuid::parse_str(id)?;
     let (_drive, relative) = vss_volume_path(path)?;
     for shadow in vss_copies(path)? {
-        let shadow_id = shadow
-            .id
-            .trim_matches(&['{', '}'][..]);
+        let shadow_id = shadow.id.trim_matches(&['{', '}'][..]);
         if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
             let candidate = PathBuf::from(shadow.device_object).join(&relative);
             ensure!(candidate.is_file(), "卷影副本中不存在该文件");
