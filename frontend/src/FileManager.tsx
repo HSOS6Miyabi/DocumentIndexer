@@ -21,8 +21,9 @@ export type FileManagerHandle = {
   shortcut: (event: KeyboardEvent) => void;
 };
 
-type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties' | 'compress' | 'extract' | 'batchRename';
+type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties' | 'compress' | 'extract' | 'batchRename' | 'history';
 type TextDocument = { content: string; revision: string; encoding?: string };
+type HistoryVersion = { id: string; created_at: string; size: number; source: string };
 type TrashEntry = { id: string; original_path: string; original_name: string; kind: string; deleted_at: string };
 type Properties = {
   kind: string; size: number; readonly: boolean; created_at: string | null; modified_at: string | null;
@@ -99,6 +100,8 @@ export default function FileManager(props: Props) {
   const [trashSelection, setTrashSelection] = useState<string[]>([]);
   const selectedTrashIds = new Set(trashSelection);
   const [details, setDetails] = useState<Properties | null>(null);
+  const [history, setHistory] = useState<HistoryVersion[]>([]);
+  const [historyPreview, setHistoryPreview] = useState<{ version: HistoryVersion; content: string } | null>(null);
   const [detailPath, setDetailPath] = useState('');
   const [permissionMode, setPermissionMode] = useState('');
   const [acl, setAcl] = useState('');
@@ -213,8 +216,18 @@ export default function FileManager(props: Props) {
     setDetails(null);
     setTrash(null);
     setTrashSelection([]);
+    setHistory([]);
+    setHistoryPreview(null);
     setLinkTarget(single && single.kind !== 'symlink' ? single.path : '');
     setHardLink(false);
+    if (next === 'history' && single?.kind === 'file') {
+      editorRequest.current?.abort();
+      const request = new AbortController();
+      editorRequest.current = request;
+      api<HistoryVersion[]>(endpoint(root.id, 'history?' + new URLSearchParams({ path: single.path })), { signal: request.signal })
+        .then((value) => { if (!request.signal.aborted) setHistory(value); })
+        .catch((error) => { if (!request.signal.aborted) setDialogError(errorText(error)); });
+    }
     if (next === 'trash' || next === 'properties') {
       editorRequest.current?.abort();
       const request = new AbortController();
@@ -289,6 +302,22 @@ export default function FileManager(props: Props) {
         messages.push('回收站列表刷新失败：' + errorText(error));
       }
       setDialogError(messages.join('\n'));
+    });
+  }
+
+  async function restoreHistory(version: HistoryVersion) {
+    if (!single || !window.confirm('将文件恢复到 ' + new Date(version.created_at).toLocaleString() + ' 的版本？当前内容也会保存为一个历史版本。')) return;
+    await run(async () => {
+      const report = await post<FileOperationReport>(endpoint(root.id, 'history/restore'), { path: single.path, version_id: version.id });
+      await finish(report, '历史版本恢复完成');
+      if (report.items.some((item) => !item.error)) setDialog(null);
+    });
+  }
+  async function previewHistory(version: HistoryVersion) {
+    if (!single) return;
+    await run(async () => {
+      const value = await api<{ version: HistoryVersion; content: string }>(endpoint(root.id, 'history/content?' + new URLSearchParams({ path: single.path, version_id: version.id })));
+      setHistoryPreview(value);
     });
   }
 
@@ -554,6 +583,7 @@ export default function FileManager(props: Props) {
         { label: '编辑文本', icon: <FilePenLine size={16} />, action: () => open('edit') },
         { label: '替换文件', icon: <FileUp size={16} />, action: () => open('replace') },
       ] : []),
+      ...(single?.kind === 'file' ? [{ label: '历史版本', icon: <RotateCcw size={16} />, action: () => open('history') }] : []),
       { label: '压缩为 ZIP', icon: <FileArchive size={16} />, disabled: selected.some((entry) => entry.kind === 'symlink'), action: () => open('compress') },
       ...(single?.extension.toLowerCase() === 'zip' && single.kind === 'file'
         ? [{ label: '解压 ZIP', icon: <FolderArchive size={16} />, action: () => open('extract') }] : []),
@@ -580,7 +610,7 @@ export default function FileManager(props: Props) {
     ] : [],
   ];
   const labels: Record<Dialog, string> = {
-    file: '新建文件', folder: '新建文件夹', rename: '重命名', duplicate: '创建副本', delete: '永久删除',
+    history: '文件历史版本', file: '新建文件', folder: '新建文件夹', rename: '重命名', duplicate: '创建副本', delete: '永久删除',
     copy: '复制到目录', move: '移动到目录', edit: '编辑原始文本', replace: '替换原始文件',
     recycle: '移入回收站', trash: '回收站', link: '创建链接', properties: '文件属性与权限',
     compress: '压缩为 ZIP', extract: '解压 ZIP', batchRename: '批量重命名',
@@ -642,7 +672,7 @@ export default function FileManager(props: Props) {
       {!busy && message && <p role="status" className="file-operation-progress">{message}</p>}
       {!dialog && issues.length > 0 && <div className="error-card file-operation-errors" role="alert">{issues.map((issue, index) => <div key={index}>{issue}</div>)}</div>}
       {dialog && (
-        <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || dialog === 'batchRename' || destinationDialog}>
+        <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || dialog === 'history' || dialog === 'batchRename' || destinationDialog}>
           <form onSubmit={(event) => { event.preventDefault(); if (!invalid && !busy && dialog !== 'trash' && dialog !== 'properties') void submit(); }}>
             <div className="modal-body">
               {(dialog === 'file' || dialog === 'folder') && <p className="destination-path">创建位置：{root.name} / {operationDirectory}</p>}
@@ -698,6 +728,22 @@ export default function FileManager(props: Props) {
                     </div>
                   </>}
                   {message && <p className="field-hint" role="status">{message}</p>}
+                </div>
+              )}
+              {dialog === 'history' && (
+                <div className="file-advanced-fields">
+                  <p className="field-hint">历史版本由文件系统 CoW 克隆保存；Windows 还会列出系统卷影副本中的版本。</p>
+                  {history.length === 0 && !dialogError && <p className="field-hint">当前文件没有可用的历史版本。</p>}
+                  {history.map((version) => (
+                    <div className="trash-entry" key={version.id}>
+                      <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : '文件系统 CoW'}</small></span>
+                      <div className="file-actions">
+                        <Button type="button" variant="secondary" disabled={busy || version.source === 'vss'} onClick={() => void previewHistory(version)}>预览</Button>
+                        <Button type="button" variant="secondary" disabled={busy} onClick={() => void restoreHistory(version)}>恢复</Button>
+                      </div>
+                    </div>
+                  ))}
+                  {historyPreview && <div className="file-editor"><p className="field-hint">{new Date(historyPreview.version.created_at).toLocaleString()}</p><textarea aria-label="历史版本内容" readOnly value={historyPreview.content} /></div>}
                 </div>
               )}
               {dialog === 'properties' && (
@@ -760,8 +806,8 @@ export default function FileManager(props: Props) {
               {dialogError && <div className="error-card file-operation-errors" role="alert">{dialogError}</div>}
             </div>
             <div className="modal-actions">
-              <Button type="button" variant="secondary" disabled={busy} onClick={close}>{dialog === 'trash' || dialog === 'properties' ? '关闭' : '取消'}</Button>
-              {dialog !== 'trash' && dialog !== 'properties' && <Button type="submit" variant={dialog === 'delete' || dialog === 'replace' ? 'danger' : 'primary'} disabled={!!invalid} busy={busy}>{dialog === 'delete' ? '确认永久删除' : dialog === 'recycle' ? '确认移入回收站' : dialog === 'edit' ? '保存文件' : dialog === 'replace' ? '确认替换' : '确认'}</Button>}
+              <Button type="button" variant="secondary" disabled={busy} onClick={close}>{dialog === 'trash' || dialog === 'properties' || dialog === 'history' ? '关闭' : '取消'}</Button>
+              {dialog !== 'trash' && dialog !== 'properties' && dialog !== 'history' && <Button type="submit" variant={dialog === 'delete' || dialog === 'replace' ? 'danger' : 'primary'} disabled={!!invalid} busy={busy}>{dialog === 'delete' ? '确认永久删除' : dialog === 'recycle' ? '确认移入回收站' : dialog === 'edit' ? '保存文件' : dialog === 'replace' ? '确认替换' : '确认'}</Button>}
             </div>
           </form>
         </Modal>
