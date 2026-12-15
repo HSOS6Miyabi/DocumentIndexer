@@ -23,7 +23,7 @@ export type FileManagerHandle = {
 
 type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties' | 'compress' | 'extract' | 'batchRename' | 'history';
 type TextDocument = { content: string; revision: string; encoding?: string };
-type HistoryVersion = { id: string; created_at: string; size: number; source: string };
+type HistoryVersion = { id: string; created_at: string; size: number; source: string; changed_bytes: number; storage_bytes: number };
 type TrashEntry = { id: string; original_path: string; original_name: string; kind: string; deleted_at: string };
 type Properties = {
   kind: string; size: number; readonly: boolean; created_at: string | null; modified_at: string | null;
@@ -748,7 +748,7 @@ export default function FileManager(props: Props) {
                   {history.length === 0 && !dialogError && <p className="field-hint">当前文件没有可用的历史版本。</p>}
                   {history.map((version) => (
                     <div className="trash-entry" key={version.id}>
-                      <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : version.source === 'filesystem-copy' ? '本地文件副本' : '文件系统 CoW'}</small></span>
+                      <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : version.source === 'application-diff' ? '应用级增量 Diff' : '文件系统 CoW'} · 变化 {version.changed_bytes.toLocaleString()} B · 占用约 {version.storage_bytes.toLocaleString()} B</small></span>
                       <div className="file-actions">
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void previewHistory(version)}>预览</Button>
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void restoreHistory(version)}>恢复</Button>
