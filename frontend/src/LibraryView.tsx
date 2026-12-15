@@ -533,6 +533,169 @@ export default function LibraryView({
           </div>
         )}
       </div>
+      {synologyAdding && (
+        <Modal
+          title="连接 Synology Drive"
+          description="使用 Synology Drive Client 同步协议读取 NAS 文件，并在本机建立只读索引缓存。"
+          onClose={() => {
+            if (!mutationPending.current) setSynologyAdding(false);
+          }}
+        >
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void addSynology();
+            }}
+          >
+            <fieldset className="modal-body" disabled={busy}>
+              <Field label="NAS 地址" hint="填写主机名或 IP 地址，例如 nas.example.com">
+                <TextInput
+                  required
+                  aria-label="Synology NAS 地址"
+                  placeholder="192.168.1.10"
+                  value={synologyHost}
+                  onChange={(event) => setSynologyHost(event.target.value)}
+                />
+              </Field>
+              <Field label="Synology Drive 端口">
+                <TextInput
+                  required
+                  type="number"
+                  min="1"
+                  max="65535"
+                  aria-label="Synology Drive 端口"
+                  value={synologyPort}
+                  onChange={(event) => setSynologyPort(event.target.value)}
+                />
+              </Field>
+              <Field label="用户名">
+                <TextInput
+                  aria-label="Synology 用户名"
+                  autoComplete="username"
+                  value={synologyUsername}
+                  onChange={(event) => setSynologyUsername(event.target.value)}
+                />
+              </Field>
+              <Field label="密码">
+                <TextInput
+                  aria-label="Synology 密码"
+                  type="password"
+                  autoComplete="current-password"
+                  value={synologyPassword}
+                  onChange={(event) => setSynologyPassword(event.target.value)}
+                />
+              </Field>
+              <details className="advanced-settings">
+                <summary>使用 Synology Drive Client 会话凭据</summary>
+                <Field label="Session">
+                  <TextInput
+                    aria-label="Synology Session"
+                    value={synologySession}
+                    onChange={(event) => setSynologySession(event.target.value)}
+                  />
+                </Field>
+                <Field label="Restore ID">
+                  <TextInput
+                    aria-label="Synology Restore ID"
+                    value={synologyRestoreId}
+                    onChange={(event) => setSynologyRestoreId(event.target.value)}
+                  />
+                </Field>
+              </details>
+              <Field label="两步验证代码" hint="启用两步验证时填写。后续每次同步都需要输入新的验证码。">
+                <TextInput
+                  aria-label="Synology 两步验证代码"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={synologyOtp}
+                  onChange={(event) => setSynologyOtp(event.target.value)}
+                />
+              </Field>
+              <div className="setting-row">
+                <div>
+                  <strong>接受 NAS 自签名证书</strong>
+                  <p>仅在 NAS 使用自签名 TLS 证书且系统无法信任时启用。</p>
+                </div>
+                <Switch
+                  checked={synologyInsecureTls}
+                  label="接受 NAS 自签名证书"
+                  onChange={setSynologyInsecureTls}
+                />
+              </div>
+              <div className="synology-share-actions">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  busy={synologyTesting}
+                  disabled={synologyTesting}
+                  onClick={() => void testSynology()}
+                >
+                  获取共享文件夹
+                </Button>
+              </div>
+              {synologyShares.length > 0 && (
+                <Field label="共享文件夹">
+                  <Select
+                    label="Synology 共享文件夹"
+                    value={synologyViewId}
+                    onChange={setSynologyViewId}
+                  >
+                    <option value="">选择共享文件夹</option>
+                    {synologyShares.map((share) => (
+                      <option
+                        key={share.view_id}
+                        value={String(share.view_id)}
+                        disabled={!share.can_download || !share.can_sync}
+                      >
+                        {share.name}{share.can_download && share.can_sync ? '' : '（无同步权限）'}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              )}
+              <Field label="NAS 目录路径" hint="填写共享文件夹内的路径，/ 表示整个共享文件夹。">
+                <TextInput
+                  aria-label="Synology 远程目录"
+                  value={synologyRemotePath}
+                  onChange={(event) => setSynologyRemotePath(event.target.value)}
+                />
+              </Field>
+              <Field label="本地缓存目录" hint="必须填写后端计算机上的绝对路径，目录需要为空。">
+                <TextInput
+                  required
+                  aria-label="Synology 本地缓存目录"
+                  placeholder="例如 /data/synology/research"
+                  value={synologyLocalPath}
+                  onChange={(event) => setSynologyLocalPath(event.target.value)}
+                />
+              </Field>
+              <Field label="资料库名称">
+                <TextInput
+                  aria-label="Synology 资料库名称"
+                  placeholder="留空时使用共享文件夹名称"
+                  value={synologyName}
+                  onChange={(event) => setSynologyName(event.target.value)}
+                />
+              </Field>
+              {error && <p className="inline-error" role="alert">{error}</p>}
+            </fieldset>
+            <div className="modal-actions">
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => setSynologyAdding(false)}
+              >
+                取消
+              </Button>
+              <Button type="submit" busy={busy} disabled={!synologyViewId}>
+                添加只读资料库
+                <ArrowUpRight size={15} />
+              </Button>
+            </div>
+          </form>
+        </Modal>
+      )}
       {adding && !browsing && (
         <Modal
           title="添加资料文件夹"
