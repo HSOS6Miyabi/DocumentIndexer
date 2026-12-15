@@ -139,17 +139,30 @@ fn previous_chunks(dir: &Path) -> Option<Vec<ChunkRef>> {
         .filter_map(|entry| {
             let path = entry.path();
             let manifest = serde_json::from_reader::<_, Manifest>(File::open(&path).ok()?).ok()?;
-            manifest_identity_valid(&path, &manifest).then_some(manifest)
+            (manifest_identity_valid(&path, &manifest)
+                && matches!(
+                    manifest.version.source.as_str(),
+                    "application-diff" | "filesystem-cow"
+                ))
+            .then_some(manifest)
         })
         .collect::<Vec<_>>();
     manifests.sort_by_key(|item| std::cmp::Reverse(item.version.created_at));
     manifests.into_iter().find_map(|manifest| {
         let valid_content = if manifest.version.source == "application-diff" {
             manifest.chunks.iter().all(|chunk| {
-                valid_chunk(chunk) && dir.join(format!(".chunk-{}", chunk.hash)).is_file()
+                valid_chunk(chunk)
+                    && fs::symlink_metadata(dir.join(format!(".chunk-{}", chunk.hash)))
+                        .is_ok_and(|metadata| {
+                            metadata.is_file() && !metadata.file_type().is_symlink()
+                        })
             })
+        } else if manifest.version.source == "filesystem-cow" {
+            fs::symlink_metadata(dir.join(format!("{}.cow", manifest.version.id))).is_ok_and(
+                |metadata| metadata.is_file() && !metadata.file_type().is_symlink(),
+            )
         } else {
-            dir.join(format!("{}.cow", manifest.version.id)).is_file()
+            false
         };
         valid_content.then_some(manifest.chunks)
     })
@@ -292,7 +305,12 @@ fn prune_history(dir: &Path) -> Result<()> {
         .filter_map(|entry| {
             let path = entry.path();
             let manifest = serde_json::from_reader::<_, Manifest>(File::open(&path).ok()?).ok()?;
-            manifest_identity_valid(&path, &manifest).then_some(manifest)
+            (manifest_identity_valid(&path, &manifest)
+                && matches!(
+                    manifest.version.source.as_str(),
+                    "application-diff" | "filesystem-cow"
+                ))
+            .then_some(manifest)
         })
         .collect::<Vec<_>>();
     manifests.sort_by_key(|item| item.version.created_at);
