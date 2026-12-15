@@ -211,7 +211,12 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn clone_file(source: &Path, target: &Path) -> Result<()> {
-    use std::os::windows::io::AsRawHandle;
+    use std::{
+        ffi::OsStr,
+        io::{Read, Seek, SeekFrom},
+        os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    };
+
     #[repr(C)]
     struct DuplicateExtentsData {
         file_handle: *mut std::ffi::c_void,
@@ -219,6 +224,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         target_file_offset: i64,
         byte_count: i64,
     }
+
     #[link(name = "Kernel32")]
     unsafe extern "system" {
         fn DeviceIoControl(
@@ -231,7 +237,15 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
             returned: *mut u32,
             overlapped: *mut std::ffi::c_void,
         ) -> i32;
+        fn GetDiskFreeSpaceW(
+            root: *const u16,
+            sectors_per_cluster: *mut u32,
+            bytes_per_sector: *mut u32,
+            free_clusters: *mut u32,
+            total_clusters: *mut u32,
+        ) -> i32;
     }
+
     const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
     let input = File::open(source)?;
     let length = input.metadata()?.len();
@@ -240,38 +254,96 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(target)?;
-    output.set_len(length)?;
-    if length == 0 {
-        output.sync_all()?;
-        return Ok(());
-    }
-    let mut data = DuplicateExtentsData {
-        file_handle: input.as_raw_handle(),
-        source_file_offset: 0,
-        target_file_offset: 0,
-        byte_count: i64::try_from(length)?,
-    };
-    let mut returned = 0u32;
-    let result = unsafe {
-        DeviceIoControl(
-            output.as_raw_handle(),
-            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-            (&mut data as *mut DuplicateExtentsData).cast(),
-            std::mem::size_of::<DuplicateExtentsData>() as u32,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if result == 0 {
-        let error = io::Error::last_os_error();
+
+    let result = (|| -> Result<()> {
+        output.set_len(length)?;
+        if length == 0 {
+            output.sync_all()?;
+            return Ok(());
+        }
+
+        let (drive, _) = vss_volume_path(source)?;
+        let volume_root = format!("{drive}\\");
+        let wide_root = OsStr::new(&volume_root)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let mut sectors_per_cluster = 0u32;
+        let mut bytes_per_sector = 0u32;
+        let mut free_clusters = 0u32;
+        let mut total_clusters = 0u32;
+        ensure!(
+            unsafe {
+                GetDiskFreeSpaceW(
+                    wide_root.as_ptr(),
+                    &mut sectors_per_cluster,
+                    &mut bytes_per_sector,
+                    &mut free_clusters,
+                    &mut total_clusters,
+                )
+            } != 0,
+            "无法读取文件系统簇大小：{}",
+            io::Error::last_os_error()
+        );
+        let cluster_size =
+            u64::from(sectors_per_cluster) * u64::from(bytes_per_sector);
+        ensure!(cluster_size > 0, "文件系统簇大小无效");
+
+        let aligned_length = length / cluster_size * cluster_size;
+        let maximum_chunk = ((4 * 1024 * 1024 * 1024u64 - cluster_size) / cluster_size)
+            * cluster_size;
+        ensure!(maximum_chunk > 0, "文件系统簇大小超过块克隆限制");
+
+        let mut data = DuplicateExtentsData {
+            file_handle: input.as_raw_handle(),
+            source_file_offset: 0,
+            target_file_offset: 0,
+            byte_count: 0,
+        };
+        let mut returned = 0u32;
+        let mut offset = 0u64;
+        while offset < aligned_length {
+            let count = maximum_chunk.min(aligned_length - offset);
+            data.source_file_offset = i64::try_from(offset)?;
+            data.target_file_offset = i64::try_from(offset)?;
+            data.byte_count = i64::try_from(count)?;
+            ensure!(
+                unsafe {
+                    DeviceIoControl(
+                        output.as_raw_handle(),
+                        FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                        (&mut data as *mut DuplicateExtentsData).cast(),
+                        std::mem::size_of::<DuplicateExtentsData>() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                } != 0,
+                "ReFS 块克隆失败：{}",
+                io::Error::last_os_error()
+            );
+            offset += count;
+        }
+
+        if aligned_length < length {
+            let mut input = input;
+            input.seek(SeekFrom::Start(aligned_length))?;
+            let mut output = output;
+            output.seek(SeekFrom::Start(aligned_length))?;
+            io::copy(&mut input.take(length - aligned_length), &mut output)?;
+            output.sync_all()?;
+        } else {
+            output.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
         drop(output);
         let _ = fs::remove_file(target);
-        return Err(error.into());
     }
-    output.sync_all()?;
-    Ok(())
+    result
 }
 
 #[cfg(windows)]
