@@ -20,8 +20,10 @@ jobs:
           ref: feature/file-history-cow
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
-      - name: Resolve dependencies and update Cargo.lock
-        run: cargo check --manifest-path backend/Cargo.toml --lib || true
+      - name: Format backend and resolve dependencies
+        run: |
+          cargo fmt --manifest-path backend/Cargo.toml
+          cargo check --manifest-path backend/Cargo.toml --lib || true
       - name: Commit lockfile
         run: |
           if git diff --quiet -- Cargo.lock; then
@@ -29,7 +31,7 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.lock
+          git add Cargo.lock backend/src
           git commit -m "Update lockfile for Synology Drive support"
           git fetch origin feature/file-history-cow
           git rebase origin/feature/file-history-cow
