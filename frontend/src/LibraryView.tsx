@@ -95,6 +95,11 @@ export default function LibraryView({
     };
   }, []);
 
+  function invalidateSynologyShares() {
+    setSynologyShares([]);
+    setSynologyViewId('');
+  }
+
   function synologyConnection() {
     const sessionMode = !!(synologySession.trim() || synologyRestoreId.trim());
     return {
@@ -140,13 +145,16 @@ export default function LibraryView({
     }
     setPending((ids) => [...ids, source.id]);
     try {
-      const report = await post<{ downloaded: number; skipped: number; moved: number; removed: number }>(
+      const report = await post<{ downloaded: number; skipped: number; moved: number; removed: number; warnings: string[] }>(
         `/synology/sources/${encodeURIComponent(source.id)}/sync`,
         { otp },
       );
       await refresh();
       await loadSynologySources();
-      notify(`Synology Drive 同步完成：下载 ${report.downloaded} 个，跳过 ${report.skipped} 个，移动 ${report.moved} 个，删除 ${report.removed} 个。`);
+      const warningSummary = report.warnings.length
+        ? `另有 ${report.warnings.length} 个符号链接未同步。`
+        : '';
+      notify(`Synology Drive 同步完成：下载 ${report.downloaded} 个，跳过 ${report.skipped} 个，移动 ${report.moved} 个，删除 ${report.removed} 个。${warningSummary}`);
     } catch (error) {
       notify(errorText(error), 'error');
     } finally {
@@ -579,7 +587,7 @@ export default function LibraryView({
                   aria-label="Synology NAS 地址"
                   placeholder="192.168.1.10"
                   value={synologyHost}
-                  onChange={(event) => setSynologyHost(event.target.value)}
+                  onChange={(event) => { setSynologyHost(event.target.value); invalidateSynologyShares(); }}
                 />
               </Field>
               <Field label="Synology Drive 端口">
@@ -590,7 +598,7 @@ export default function LibraryView({
                   max="65535"
                   aria-label="Synology Drive 端口"
                   value={synologyPort}
-                  onChange={(event) => setSynologyPort(event.target.value)}
+                  onChange={(event) => { setSynologyPort(event.target.value); invalidateSynologyShares(); }}
                 />
               </Field>
               <Field label="用户名">
@@ -598,7 +606,7 @@ export default function LibraryView({
                   aria-label="Synology 用户名"
                   autoComplete="username"
                   value={synologyUsername}
-                  onChange={(event) => setSynologyUsername(event.target.value)}
+                  onChange={(event) => { setSynologyUsername(event.target.value); invalidateSynologyShares(); }}
                 />
               </Field>
               <Field label="密码">
@@ -607,7 +615,7 @@ export default function LibraryView({
                   type="password"
                   autoComplete="current-password"
                   value={synologyPassword}
-                  onChange={(event) => setSynologyPassword(event.target.value)}
+                  onChange={(event) => { setSynologyPassword(event.target.value); invalidateSynologyShares(); }}
                 />
               </Field>
               <details className="advanced-settings">
@@ -616,14 +624,14 @@ export default function LibraryView({
                   <TextInput
                     aria-label="Synology Session"
                     value={synologySession}
-                    onChange={(event) => setSynologySession(event.target.value)}
+                    onChange={(event) => { setSynologySession(event.target.value); invalidateSynologyShares(); }}
                   />
                 </Field>
                 <Field label="Restore ID">
                   <TextInput
                     aria-label="Synology Restore ID"
                     value={synologyRestoreId}
-                    onChange={(event) => setSynologyRestoreId(event.target.value)}
+                    onChange={(event) => { setSynologyRestoreId(event.target.value); invalidateSynologyShares(); }}
                   />
                 </Field>
               </details>
@@ -644,7 +652,7 @@ export default function LibraryView({
                 <Switch
                   checked={synologyInsecureTls}
                   label="接受 NAS 自签名证书"
-                  onChange={setSynologyInsecureTls}
+                  onChange={(value) => { setSynologyInsecureTls(value); invalidateSynologyShares(); }}
                 />
               </div>
               <div className="synology-share-actions">
