@@ -122,9 +122,7 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
 }
 
 fn previous_chunks(dir: &Path) -> Option<Vec<ChunkRef>> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return None;
-    };
+    let entries = fs::read_dir(dir).ok()?;
     let mut manifests = entries
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
@@ -133,7 +131,16 @@ fn previous_chunks(dir: &Path) -> Option<Vec<ChunkRef>> {
         })
         .collect::<Vec<_>>();
     manifests.sort_by_key(|item| std::cmp::Reverse(item.version.created_at));
-    manifests.into_iter().next().map(|item| item.chunks)
+    manifests.into_iter().find_map(|manifest| {
+        let valid_content = if manifest.version.source == "application-diff" {
+            manifest.chunks.iter().all(|chunk| {
+                valid_chunk(chunk) && dir.join(format!(".chunk-{}", chunk.hash)).is_file()
+            })
+        } else {
+            dir.join(format!("{}.cow", manifest.version.id)).is_file()
+        };
+        valid_content.then_some(manifest.chunks)
+    })
 }
 
 fn changed_bytes(previous: &[ChunkRef], current: &[ChunkRef]) -> u64 {
@@ -341,6 +348,9 @@ pub fn capture(path: &Path) -> Result<()> {
         "文件在创建历史版本时发生了大小变化"
     );
     let previous = previous_chunks(&dir);
+    if previous.as_ref().is_some_and(|previous| previous == &chunks) {
+        return Ok(());
+    }
     let changed = previous
         .as_ref()
         .map(|previous| changed_bytes(previous, &chunks))
