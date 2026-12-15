@@ -269,6 +269,11 @@ fn clone_file(source: &Path, target: &Path) -> Result<bool> {
             returned: *mut u32,
             overlapped: *mut std::ffi::c_void,
         ) -> i32;
+        fn GetVolumePathNameW(
+            file_name: *const u16,
+            volume_path_name: *mut u16,
+            buffer_length: u32,
+        ) -> i32;
         fn GetDiskFreeSpaceW(
             root: *const u16,
             sectors_per_cluster: *mut u32,
@@ -294,12 +299,23 @@ fn clone_file(source: &Path, target: &Path) -> Result<bool> {
             return Ok(false);
         }
 
-        let (drive, _) = vss_volume_path(source)?;
-        let volume_root = format!("{drive}\\");
-        let wide_root = OsStr::new(&volume_root)
+        let source_path = source
+            .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect::<Vec<_>>();
+        let mut wide_root = vec![0u16; 32_768];
+        ensure!(
+            unsafe {
+                GetVolumePathNameW(
+                    source_path.as_ptr(),
+                    wide_root.as_mut_ptr(),
+                    wide_root.len() as u32,
+                )
+            } != 0,
+            "无法确定文件所在卷：{}",
+            io::Error::last_os_error()
+        );
         let mut sectors_per_cluster = 0u32;
         let mut bytes_per_sector = 0u32;
         let mut free_clusters = 0u32;
