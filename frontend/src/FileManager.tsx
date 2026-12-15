@@ -790,7 +790,7 @@ export default function FileManager(props: Props) {
                       <div className="file-actions">
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void previewHistory(version)}>预览</Button>
                         <Button type="button" variant="secondary" disabled={busy || readOnly} onClick={() => void restoreHistory(version)}>恢复</Button>
-                        {version.source !== 'vss' && <Button type="button" variant="ghost" disabled={busy} onClick={() => void deleteHistory(version)}>删除</Button>}
+                        {version.source !== 'vss' && <Button type="button" variant="ghost" disabled={busy || readOnly} onClick={() => void deleteHistory(version)}>删除</Button>}
                       </div>
                     </div>
                   ))}
