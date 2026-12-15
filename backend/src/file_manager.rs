@@ -2105,6 +2105,36 @@ mod tests {
     }
 
     #[test]
+    fn cross_volume_copy_mode_preserves_nested_history_storage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("notes.txt"), "content")?;
+        let history = source.join(".document-indexer-history-test");
+        fs::create_dir(&history)?;
+        fs::write(history.join("version.json"), "{}")?;
+        fs::write(history.join("version.cow"), "old")?;
+
+        let ordinary_copy = directory.path().join("ordinary-copy");
+        copy_tree(&source, &ordinary_copy)?;
+        assert!(ordinary_copy.join("notes.txt").is_file());
+        assert!(!ordinary_copy.join(".document-indexer-history-test").exists());
+
+        let move_copy = directory.path().join("move-copy");
+        copy_tree_with_history(&source, &move_copy, true)?;
+        assert!(move_copy.join("notes.txt").is_file());
+        assert_eq!(
+            fs::read_to_string(
+                move_copy
+                    .join(".document-indexer-history-test")
+                    .join("version.cow")
+            )?,
+            "old"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn move_never_replaces_an_existing_destination() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("source.txt");
