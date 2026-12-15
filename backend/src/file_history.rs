@@ -29,15 +29,16 @@ fn directory(path: &Path) -> Result<PathBuf> {
         .join(format!("{HISTORY_DIR_PREFIX}{key}")))
 }
 
-#[cfg(windows)]
-pub fn capture(_path: &Path) -> Result<()> { Ok(()) }
-
-#[cfg(not(windows))]
 pub fn capture(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "历史版本仅支持普通文件");
     let dir = directory(path)?;
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let snapshot = dir.join(format!("{id}.cow"));
     clone_file(path, &snapshot).context("当前文件系统不支持 CoW 克隆，未创建历史版本")?;
@@ -117,12 +118,12 @@ pub fn restore(path: &Path, id: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn clone_file(source: &Path, target: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    use std::os::fd::AsRawFd;
     let source_file = File::open(source)?;
     let target_file = OpenOptions::new().write(true).create_new(true).open(target)?;
     const FICLONE: libc::c_ulong = 0x4004_9409;
     // FICLONE shares extents on filesystems implementing the Linux reflink ioctl.
-    let result = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&target_file), FICLONE, std::os::fd::AsRawFd::as_raw_fd(&source_file)) };
+    let result = unsafe { libc::ioctl(target_file.as_raw_fd(), FICLONE, source_file.as_raw_fd()) };
     if result != 0 {
         let error = io::Error::last_os_error();
         drop(target_file);
@@ -130,7 +131,6 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         return Err(error.into());
     }
     target_file.sync_all()?;
-    let _ = CString::new(source.as_os_str().as_bytes())?;
     Ok(())
 }
 
