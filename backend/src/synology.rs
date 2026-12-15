@@ -50,8 +50,8 @@ impl ConnectionInput {
                 if !session.trim().is_empty() && !restore_id.trim().is_empty() =>
             {
                 Ok(Credentials::Session {
-                    session: session.clone(),
-                    restore_id: restore_id.clone(),
+                    session: session.trim().to_owned(),
+                    restore_id: restore_id.trim().to_owned(),
                 })
             }
             (None, None) => {
@@ -75,8 +75,8 @@ impl ConnectionInput {
                 if !session.trim().is_empty() && !restore_id.trim().is_empty() =>
             {
                 Ok(StoredCredentials::Session {
-                    session: session.clone(),
-                    restore_id: restore_id.clone(),
+                    session: session.trim().to_owned(),
+                    restore_id: restore_id.trim().to_owned(),
                 })
             }
             (None, None) => {
@@ -302,7 +302,7 @@ async fn connect(
         "Synology NAS 地址或端口无效"
     );
     let config = Config::builder()
-        .host(host)
+        .host(host.trim().to_owned())
         .port(port)
         .tls(if insecure_tls {
             TlsMode::Insecure
