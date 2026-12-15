@@ -1267,6 +1267,7 @@ fn replace_file(
     write(&mut file)?;
     file.sync_all()?;
     expected.verify(path)?;
+    crate::file_history::capture(path)?;
     let mut original = OpenOptions::new().read(true).write(true).open(path)?;
     ensure!(
         same_file::Handle::from_file(original.try_clone()?)? == expected.identity,
@@ -1289,6 +1290,81 @@ fn replace_file(
         crate::file_metadata::replace(path, &temporary.0)?;
     }
     Ok(())
+}
+
+
+#[derive(Deserialize)]
+pub(crate) struct HistoryRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HistoryRestoreRequest {
+    path: String,
+    version_id: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct HistoryContent {
+    version: crate::file_history::Version,
+    content: String,
+}
+
+pub(crate) async fn history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<HistoryRequest>,
+) -> ApiResult<Json<Vec<crate::file_history::Version>>> {
+    Ok(Json(blocking(move || state.engine.with_file_read(|| {
+        let path = selected(&state.engine, &id, &request.path)?;
+        crate::file_history::list(&path)
+    })).await??))
+}
+
+pub(crate) async fn history_content(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<HistoryRestoreRequest>,
+) -> ApiResult<Json<HistoryContent>> {
+    Ok(Json(blocking(move || state.engine.with_file_read(|| {
+        let path = selected(&state.engine, &id, &request.path)?;
+        let version = crate::file_history::list(&path)?.into_iter()
+            .find(|item| item.id == request.version_id)
+            .context("历史版本不存在")?;
+        let snapshot = crate::file_history::version_path(&path, &version.id)?;
+        let bytes = fs::read(snapshot)?;
+        let content = String::from_utf8(bytes).context("该历史版本不是 UTF-8 文本，无法在线预览")?;
+        Ok(HistoryContent { version, content })
+    })).await??))
+}
+
+pub(crate) async fn restore_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<HistoryRestoreRequest>,
+) -> ApiResult<Json<Report>> {
+    Ok(Json(blocking(move || {
+        let mut report = state.engine.with_file_operation(|| {
+            let mut report = Report::default();
+            let result = (|| -> Result<()> {
+                let path = selected(&state.engine, &id, &request.path)?;
+                let snapshot = crate::file_history::version_path(&path, &request.version_id)?;
+                let expected = ReplacementVersion::capture(&path)?;
+                replace_file(&path, expected, state.engine.data_directory(), &mut report, |output| {
+                    io::copy(&mut File::open(snapshot)?, output)?;
+                    Ok(())
+                })?;
+                report.changed.push(path);
+                Ok(())
+            })();
+            report.record(request.path, result);
+            Ok(report)
+        })?;
+        if let Err(error) = update_indexes(&state, &mut report) {
+            report.index_errors.push(format!("{error:#}"));
+        }
+        Ok(report)
+    }).await?))
 }
 
 pub(crate) async fn write_text(
