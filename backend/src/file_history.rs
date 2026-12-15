@@ -93,9 +93,8 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
             window[window_position] = *byte;
             window_position = (window_position + 1) % DIFF_ROLLING_WINDOW_SIZE;
             window_length = (window_length + 1).min(DIFF_ROLLING_WINDOW_SIZE);
-            rolling = rolling.rotate_left(1)
-                ^ table[usize::from(*byte)]
-                ^ table[usize::from(outgoing)];
+            rolling =
+                rolling.rotate_left(1) ^ table[usize::from(*byte)] ^ table[usize::from(outgoing)];
             current.push(*byte);
             if current.len() >= DIFF_MIN_CHUNK_SIZE
                 && (rolling & boundary_mask == 0 || current.len() >= DIFF_MAX_CHUNK_SIZE)
@@ -145,9 +144,8 @@ fn changed_bytes(previous: &[ChunkRef], current: &[ChunkRef]) -> u64 {
     let mut changed = 0u64;
     for chunk in current {
         let candidate = positions.get(chunk.hash.as_str()).and_then(|indices| {
-            let start = last_match.map_or(0, |last| {
-                indices.partition_point(|index| *index <= last)
-            });
+            let start =
+                last_match.map_or(0, |last| indices.partition_point(|index| *index <= last));
             indices.get(start).copied()
         });
         if let Some(index) = candidate {
