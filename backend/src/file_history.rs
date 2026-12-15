@@ -576,9 +576,15 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
     if manifest_path.is_file() {
         let manifest: Manifest =
             serde_json::from_reader(File::open(&manifest_path).context("历史版本不存在")?)?;
-        ensure!(manifest_identity_valid(&manifest_path, &manifest), "历史版本信息无效");
         ensure!(
-            matches!(manifest.version.source.as_str(), "application-diff" | "filesystem-cow"),
+            manifest_identity_valid(&manifest_path, &manifest),
+            "历史版本信息无效"
+        );
+        ensure!(
+            matches!(
+                manifest.version.source.as_str(),
+                "application-diff" | "filesystem-cow"
+            ),
             "历史版本来源无效"
         );
         if manifest.version.source == "application-diff" {
@@ -640,9 +646,15 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
     let snapshot = dir.join(format!("{id}.cow"));
     if manifest.is_file() {
         let stored: Manifest = serde_json::from_reader(File::open(&manifest)?)?;
-        ensure!(manifest_identity_valid(&manifest, &stored), "历史版本信息无效");
         ensure!(
-            matches!(stored.version.source.as_str(), "application-diff" | "filesystem-cow"),
+            manifest_identity_valid(&manifest, &stored),
+            "历史版本信息无效"
+        );
+        ensure!(
+            matches!(
+                stored.version.source.as_str(),
+                "application-diff" | "filesystem-cow"
+            ),
             "历史版本来源无效"
         );
         fs::remove_file(&manifest)?;
