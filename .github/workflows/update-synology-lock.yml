@@ -24,7 +24,7 @@ jobs:
       - name: Format backend and resolve dependencies
         run: |
           cargo fmt --all --manifest-path backend/Cargo.toml
-          cargo check --manifest-path backend/Cargo.toml --lib || true
+          cargo check --manifest-path backend/Cargo.toml --lib
       - name: Commit lockfile
         run: |
           if git diff --quiet -- Cargo.lock backend/src; then
