@@ -184,8 +184,14 @@ fn collect_orphan_chunks(dir: &Path) -> Result<()> {
 fn estimated_usage(dir: &Path, manifests: &[Manifest]) -> Result<u64> {
     let mut usage = manifests
         .iter()
-        .filter(|item| item.version.source == "filesystem-cow")
-        .map(|item| item.version.changed_bytes)
+        .filter(|item| item.version.source != "application-diff")
+        .map(|item| {
+            if item.version.changed_bytes == 0 {
+                item.version.size
+            } else {
+                item.version.changed_bytes
+            }
+        })
         .sum::<u64>();
     let referenced = referenced_chunks(dir)?;
     for hash in referenced {
@@ -227,7 +233,7 @@ fn prune_history(dir: &Path) -> Result<()> {
         let manifest = dir.join(format!("{candidate}.json"));
         let stored: Manifest = serde_json::from_reader(File::open(&manifest)?)?;
         fs::remove_file(&manifest)?;
-        if stored.version.source == "filesystem-cow" {
+        if stored.version.source != "application-diff" {
             let snapshot = dir.join(format!("{candidate}.cow"));
             if snapshot.is_file() {
                 fs::remove_file(snapshot)?;
