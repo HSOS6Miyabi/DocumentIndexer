@@ -597,8 +597,8 @@ async fn validate_remote_directory(
 ) -> Result<()> {
     let mut current = "/".to_owned();
     for component in remote_root.trim_matches('/').split('/').filter(|part| !part.is_empty()) {
-        let nodes = client
-            .list_dir(view_id, &current)
+        let (nodes, _) = client
+            .list_sync(view_id, &current, None)
             .await
             .map_err(anyhow::Error::from)?;
         ensure!(
