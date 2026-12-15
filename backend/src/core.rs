@@ -458,8 +458,9 @@ impl Engine {
         let db = lock(&self.db)?;
         let id: String = db.query_row(
             "INSERT INTO roots(id,name,path,watch,status,read_only) VALUES(?1,?2,?3,?4,'pending',?5)
-            ON CONFLICT(path) DO UPDATE SET name=excluded.name,watch=excluded.watch,
-                read_only=excluded.read_only
+            ON CONFLICT(path) DO UPDATE SET name=excluded.name,
+                read_only=MAX(roots.read_only,excluded.read_only),
+                watch=CASE WHEN MAX(roots.read_only,excluded.read_only) THEN 0 ELSE excluded.watch END
             RETURNING id",
             params![id, name, path_string, watch, read_only],
             |row| row.get(0),
