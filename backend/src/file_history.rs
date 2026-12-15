@@ -242,6 +242,10 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         .create_new(true)
         .open(target)?;
     output.set_len(length)?;
+    if length == 0 {
+        output.sync_all()?;
+        return Ok(());
+    }
     let mut data = DuplicateExtentsData {
         file_handle: input.as_raw_handle() as isize,
         source_file_offset: 0,
@@ -320,14 +324,23 @@ fn vss_copies(path: &Path) -> Result<Vec<ShadowCopy>> {
 #[cfg(windows)]
 fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
     let requested = uuid::Uuid::parse_str(id)?;
-    let drive = path.components().next().context("无法确定文件所在卷")?.as_os_str().to_string_lossy().to_string();
+    let drive = path
+        .components()
+        .next()
+        .context("无法确定文件所在卷")?
+        .as_os_str()
+        .to_string_lossy()
+        .to_string();
     let root = PathBuf::from(format!("{}\\", drive));
     let relative = path.strip_prefix(&root).context("文件不在卷根目录下")?;
     for shadow in vss_copies(path)? {
         let shadow_id = shadow.id.trim_matches(['{', '}']);
         if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
             let candidate = PathBuf::from(shadow.device_object).join(relative);
-            ensure!(candidate.is_file(), "卷影副本中不存在该文件");
+            ensure!(
+                candidate.is_file(),
+                "卷影副本中不存在该文件"
+            );
             return Ok(candidate);
         }
     }
@@ -378,25 +391,24 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn unsupported_clone_does_not_create_a_fake_version() {
+    fn cow_versions_can_be_listed_restored_and_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("document.txt");
         fs::write(&path, "original").unwrap();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            if capture(&path).is_ok() {
-                let versions = list(&path).unwrap();
-                assert_eq!(versions.len(), 1);
-                assert_eq!(
-                    fs::read(version_path(&path, &versions[0].id).unwrap()).unwrap(),
-                    b"original"
-                );
-                fs::write(&path, "changed").unwrap();
-                restore(&path, &versions[0].id).unwrap();
-                assert_eq!(fs::read(&path).unwrap(), b"original");
-            } else {
-                assert!(list(&path).unwrap().is_empty());
-            }
+        if capture(&path).is_ok() {
+            let versions = list(&path).unwrap();
+            assert_eq!(versions.len(), 1);
+            assert_eq!(
+                fs::read(version_path(&path, &versions[0].id).unwrap()).unwrap(),
+                b"original"
+            );
+            fs::write(&path, "changed").unwrap();
+            restore(&path, &versions[0].id).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            delete(&path, &versions[0].id).unwrap();
+            assert!(list(&path).unwrap().is_empty());
+        } else {
+            assert!(list(&path).unwrap().is_empty());
         }
     }
 }
