@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -13,7 +13,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import type { IndexJob, SourceRoot, Status } from './types';
+import type { IndexJob, SourceRoot, Status, SynologyShare, SynologySource } from './types';
 import { api, errorText, post } from './api';
 import type { Notify } from './App';
 import DirectoryBrowser from './DirectoryBrowser';
@@ -26,6 +26,7 @@ import {
   Modal,
   PageHeader,
   Switch,
+  Select,
   TextInput,
   formatDate,
   statusLabel,
@@ -55,6 +56,142 @@ export default function LibraryView({
   const [error, setError] = useState('');
   const [deleting, setDeleting] = useState<SourceRoot | null>(null);
   const [pending, setPending] = useState<string[]>([]);
+  const [synologySources, setSynologySources] = useState<SynologySource[]>([]);
+  const [synologyAdding, setSynologyAdding] = useState(false);
+  const [synologyHost, setSynologyHost] = useState('');
+  const [synologyPort, setSynologyPort] = useState('6690');
+  const [synologyUsername, setSynologyUsername] = useState('');
+  const [synologyPassword, setSynologyPassword] = useState('');
+  const [synologySession, setSynologySession] = useState('');
+  const [synologyRestoreId, setSynologyRestoreId] = useState('');
+  const [synologyOtp, setSynologyOtp] = useState('');
+  const [synologyInsecureTls, setSynologyInsecureTls] = useState(false);
+  const [synologyShares, setSynologyShares] = useState<SynologyShare[]>([]);
+  const [synologyViewId, setSynologyViewId] = useState('');
+  const [synologyRemotePath, setSynologyRemotePath] = useState('/');
+  const [synologyLocalPath, setSynologyLocalPath] = useState('');
+  const [synologyName, setSynologyName] = useState('');
+  const [synologyTesting, setSynologyTesting] = useState(false);
+
+  async function loadSynologySources() {
+    try {
+      setSynologySources(await api<SynologySource[]>('/synology/sources'));
+    } catch {
+      setSynologySources([]);
+    }
+  }
+
+  useEffect(() => {
+    void loadSynologySources();
+  }, []);
+
+  function synologyConnection() {
+    const sessionMode = !!(synologySession.trim() || synologyRestoreId.trim());
+    return {
+      host: synologyHost.trim(),
+      port: Number(synologyPort) || 6690,
+      username: sessionMode ? undefined : synologyUsername.trim(),
+      password: sessionMode ? undefined : synologyPassword,
+      session: sessionMode ? synologySession.trim() : undefined,
+      restore_id: sessionMode ? synologyRestoreId.trim() : undefined,
+      otp: synologyOtp.trim() || undefined,
+      insecure_tls: synologyInsecureTls,
+    };
+  }
+
+  async function testSynology() {
+    if (synologyTesting) return;
+    setSynologyTesting(true);
+    setError('');
+    try {
+      const shares = await post<SynologyShare[]>('/synology/shares', synologyConnection());
+      setSynologyShares(shares);
+      const available = shares.find((share) => share.can_download && share.can_sync);
+      setSynologyViewId(available ? String(available.view_id) : '');
+      if (!available) setError('当前账号没有可同步的共享文件夹。');
+      else notify(`已连接 Synology Drive，共发现 ${shares.length} 个共享文件夹。`);
+    } catch (error) {
+      setError(errorText(error));
+    } finally {
+      setSynologyTesting(false);
+    }
+  }
+
+  async function syncSynology(source: SynologySource) {
+    let otp: string | undefined;
+    if (source.requires_otp) {
+      const value = window.prompt(`同步“${source.name}”需要新的两步验证代码。`);
+      if (value == null) return;
+      otp = value.trim();
+      if (!otp) {
+        notify('请输入两步验证代码。', 'error');
+        return;
+      }
+    }
+    setPending((ids) => [...ids, source.id]);
+    try {
+      const report = await post<{ downloaded: number; skipped: number; moved: number; removed: number }>(
+        `/synology/sources/${encodeURIComponent(source.id)}/sync`,
+        { otp },
+      );
+      await refresh();
+      await loadSynologySources();
+      notify(`Synology Drive 同步完成：下载 ${report.downloaded} 个，跳过 ${report.skipped} 个，移动 ${report.moved} 个，删除 ${report.removed} 个。`);
+    } catch (error) {
+      notify(errorText(error), 'error');
+    } finally {
+      setPending((ids) => ids.filter((item) => item !== source.id));
+    }
+  }
+
+  async function removeSynology(source: SynologySource) {
+    if (!window.confirm(`移除 Synology Drive 资料库“${source.name}”？本地缓存文件会保留。`)) return;
+    setPending((ids) => [...ids, source.id]);
+    try {
+      await api(`/synology/sources/${encodeURIComponent(source.id)}`, { method: 'DELETE' });
+      await refresh();
+      await loadSynologySources();
+      notify('Synology Drive 资料库已移除，本地缓存文件仍然保留。');
+    } catch (error) {
+      notify(errorText(error), 'error');
+    } finally {
+      setPending((ids) => ids.filter((item) => item !== source.id));
+    }
+  }
+
+  async function addSynology() {
+    if (mutationPending.current) return;
+    if (!synologyShares.some((share) => String(share.view_id) === synologyViewId && share.can_download && share.can_sync)) {
+      setError('请先连接 NAS 并选择有同步权限的共享文件夹。');
+      return;
+    }
+    if (!synologyLocalPath.trim()) {
+      setError('请输入本地缓存目录的绝对路径。');
+      return;
+    }
+    mutationPending.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const source = await post<SynologySource>('/synology/sources', {
+        ...synologyConnection(),
+        view_id: Number(synologyViewId),
+        remote_path: synologyRemotePath.trim() || '/',
+        local_path: synologyLocalPath.trim(),
+        name: synologyName.trim() || synologyShares.find((share) => String(share.view_id) === synologyViewId)?.name,
+      });
+      setSynologyAdding(false);
+      await refresh();
+      await loadSynologySources();
+      notify(`已添加 Synology Drive 资料库“${source.name}”，开始首次同步。`);
+      void syncSynology(source);
+    } catch (error) {
+      setError(errorText(error));
+    } finally {
+      mutationPending.current = false;
+      setBusy(false);
+    }
+  }
   async function addRoot() {
     if (mutationPending.current) return;
     if (!path.trim()) {
