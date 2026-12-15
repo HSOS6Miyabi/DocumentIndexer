@@ -748,7 +748,7 @@ export default function FileManager(props: Props) {
                   {history.length === 0 && !dialogError && <p className="field-hint">当前文件没有可用的历史版本。</p>}
                   {history.map((version) => (
                     <div className="trash-entry" key={version.id}>
-                      <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : '文件系统 CoW'}</small></span>
+                      <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : version.source === 'filesystem-copy' ? '本地文件副本' : '文件系统 CoW'}</small></span>
                       <div className="file-actions">
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void previewHistory(version)}>预览</Button>
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void restoreHistory(version)}>恢复</Button>
