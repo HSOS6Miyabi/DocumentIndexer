@@ -8,7 +8,11 @@ use std::{
 };
 
 const HISTORY_DIR_PREFIX: &str = ".document-indexer-history-";
-const DIFF_CHUNK_SIZE: usize = 256 * 1024;
+const DIFF_MIN_CHUNK_SIZE: usize = 64 * 1024;
+const DIFF_AVG_CHUNK_BITS: u32 = 18;
+const DIFF_MAX_CHUNK_SIZE: usize = 1024 * 1024;
+const DIFF_READ_BUFFER_SIZE: usize = 64 * 1024;
+const DIFF_GEAR_MULTIPLIER: u64 = 0x9e37_79b1_85eb_ca87;
 const HISTORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 const HISTORY_MAX_VERSIONS: usize = 200;
 
@@ -60,26 +64,38 @@ fn directory(path: &Path) -> Result<PathBuf> {
 fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
     let mut file = File::open(path)?;
     let mut chunks = Vec::new();
-    let mut buffer = vec![0u8; DIFF_CHUNK_SIZE];
+    let mut read_buffer = vec![0u8; DIFF_READ_BUFFER_SIZE];
+    let mut current = Vec::with_capacity(DIFF_MAX_CHUNK_SIZE);
+    let mut rolling = 0u64;
+    let boundary_mask = (1u64 << DIFF_AVG_CHUNK_BITS) - 1;
+
     loop {
-        let mut used = 0;
-        while used < buffer.len() {
-            let count = file.read(&mut buffer[used..])?;
-            if count == 0 {
-                break;
+        let count = file.read(&mut read_buffer)?;
+        if count == 0 {
+            break;
+        }
+        for byte in &read_buffer[..count] {
+            current.push(*byte);
+            rolling = rolling
+                .rotate_left(1)
+                .wrapping_add(u64::from(*byte).wrapping_mul(DIFF_GEAR_MULTIPLIER));
+            if current.len() >= DIFF_MIN_CHUNK_SIZE
+                && (rolling & boundary_mask == 0 || current.len() >= DIFF_MAX_CHUNK_SIZE)
+            {
+                chunks.push(ChunkRef {
+                    hash: blake3::hash(&current).to_hex().to_string(),
+                    length: current.len() as u32,
+                });
+                current.clear();
+                rolling = 0;
             }
-            used += count;
         }
-        if used == 0 {
-            break;
-        }
+    }
+    if !current.is_empty() {
         chunks.push(ChunkRef {
-            hash: blake3::hash(&buffer[..used]).to_hex().to_string(),
-            length: used as u32,
+            hash: blake3::hash(&current).to_hex().to_string(),
+            length: current.len() as u32,
         });
-        if used < buffer.len() {
-            break;
-        }
     }
     Ok(chunks)
 }
@@ -100,27 +116,43 @@ fn previous_chunks(dir: &Path) -> Option<Vec<ChunkRef>> {
 }
 
 fn changed_bytes(previous: &[ChunkRef], current: &[ChunkRef]) -> u64 {
-    let count = previous.len().max(current.len());
-    (0..count)
-        .filter_map(|index| {
-            let old = previous.get(index);
-            let new = current.get(index);
-            if old.map(|chunk| &chunk.hash) == new.map(|chunk| &chunk.hash) {
-                None
-            } else {
-                Some(
-                    u64::from(old.map(|chunk| chunk.length).unwrap_or(0))
-                        .max(u64::from(new.map(|chunk| chunk.length).unwrap_or(0))),
-                )
-            }
-        })
-        .sum()
+    use std::collections::{HashMap, HashSet};
+
+    let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, chunk) in previous.iter().enumerate() {
+        positions.entry(&chunk.hash).or_default().push(index);
+    }
+
+    let mut matched = HashSet::new();
+    let mut last_match = None;
+    let mut changed = 0u64;
+    for chunk in current {
+        let candidate = positions.get(chunk.hash.as_str()).and_then(|indices| {
+            let start = last_match.map_or(0, |last| {
+                indices.partition_point(|index| *index <= last)
+            });
+            indices.get(start).copied()
+        });
+        if let Some(index) = candidate {
+            matched.insert(index);
+            last_match = Some(index);
+        } else {
+            changed = changed.saturating_add(u64::from(chunk.length));
+        }
+    }
+
+    for (index, chunk) in previous.iter().enumerate() {
+        if !matched.contains(&index) {
+            changed = changed.saturating_add(u64::from(chunk.length));
+        }
+    }
+    changed
 }
 
 fn store_diff_chunks(path: &Path, dir: &Path, chunks: &[ChunkRef]) -> Result<u64> {
     let mut input = File::open(path)?;
     let mut stored_bytes = 0u64;
-    let mut buffer = vec![0u8; DIFF_CHUNK_SIZE];
+    let mut buffer = vec![0u8; DIFF_MAX_CHUNK_SIZE];
     for chunk in chunks {
         let length = chunk.length as usize;
         input.read_exact(&mut buffer[..length])?;
