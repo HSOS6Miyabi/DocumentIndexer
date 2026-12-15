@@ -215,7 +215,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<bool> {
 }
 
 #[cfg(windows)]
-fn clone_file(source: &Path, target: &Path) -> Result<()> {
+fn clone_file(source: &Path, target: &Path) -> Result<bool> {
     use std::{
         ffi::OsStr,
         io::{Read, Seek, SeekFrom},
@@ -260,7 +260,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         .create_new(true)
         .open(target)?;
 
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<bool> {
         output.set_len(length)?;
         if length == 0 {
             output.sync_all()?;
