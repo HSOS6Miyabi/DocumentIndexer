@@ -193,6 +193,10 @@ fn store_diff_chunks(path: &Path, dir: &Path, chunks: &[ChunkRef]) -> Result<u64
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let mut existing = File::open(&object)?;
+                ensure!(
+                    existing.metadata()?.len() == length as u64,
+                    "历史版本数据块长度校验失败"
+                );
                 let mut existing_bytes = vec![0u8; length];
                 existing.read_exact(&mut existing_bytes)?;
                 ensure!(
@@ -328,6 +332,14 @@ pub fn capture(path: &Path) -> Result<()> {
     }
 
     let chunks = fingerprint_chunks(path)?;
+    let captured_size = chunks
+        .iter()
+        .map(|chunk| u64::from(chunk.length))
+        .sum::<u64>();
+    ensure!(
+        captured_size == metadata.len(),
+        "文件在创建历史版本时发生了大小变化"
+    );
     let previous = previous_chunks(&dir);
     let changed = previous
         .as_ref()
@@ -395,6 +407,39 @@ pub(crate) fn is_storage_directory(name: &std::ffi::OsStr) -> bool {
     })
 }
 
+fn copy_history_directory(source: &Path, target: &Path) -> Result<()> {
+    fs::create_dir(target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(target, fs::Permissions::from_mode(0o700))?;
+    }
+    let result = (|| -> Result<()> {
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "历史版本目录包含无效条目"
+            );
+            let mut input = File::open(entry.path())?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target.join(entry.file_name()))?;
+            io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+        }
+        #[cfg(unix)]
+        File::open(target)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(target);
+    }
+    result
+}
+
 pub fn relocate(source: &Path, target: &Path) -> Result<()> {
     let source_dir = directory(source)?;
     match fs::symlink_metadata(&source_dir) {
@@ -411,8 +456,42 @@ pub fn relocate(source: &Path, target: &Path) -> Result<()> {
         Ok(_) => anyhow::bail!("目标位置已存在历史版本目录"),
         Err(error) => return Err(error.into()),
     }
-    fs::rename(source_dir, target_dir)?;
-    Ok(())
+    match fs::rename(&source_dir, &target_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            let temporary = target_dir.with_file_name(format!(
+                "{HISTORY_DIR_PREFIX}move-{}",
+                uuid::Uuid::new_v4()
+            ));
+            copy_history_directory(&source_dir, &temporary)?;
+            if let Err(error) = fs::rename(&temporary, &target_dir) {
+                let _ = fs::remove_dir_all(&temporary);
+                return Err(error.into());
+            }
+            if let Err(error) = fs::remove_dir_all(&source_dir) {
+                let _ = fs::remove_dir_all(&target_dir);
+                return Err(error.into());
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn discard(path: &Path) -> Result<()> {
+    let dir = directory(path)?;
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "历史版本目录无效"
+            );
+            fs::remove_dir_all(dir)?;
+            Ok(())
+        }
+    }
 }
 
 pub fn list(path: &Path) -> Result<Vec<Version>> {
