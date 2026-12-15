@@ -287,7 +287,7 @@ struct ShadowCopy {
 #[cfg(windows)]
 fn vss_volume_path(path: &Path) -> Result<(String, PathBuf)> {
     let value = path.to_string_lossy();
-    let value = value.strip_prefix(r"\\?\\").unwrap_or(&value);
+    let value = value.strip_prefix(r"\\?\").unwrap_or(&value);
     let bytes = value.as_bytes();
     ensure!(
         bytes.len() >= 3 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'),
@@ -330,8 +330,7 @@ fn vss_copies(path: &Path) -> Result<Vec<ShadowCopy>> {
 #[cfg(windows)]
 fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
     let requested = uuid::Uuid::parse_str(id)?;
-    let requested = uuid::Uuid::parse_str(id)?;
-    let (drive, relative) = vss_volume_path(path)?;
+    let (_drive, relative) = vss_volume_path(path)?;
     for shadow in vss_copies(path)? {
         let shadow_id = shadow.id.trim_matches(['{', '}']);
         if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
@@ -348,7 +347,6 @@ fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
 
 #[cfg(windows)]
 fn vss_versions(path: &Path) -> Result<Vec<Version>> {
-    let mut versions = Vec::new();
     let mut versions = Vec::new();
     let (_, relative) = vss_volume_path(path)?;
     for shadow in vss_copies(path)? {
