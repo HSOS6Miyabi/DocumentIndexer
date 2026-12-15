@@ -1,4 +1,4 @@
-name: Update Synology dependency lock
+name: Verify Synology integration changes
 
 on:
   push:
@@ -6,13 +6,18 @@ on:
       - feature/file-history-cow
     paths:
       - backend/Cargo.toml
+      - backend/src/**
       - .github/workflows/update-synology-lock.yml
+
+concurrency:
+  group: synology-integration-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  lock:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,12 +25,9 @@ jobs:
           ref: feature/file-history-cow
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
-      # Keep backend formatting and the generated lockfile in one commit.
-      - name: Format backend and resolve dependencies
-        run: |
-          cargo fmt --all --manifest-path backend/Cargo.toml
-          cargo check --manifest-path backend/Cargo.toml --lib
-      - name: Commit lockfile
+      - name: Format Rust sources
+        run: cargo fmt --all --manifest-path backend/Cargo.toml
+      - name: Commit formatting and lockfile updates
         run: |
           if git diff --quiet -- Cargo.lock backend/src; then
             exit 0
@@ -33,7 +35,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.lock backend/src
-          git commit -m "Update lockfile for Synology Drive support"
-          git fetch origin feature/file-history-cow
-          git rebase origin/feature/file-history-cow
+          git commit -m "Format and update Synology integration"
           git push origin HEAD:feature/file-history-cow
+      - name: Verify formatting
+        run: cargo fmt --all --manifest-path backend/Cargo.toml -- --check
+      - name: Compile all targets with the committed lockfile
+        run: cargo check --locked --manifest-path backend/Cargo.toml --all-targets
+      - name: Run backend tests
+        run: cargo test --locked --manifest-path backend/Cargo.toml
