@@ -20,6 +20,7 @@ jobs:
           ref: feature/file-history-cow
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
+      # Keep backend formatting and the generated lockfile in one commit.
       - name: Format backend and resolve dependencies
         run: |
           cargo fmt --all --manifest-path backend/Cargo.toml
