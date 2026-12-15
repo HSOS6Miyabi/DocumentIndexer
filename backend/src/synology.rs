@@ -711,7 +711,7 @@ pub(crate) async fn add_source(
     let remote_path = normalize_remote_path(&request.remote_path)?;
     let credentials = request.connection.credentials()?;
     let stored_credentials = request.connection.stored()?;
-    let requires_otp = matches!(stored_credentials, StoredCredentials::Password { .. })
+    let requires_otp = matches!(&stored_credentials, StoredCredentials::Password { .. })
         && request.connection.otp.is_some();
     let client = connect(
         request.connection.host.clone(),
@@ -827,7 +827,7 @@ pub(crate) async fn sync_source(
     let engine = state.engine.clone();
     let source_id = source.id.clone();
     let root_id = source.root_id.clone();
-    let completed_at = report.completed_at;
+    let completed_at = report.completed_at.clone();
     blocking(move || {
         let mut sources = read_sources(&engine)?;
         let stored = sources
