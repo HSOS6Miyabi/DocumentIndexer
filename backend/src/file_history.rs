@@ -57,6 +57,7 @@ pub fn capture(path: &Path) -> Result<()> {
         file.flush()?;
         file.sync_all()?;
         fs::rename(&temporary, &manifest)?;
+        #[cfg(unix)]
         File::open(&dir)?.sync_all()?;
         Ok(())
     })();
@@ -71,10 +72,11 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
     let dir = directory(path)?;
     let mut versions = Vec::new();
     let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(versions),
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    if let Some(entries) = entries {
     for entry in entries {
         let entry = entry?;
         if entry.path().extension().is_some_and(|ext| ext == "json") {
@@ -83,6 +85,7 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
                 versions.push(manifest.version);
             }
         }
+    }
     }
     #[cfg(windows)]
     versions.extend(vss_versions(path)?);
