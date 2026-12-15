@@ -1427,6 +1427,10 @@ pub(crate) async fn delete_history(
 ) -> ApiResult<StatusCode> {
     blocking(move || {
         state.engine.with_file_operation(|| {
+            ensure!(
+                !state.engine.root_is_read_only(&id)?,
+                "此资料库为只读，不能删除历史版本"
+            );
             let path = selected(&state.engine, &id, &request.path)?;
             crate::file_history::delete(&path, &request.version_id)
         })
