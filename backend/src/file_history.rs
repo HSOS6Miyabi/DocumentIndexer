@@ -777,8 +777,8 @@ mod application_diff_tests {
 
     #[test]
     fn application_diff_reconstructs_original_bytes_and_deduplicates_chunks() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("document.bin");
+        let temporary_directory = tempfile::tempdir().unwrap();
+        let path = temporary_directory.path().join("document.bin");
         let history_dir = directory(&path).unwrap();
         fs::create_dir(&history_dir).unwrap();
         let original = vec![b'A'; DIFF_CHUNK_SIZE + 17];
