@@ -80,9 +80,9 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
     Ok(chunks)
 }
 
-fn previous_chunks(dir: &Path) -> Vec<ChunkRef> {
+fn previous_chunks(dir: &Path) -> Option<Vec<ChunkRef>> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+        return None;
     };
     let mut manifests = entries
         .flatten()
@@ -92,7 +92,7 @@ fn previous_chunks(dir: &Path) -> Vec<ChunkRef> {
         })
         .collect::<Vec<_>>();
     manifests.sort_by_key(|item| std::cmp::Reverse(item.version.created_at));
-    manifests.into_iter().next().map(|item| item.chunks).unwrap_or_default()
+    manifests.into_iter().next().map(|item| item.chunks)
 }
 
 fn changed_bytes(previous: &[ChunkRef], current: &[ChunkRef]) -> u64 {
@@ -131,7 +131,15 @@ fn store_diff_chunks(path: &Path, dir: &Path, chunks: &[ChunkRef]) -> Result<u64
                 output.sync_all()?;
                 stored_bytes += length as u64;
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let mut existing = File::open(&object)?;
+                let mut existing_bytes = vec![0u8; length];
+                existing.read_exact(&mut existing_bytes)?;
+                ensure!(
+                    blake3::hash(&existing_bytes).to_hex().as_str() == chunk.hash,
+                    "历史版本数据块校验失败"
+                );
+            }
             Err(error) => return Err(error.into()),
         }
     }
@@ -252,14 +260,17 @@ pub fn capture(path: &Path) -> Result<()> {
 
     let chunks = fingerprint_chunks(path)?;
     let previous = previous_chunks(&dir);
-    let changed = if previous.is_empty() {
-        metadata.len()
-    } else {
-        changed_bytes(&previous, &chunks)
-    };
+    let changed = previous
+        .as_ref()
+        .map(|previous| changed_bytes(previous, &chunks))
+        .unwrap_or(metadata.len());
     let id = uuid::Uuid::new_v4().to_string();
     let snapshot = dir.join(format!("{id}.cow"));
-    let cow = clone_file(path, &snapshot).unwrap_or(false);
+    let mut cow = clone_file(path, &snapshot).unwrap_or(false);
+    if cow && fingerprint_chunks(path)? != chunks {
+        let _ = fs::remove_file(&snapshot);
+        cow = false;
+    }
     let (source, storage_bytes) = if cow {
         ("filesystem-cow", changed)
     } else {
@@ -377,8 +388,13 @@ pub fn write_version(
             for chunk in manifest.chunks {
                 let object = dir.join(format!(".chunk-{}", chunk.hash));
                 let mut input = File::open(object)?;
-                let copied = io::copy(&mut input.by_ref().take(u64::from(chunk.length)), output)?;
-                ensure!(copied == u64::from(chunk.length), "历史版本数据块不完整");
+                let mut bytes = vec![0u8; chunk.length as usize];
+                input.read_exact(&mut bytes)?;
+                ensure!(
+                    blake3::hash(&bytes).to_hex().as_str() == chunk.hash,
+                    "历史版本数据块校验失败"
+                );
+                output.write_all(&bytes)?;
             }
         } else {
             let snapshot = dir.join(format!("{id}.cow"));
