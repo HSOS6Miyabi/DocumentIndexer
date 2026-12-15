@@ -957,6 +957,20 @@ mod application_diff_tests {
     use super::*;
 
     #[test]
+    fn identical_captures_are_deduplicated_and_history_can_be_discarded() {
+        let temporary_directory = tempfile::tempdir().unwrap();
+        let path = temporary_directory.path().join("document.txt");
+        fs::write(&path, "unchanged content").unwrap();
+
+        capture(&path).unwrap();
+        capture(&path).unwrap();
+        assert_eq!(list(&path).unwrap().len(), 1);
+
+        discard(&path).unwrap();
+        assert!(list(&path).unwrap().is_empty());
+    }
+
+    #[test]
     fn application_diff_reconstructs_original_bytes_and_deduplicates_chunks() {
         let temporary_directory = tempfile::tempdir().unwrap();
         let path = temporary_directory.path().join("document.bin");
