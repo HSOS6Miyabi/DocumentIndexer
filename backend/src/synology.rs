@@ -551,8 +551,9 @@ fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
     };
     #[cfg(not(windows))]
     let file = File::open(path)?;
+    let metadata = file.metadata()?;
     ensure!(
-        file.metadata()?.is_file() && !file.metadata()?.file_type().is_symlink(),
+        metadata.is_file() && !metadata.file_type().is_symlink(),
         "Synology 缓存文件类型发生变化"
     );
     file.set_times(std::fs::FileTimes::new().set_modified(modified))?;
