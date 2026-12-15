@@ -1408,6 +1408,14 @@ pub(crate) async fn restore_history(
                 let mut report = Report::default();
                 let result = (|| -> Result<()> {
                     let path = selected(&state.engine, &id, &request.path)?;
+                    let (history_copy, mut history_file) =
+                        Temporary::create(state.engine.data_directory())?;
+                    crate::file_history::write_version(
+                        &path,
+                        &request.version_id,
+                        &mut history_file,
+                    )?;
+                    history_file.sync_all()?;
                     let expected = ReplacementVersion::capture(&path)?;
                     replace_file(
                         &path,
@@ -1415,11 +1423,8 @@ pub(crate) async fn restore_history(
                         state.engine.data_directory(),
                         &mut report,
                         |output| {
-                            crate::file_history::write_version(
-                                &path,
-                                &request.version_id,
-                                output,
-                            )
+                            io::copy(&mut File::open(&history_copy.0)?, output)?;
+                            Ok(())
                         },
                     )?;
                     report.changed.push(path);
