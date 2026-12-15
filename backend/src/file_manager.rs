@@ -668,8 +668,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                 } else {
                     move_new(&source, &target)?;
                 }
-                if regular_file
-                    && let Err(error) = crate::file_history::relocate(&source, &target)
+                if regular_file && let Err(error) = crate::file_history::relocate(&source, &target)
                 {
                     report.history_errors.push(format!("{path}：{error:#}"));
                 }
