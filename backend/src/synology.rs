@@ -574,10 +574,8 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
     );
     crate::file_history::relocate(source, target)?;
     if case_only_rename {
-        let temporary = source.with_file_name(format!(
-            ".document-indexer-synology-{}",
-            Uuid::new_v4()
-        ));
+        let temporary =
+            source.with_file_name(format!(".document-indexer-synology-{}", Uuid::new_v4()));
         if let Err(error) = fs::rename(source, &temporary) {
             crate::file_history::relocate(target, source)?;
             return Err(error.into());
@@ -586,8 +584,7 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
             let file_rollback = fs::rename(&temporary, source);
             let history_rollback = crate::file_history::relocate(target, source);
             if let Err(rollback) = file_rollback {
-                return Err(anyhow::Error::from(error)
-                    .context(format!("文件回滚失败：{rollback}")));
+                return Err(anyhow::Error::from(error).context(format!("文件回滚失败：{rollback}")));
             }
             if let Err(rollback) = history_rollback {
                 return Err(anyhow::Error::from(error)
@@ -599,8 +596,9 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
     }
     if let Err(error) = fs::rename(source, target) {
         if let Err(rollback) = crate::file_history::relocate(target, source) {
-            return Err(anyhow::Error::from(error)
-                .context(format!("历史版本目录回滚失败：{rollback:#}")));
+            return Err(
+                anyhow::Error::from(error).context(format!("历史版本目录回滚失败：{rollback:#}"))
+            );
         }
         return Err(error.into());
     }
