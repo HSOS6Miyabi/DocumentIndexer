@@ -413,7 +413,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/roots/{id}/history",
-            get(crate::file_manager::history),
+            get(crate::file_manager::history).delete(crate::file_manager::delete_history),
         )
         .route(
             "/api/roots/{id}/history/content",
@@ -422,10 +422,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/roots/{id}/history/restore",
             post(crate::file_manager::restore_history),
-        )
-        .route(
-            "/api/roots/{id}/history",
-            axum::routing::delete(crate::file_manager::delete_history),
         )
         .route("/api/jobs", get(jobs))
         .route("/api/browse", get(browse))
