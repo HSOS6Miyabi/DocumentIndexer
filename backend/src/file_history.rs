@@ -489,7 +489,7 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
     {
         let snapshot = vss_path(path, id)?;
         io::copy(&mut File::open(snapshot)?, output)?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     anyhow::bail!("历史版本不存在")
