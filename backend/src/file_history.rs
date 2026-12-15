@@ -774,7 +774,7 @@ mod tests {
             let versions = list(&path).unwrap();
             assert_eq!(versions.len(), 1);
             assert_eq!(
-                fs::read(version_path(&path, &versions[0].id).unwrap()).unwrap(),
+                read_version(&path, &versions[0].id, 1024).unwrap(),
                 b"original"
             );
             fs::write(&path, "changed").unwrap();
