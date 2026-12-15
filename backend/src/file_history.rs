@@ -468,7 +468,7 @@ fn vss_versions(path: &Path) -> Result<Vec<Version>> {
         let Ok(parsed) = uuid::Uuid::parse_str(&id) else {
             continue;
         };
-        let candidate = PathBuf::from(shadow.device_object).join(relative);
+        let candidate = PathBuf::from(shadow.device_object).join(&relative);
         let Ok(metadata) = fs::metadata(&candidate) else {
             continue;
         };
