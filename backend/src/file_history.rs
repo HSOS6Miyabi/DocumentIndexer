@@ -162,7 +162,6 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
     anyhow::bail!("历史版本不存在")
 }
 
-
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn restore(path: &Path, id: &str) -> Result<()> {
     let snapshot = version_path(path, id)?;
@@ -335,10 +334,7 @@ fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
         let shadow_id = shadow.id.trim_matches(|character| character == '{' || character == '}');
         if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
             let candidate = PathBuf::from(shadow.device_object).join(&relative);
-            ensure!(
-                candidate.is_file(),
-                "卷影副本中不存在该文件"
-            );
+            ensure!(candidate.is_file(), "卷影副本中不存在该文件");
             return Ok(candidate);
         }
     }
