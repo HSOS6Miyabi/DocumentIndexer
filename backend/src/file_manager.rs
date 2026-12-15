@@ -1318,7 +1318,7 @@ pub(crate) async fn history(
     Ok(Json(blocking(move || state.engine.with_file_read(|| {
         let path = selected(&state.engine, &id, &request.path)?;
         crate::file_history::list(&path)
-    })).await??))
+    })).await?))
 }
 
 pub(crate) async fn history_content(
