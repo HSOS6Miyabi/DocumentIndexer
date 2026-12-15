@@ -566,7 +566,12 @@ fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
 }
 
 fn is_case_only_rename(source: &FsPath, target: &FsPath) -> Result<bool> {
-    let same_parent = source.parent() == target.parent();
+    let same_parent = match (source.parent(), target.parent()) {
+        (Some(source_parent), Some(target_parent)) => {
+            fs::canonicalize(source_parent)? == fs::canonicalize(target_parent)?
+        }
+        _ => false,
+    };
     let same_name = source
         .file_name()
         .and_then(|value| value.to_str())
