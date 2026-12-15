@@ -2121,6 +2121,22 @@ mod tests {
     }
 
     #[test]
+    fn recycle_capture_creates_history_for_files_in_a_directory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("folder");
+        fs::create_dir(&source)?;
+        let file = source.join("document.txt");
+        fs::write(&file, "last version")?;
+        let mut report = Report::default();
+
+        capture_history_tree(&source, &mut report);
+
+        assert!(report.history_errors.is_empty());
+        assert_eq!(crate::file_history::list(&file)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn cross_volume_copy_mode_preserves_nested_history_storage() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("source");
