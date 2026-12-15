@@ -37,6 +37,10 @@ struct Manifest {
     chunks: Vec<ChunkRef>,
 }
 
+fn valid_chunk_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn directory(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().context("文件名称无效")?.to_string_lossy();
     let key = blake3::hash(name.as_bytes()).to_hex();
@@ -155,6 +159,7 @@ fn referenced_chunks(dir: &Path) -> Result<std::collections::HashSet<String>> {
         if entry.path().extension().is_some_and(|ext| ext == "json") {
             let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
             for chunk in manifest.chunks {
+                ensure!(valid_chunk_hash(&chunk.hash), "历史版本数据块编号无效");
                 referenced.insert(chunk.hash);
             }
         }
@@ -360,7 +365,8 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
                 let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
                 let content_exists = if manifest.version.source == "application-diff" {
                     manifest.chunks.iter().all(|chunk| {
-                        dir.join(format!(".chunk-{}", chunk.hash)).is_file()
+                        valid_chunk_hash(&chunk.hash)
+                            && dir.join(format!(".chunk-{}", chunk.hash)).is_file()
                     })
                 } else {
                     dir.join(format!("{}.cow", manifest.version.id)).is_file()
@@ -391,7 +397,9 @@ pub fn write_version(
         )?;
         ensure!(manifest.version.id == id, "历史版本信息无效");
         if manifest.version.source == "application-diff" {
+            let mut reconstructed_size = 0u64;
             for chunk in manifest.chunks {
+                ensure!(valid_chunk_hash(&chunk.hash), "历史版本数据块编号无效");
                 let object = dir.join(format!(".chunk-{}", chunk.hash));
                 let mut input = File::open(object)?;
                 let mut bytes = vec![0u8; chunk.length as usize];
@@ -401,10 +409,20 @@ pub fn write_version(
                     "历史版本数据块校验失败"
                 );
                 output.write_all(&bytes)?;
+                reconstructed_size = reconstructed_size.saturating_add(u64::from(chunk.length));
             }
+            ensure!(
+                reconstructed_size == manifest.version.size,
+                "历史版本数据长度与清单不一致"
+            );
         } else {
             let snapshot = dir.join(format!("{id}.cow"));
-            io::copy(&mut File::open(snapshot)?, output)?;
+            let mut input = File::open(snapshot)?;
+            ensure!(
+                input.metadata()?.len() == manifest.version.size,
+                "历史版本文件长度与清单不一致"
+            );
+            io::copy(&mut input, output)?;
         }
         return Ok(());
     }
