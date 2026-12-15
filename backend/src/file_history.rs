@@ -3,11 +3,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 const HISTORY_DIR_PREFIX: &str = ".document-indexer-history-";
+const DIFF_CHUNK_SIZE: usize = 256 * 1024;
+const HISTORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+const HISTORY_MAX_VERSIONS: usize = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Version {
@@ -15,11 +18,23 @@ pub struct Version {
     pub created_at: DateTime<Utc>,
     pub size: u64,
     pub source: String,
+    #[serde(default)]
+    pub changed_bytes: u64,
+    #[serde(default)]
+    pub storage_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ChunkRef {
+    hash: String,
+    length: u32,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: Version,
+    #[serde(default)]
+    chunks: Vec<ChunkRef>,
 }
 
 fn directory(path: &Path) -> Result<PathBuf> {
@@ -36,6 +51,179 @@ fn directory(path: &Path) -> Result<PathBuf> {
         );
     }
     Ok(dir)
+}
+
+fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
+    let mut file = File::open(path)?;
+    let mut chunks = Vec::new();
+    let mut buffer = vec![0u8; DIFF_CHUNK_SIZE];
+    loop {
+        let mut used = 0;
+        while used < buffer.len() {
+            let count = file.read(&mut buffer[used..])?;
+            if count == 0 {
+                break;
+            }
+            used += count;
+        }
+        if used == 0 {
+            break;
+        }
+        chunks.push(ChunkRef {
+            hash: blake3::hash(&buffer[..used]).to_hex().to_string(),
+            length: used as u32,
+        });
+        if used < buffer.len() {
+            break;
+        }
+    }
+    Ok(chunks)
+}
+
+fn previous_chunks(dir: &Path) -> Vec<ChunkRef> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut manifests = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| {
+            serde_json::from_reader::<_, Manifest>(File::open(entry.path()).ok()?).ok()
+        })
+        .collect::<Vec<_>>();
+    manifests.sort_by_key(|item| std::cmp::Reverse(item.version.created_at));
+    manifests.into_iter().next().map(|item| item.chunks).unwrap_or_default()
+}
+
+fn changed_bytes(previous: &[ChunkRef], current: &[ChunkRef]) -> u64 {
+    let count = previous.len().max(current.len());
+    (0..count)
+        .filter_map(|index| {
+            let old = previous.get(index);
+            let new = current.get(index);
+            if old.map(|chunk| &chunk.hash) == new.map(|chunk| &chunk.hash) {
+                None
+            } else {
+                Some(
+                    u64::from(old.map(|chunk| chunk.length).unwrap_or(0))
+                        .max(u64::from(new.map(|chunk| chunk.length).unwrap_or(0))),
+                )
+            }
+        })
+        .sum()
+}
+
+fn store_diff_chunks(path: &Path, dir: &Path, chunks: &[ChunkRef]) -> Result<u64> {
+    let mut input = File::open(path)?;
+    let mut stored_bytes = 0u64;
+    let mut buffer = vec![0u8; DIFF_CHUNK_SIZE];
+    for chunk in chunks {
+        let length = chunk.length as usize;
+        input.read_exact(&mut buffer[..length])?;
+        ensure!(
+            blake3::hash(&buffer[..length]).to_hex().as_str() == chunk.hash,
+            "文件在生成历史版本时发生变化"
+        );
+        let object = dir.join(format!(".chunk-{}", chunk.hash));
+        match OpenOptions::new().write(true).create_new(true).open(&object) {
+            Ok(mut output) => {
+                output.write_all(&buffer[..length])?;
+                output.sync_all()?;
+                stored_bytes += length as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut extra = [0u8; 1];
+    ensure!(input.read(&mut extra)? == 0, "文件在生成历史版本时发生变化");
+    Ok(stored_bytes)
+}
+
+fn referenced_chunks(dir: &Path) -> Result<std::collections::HashSet<String>> {
+    let mut referenced = std::collections::HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|ext| ext == "json") {
+            let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
+            for chunk in manifest.chunks {
+                referenced.insert(chunk.hash);
+            }
+        }
+    }
+    Ok(referenced)
+}
+
+fn collect_orphan_chunks(dir: &Path) -> Result<()> {
+    let referenced = referenced_chunks(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(hash) = name.strip_prefix(".chunk-")
+            && !referenced.contains(hash)
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn estimated_usage(dir: &Path, manifests: &[Manifest]) -> Result<u64> {
+    let mut usage = manifests
+        .iter()
+        .filter(|item| item.version.source == "filesystem-cow")
+        .map(|item| item.version.changed_bytes)
+        .sum::<u64>();
+    let referenced = referenced_chunks(dir)?;
+    for hash in referenced {
+        let object = dir.join(format!(".chunk-{hash}"));
+        if let Ok(metadata) = fs::metadata(object) {
+            usage = usage.saturating_add(metadata.len());
+        }
+    }
+    Ok(usage)
+}
+
+fn prune_history(dir: &Path) -> Result<()> {
+    let mut manifests = fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| serde_json::from_reader::<_, Manifest>(File::open(entry.path()).ok()?).ok())
+        .collect::<Vec<_>>();
+    manifests.sort_by_key(|item| item.version.created_at);
+    while manifests.len() > 1
+        && (manifests.len() > HISTORY_MAX_VERSIONS
+            || estimated_usage(dir, &manifests)? > HISTORY_BUDGET_BYTES)
+    {
+        let newest = manifests
+            .iter()
+            .max_by_key(|item| item.version.created_at)
+            .map(|item| item.version.id.clone())
+            .context("历史版本列表为空")?;
+        let candidate = manifests
+            .iter()
+            .filter(|item| item.version.id != newest)
+            .min_by(|left, right| {
+                left.version
+                    .changed_bytes
+                    .cmp(&right.version.changed_bytes)
+                    .then_with(|| left.version.created_at.cmp(&right.version.created_at))
+            })
+            .map(|item| item.version.id.clone())
+            .context("没有可轮转的历史版本")?;
+        let manifest = dir.join(format!("{candidate}.json"));
+        let stored: Manifest = serde_json::from_reader(File::open(&manifest)?)?;
+        fs::remove_file(&manifest)?;
+        if stored.version.source == "filesystem-cow" {
+            let snapshot = dir.join(format!("{candidate}.cow"));
+            if snapshot.is_file() {
+                fs::remove_file(snapshot)?;
+            }
+        }
+        manifests.retain(|item| item.version.id != candidate);
+    }
+    collect_orphan_chunks(dir)?;
+    Ok(())
 }
 
 pub fn capture(path: &Path) -> Result<()> {
@@ -61,18 +249,32 @@ pub fn capture(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
+
+    let chunks = fingerprint_chunks(path)?;
+    let previous = previous_chunks(&dir);
+    let changed = if previous.is_empty() {
+        metadata.len()
+    } else {
+        changed_bytes(&previous, &chunks)
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let snapshot = dir.join(format!("{id}.cow"));
-    let cow = clone_file(path, &snapshot).context("当前文件系统不支持 CoW 克隆，未创建历史版本")?;
+    let cow = clone_file(path, &snapshot).unwrap_or(false);
+    let (source, storage_bytes) = if cow {
+        ("filesystem-cow", changed)
+    } else {
+        if snapshot.exists() {
+            fs::remove_file(&snapshot)?;
+        }
+        ("application-diff", store_diff_chunks(path, &dir, &chunks)?)
+    };
     let version = Version {
         id: id.clone(),
         created_at: Utc::now(),
         size: metadata.len(),
-        source: if cow {
-            "filesystem-cow".into()
-        } else {
-            "filesystem-copy".into()
-        },
+        source: source.into(),
+        changed_bytes: changed,
+        storage_bytes,
     };
     let manifest = dir.join(format!("{id}.json"));
     let temporary = dir.join(format!(".{id}.tmp"));
@@ -81,13 +283,13 @@ pub fn capture(path: &Path) -> Result<()> {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        serde_json::to_writer(&mut file, &Manifest { version })?;
-        use std::io::Write;
+        serde_json::to_writer(&mut file, &Manifest { version, chunks })?;
         file.flush()?;
         file.sync_all()?;
         fs::rename(&temporary, &manifest)?;
         #[cfg(unix)]
         File::open(&dir)?.sync_all()?;
+        prune_history(&dir)?;
         Ok(())
     })();
     if result.is_err() {
