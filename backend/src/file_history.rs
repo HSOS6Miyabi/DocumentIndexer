@@ -295,6 +295,7 @@ pub fn capture(path: &Path) -> Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(&snapshot);
         let _ = fs::remove_file(&temporary);
+        let _ = collect_orphan_chunks(&dir);
     }
     result
 }
@@ -340,9 +341,14 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
             let entry = entry?;
             if entry.path().extension().is_some_and(|ext| ext == "json") {
                 let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
-                if uuid::Uuid::parse_str(&manifest.version.id).is_ok()
-                    && dir.join(format!("{}.cow", manifest.version.id)).is_file()
-                {
+                let content_exists = if manifest.version.source == "application-diff" {
+                    manifest.chunks.iter().all(|chunk| {
+                        dir.join(format!(".chunk-{}", chunk.hash)).is_file()
+                    })
+                } else {
+                    dir.join(format!("{}.cow", manifest.version.id)).is_file()
+                };
+                if uuid::Uuid::parse_str(&manifest.version.id).is_ok() && content_exists {
                     versions.push(manifest.version);
                 }
             }
@@ -391,9 +397,17 @@ pub fn write_version(
 }
 
 pub fn read_version(path: &Path, id: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    let version = list(path)?
+        .into_iter()
+        .find(|version| version.id == id)
+        .context("历史版本不存在")?;
+    ensure!(
+        version.size <= limit as u64,
+        "历史版本超过允许的读取大小"
+    );
+    let mut bytes = Vec::with_capacity(version.size as usize);
     write_version(path, id, &mut bytes)?;
-    ensure!(bytes.len() <= limit, "历史版本超过允许的读取大小");
+    ensure!(bytes.len() as u64 == version.size, "历史版本内容长度不匹配");
     Ok(bytes)
 }
 
@@ -713,6 +727,8 @@ fn vss_versions(path: &Path) -> Result<Vec<Version>> {
             created_at: date,
             size: metadata.len(),
             source: "vss".into(),
+            changed_bytes: 0,
+            storage_bytes: 0,
         });
     }
     Ok(versions)
