@@ -572,25 +572,29 @@ fn is_case_only_rename(source: &FsPath, target: &FsPath) -> Result<bool> {
         }
         _ => false,
     };
-    let same_name = source
+    let names = source
         .file_name()
         .and_then(|value| value.to_str())
-        .zip(target.file_name().and_then(|value| value.to_str()))
-        .is_some_and(|(source_name, target_name)| {
-            source_name != target_name && source_name.to_lowercase() == target_name.to_lowercase()
-        });
+        .zip(target.file_name().and_then(|value| value.to_str()));
+    let Some((source_name, target_name)) = names else {
+        return Ok(false);
+    };
+    let same_name = source_name != target_name
+        && source_name.to_lowercase() == target_name.to_lowercase();
     if !same_parent || !same_name || !target.exists() {
         return Ok(false);
     }
-    let target_name = target
-        .file_name()
-        .and_then(|value| value.to_str())
-        .context("Synology 目标文件名称无效")?;
-    let has_distinct_target_entry =
-        fs::read_dir(target.parent().context("Synology 目标文件没有上级目录")?)?
-            .filter_map(std::result::Result::ok)
-            .any(|entry| entry.file_name().to_str() == Some(target_name));
-    if has_distinct_target_entry {
+    let parent = target.parent().context("Synology 目标文件没有上级目录")?;
+    let matching_entries = fs::read_dir(parent)?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_lowercase() == source_name.to_lowercase())
+        })
+        .count();
+    if matching_entries != 1 {
         return Ok(false);
     }
     Ok(same_file::is_same_file(source, target)?)
