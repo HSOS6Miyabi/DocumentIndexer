@@ -1365,14 +1365,8 @@ pub(crate) async fn history_content(
                     .into_iter()
                     .find(|item| item.id == request.version_id)
                     .context("历史版本不存在")?;
-                let snapshot = crate::file_history::version_path(&path, &version.id)?;
-                let file = File::open(snapshot)?;
-                let mut bytes = Vec::new();
-                file.take((TEXT_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-                ensure!(
-                    bytes.len() <= TEXT_LIMIT,
-                    "历史版本超过 2 MiB，无法在线预览"
-                );
+                let bytes = crate::file_history::read_version(&path, &version.id, TEXT_LIMIT)
+                    .context("历史版本超过 2 MiB，或无法读取历史版本内容")?;
                 let content =
                     String::from_utf8(bytes).context("该历史版本不是 UTF-8 文本，无法在线预览")?;
                 Ok(HistoryContent { version, content })
@@ -1414,7 +1408,6 @@ pub(crate) async fn restore_history(
                 let mut report = Report::default();
                 let result = (|| -> Result<()> {
                     let path = selected(&state.engine, &id, &request.path)?;
-                    let snapshot = crate::file_history::version_path(&path, &request.version_id)?;
                     let expected = ReplacementVersion::capture(&path)?;
                     replace_file(
                         &path,
@@ -1422,8 +1415,11 @@ pub(crate) async fn restore_history(
                         state.engine.data_directory(),
                         &mut report,
                         |output| {
-                            io::copy(&mut File::open(snapshot)?, output)?;
-                            Ok(())
+                            crate::file_history::write_version(
+                                &path,
+                                &request.version_id,
+                                output,
+                            )
                         },
                     )?;
                     report.changed.push(path);
