@@ -418,6 +418,47 @@ fn relative_from_key(key: &str) -> Result<PathBuf> {
     Ok(relative)
 }
 
+fn existing_file_path(root: &FsPath, relative: &FsPath) -> Result<Option<PathBuf>> {
+    let mut current = root.to_path_buf();
+    let parent = relative.parent().unwrap_or_else(|| FsPath::new(""));
+    for component in parent.components() {
+        let Component::Normal(name) = component else {
+            bail!("Synology 同步清单包含无效目录成分");
+        };
+        file_manager::validate_name(
+            name.to_str().context("Synology 目录名称需要使用有效的 Unicode 字符")?,
+        )?;
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "本地同步目录包含符号链接或非目录条目：{}",
+                current.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let name = relative
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("Synology 文件名称无效")?;
+    file_manager::validate_name(name)?;
+    current.push(name);
+    match fs::symlink_metadata(&current) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "本地同步目标不是普通文件：{}",
+                current.display()
+            );
+            Ok(Some(current))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn safe_file_path(root: &FsPath, relative: &FsPath) -> Result<PathBuf> {
     let parent = relative.parent().unwrap_or_else(|| FsPath::new(""));
     let directory = safe_directory(root, parent)?;
@@ -609,10 +650,8 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
             && let Some(old_key) = previous_by_id.get(&remote.node.file_id)
             && old_key != &key
         {
-            let old_path = root.join(relative_from_key(old_key)?);
-            if let Ok(metadata) = fs::symlink_metadata(&old_path)
-                && metadata.is_file()
-                && !metadata.file_type().is_symlink()
+            if let Some(old_path) =
+                existing_file_path(&root, &relative_from_key(old_key)?)?
             {
                 move_cached_file(&old_path, &target)?;
                 moved_old_paths.insert(old_key.clone());
@@ -652,21 +691,13 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
         if current_paths.contains(old_key) || moved_old_paths.contains(old_key) {
             continue;
         }
-        let old_path = root.join(relative_from_key(old_key)?);
-        match fs::symlink_metadata(&old_path) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                fs::remove_file(&old_path)?;
-                crate::file_history::discard(&old_path)?;
-                removed += 1;
-            }
-            Ok(_) => bail!(
-                "待移除的 Synology 缓存路径类型发生变化：{}",
-                old_path.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                crate::file_history::discard(&old_path)?;
-            }
-            Err(error) => return Err(error.into()),
+        let relative = relative_from_key(old_key)?;
+        if let Some(old_path) = existing_file_path(&root, &relative)? {
+            fs::remove_file(&old_path)?;
+            crate::file_history::discard(&old_path)?;
+            removed += 1;
+        } else {
+            crate::file_history::discard(&root.join(relative))?;
         }
     }
 
@@ -855,13 +886,17 @@ pub(crate) async fn delete_source(
             .position(|source| source.id == id)
             .context("Synology 资料库不存在")?;
         let source = sources.remove(index);
-        engine.remove_root(&source.root_id)?;
+        let original_sources = read_sources(&engine)?;
         write_sources(&engine, &sources)?;
-        match fs::remove_file(manifest_path(&engine, &source.id)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if let Err(error) = engine.remove_root(&source.root_id) {
+            if let Err(rollback) = write_sources(&engine, &original_sources) {
+                return Err(error.context(format!(
+                    "恢复 Synology 资料库配置失败：{rollback:#}"
+                )));
+            }
+            return Err(error);
         }
+        let _ = fs::remove_file(manifest_path(&engine, &source.id));
         Ok(SourceInfo::from(&source))
     })
     .await?;
