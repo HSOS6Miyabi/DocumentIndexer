@@ -44,6 +44,7 @@ type Props = {
   clipboard: FileClipboard | null;
   onClipboard: (clipboard: FileClipboard | null) => void;
   disabled: boolean;
+  readOnly: boolean;
   onBusy: (busy: boolean) => void;
   onChanged: () => Promise<void>;
 };
@@ -72,7 +73,7 @@ function errors(report: FileOperationReport) {
 }
 
 export default function FileManager(props: Props) {
-  const { root, roots, path, entries, selection, onSelection, clipboard, onClipboard, disabled, onBusy, onChanged, onOpenEntry, onDropTarget } = props;
+  const { root, roots, path, entries, selection, onSelection, clipboard, onClipboard, disabled, readOnly, onBusy, onChanged, onOpenEntry, onDropTarget } = props;
   const selectedPaths = new Set(selection);
   const selected = entries.filter((entry) => selectedPaths.has(entry.path));
   const single = selected.length === 1 ? selected[0] : null;
@@ -563,7 +564,7 @@ export default function FileManager(props: Props) {
     absolute_path: root.path + (path ? '/' + path : ''), kind: 'directory',
     document_id: null, extension: '', size: null, modified_at: null,
   };
-  const menuGroups: FileMenuItem[][] = [
+  const editableMenuGroups: FileMenuItem[][] = [
     menu?.entry ? [
       ...(single ? [{ label: single.kind === 'directory' ? '打开文件夹' : '预览文件', icon: <FolderOpen size={16} />,
         disabled: single.kind === 'symlink' || (single.kind === 'file' && !single.document_id && !canPreviewFile(single.extension)),
@@ -621,6 +622,43 @@ export default function FileManager(props: Props) {
       { label: '属性与权限', icon: <Info size={16} />, action: () => open('properties') },
     ] : [],
   ];
+  const menuGroups: FileMenuItem[][] = readOnly
+    ? menu?.entry
+      ? [
+          [
+            ...(single ? [{
+              label: single.kind === 'directory' ? '打开文件夹' : '预览文件',
+              icon: <FolderOpen size={16} />,
+              disabled: single.kind === 'symlink' || (single.kind === 'file' && !single.document_id && !canPreviewFile(single.extension)),
+              action: () => onOpenEntry(single),
+            }] : []),
+            {
+              label: single?.kind === 'directory' ? '下载文件夹（ZIP）' : selected.length > 1 ? '打包下载（ZIP）' : '下载文件',
+              icon: <ArrowDownToLine size={16} />,
+              disabled: selected.some((entry) => entry.kind === 'symlink'),
+              action: () => download(),
+            },
+          ],
+          ...(single?.kind === 'file' ? [[
+            { label: '历史版本', icon: <RotateCcw size={16} />, action: () => open('history') },
+          ]] : []),
+          ...(single ? [[
+            { label: '复制路径', icon: <Copy size={16} />, action: async () => {
+              try {
+                await navigator.clipboard.writeText(single.absolute_path);
+                setMessage('已复制文件路径');
+                setIssues([]);
+              } catch {
+                setIssues(['无法访问系统剪贴板，请在文件属性中复制路径。']);
+              }
+            } },
+          ]] : []),
+        ]
+      : [[
+          { label: '下载当前文件夹（ZIP）', icon: <ArrowDownToLine size={16} />, action: () => download([currentDirectory]) },
+        ]]
+    : editableMenuGroups;
+
   const labels: Record<Dialog, string> = {
     history: '文件历史版本', file: '新建文件', folder: '新建文件夹', rename: '重命名', duplicate: '创建副本', delete: '永久删除',
     copy: '复制到目录', move: '移动到目录', edit: '编辑原始文本', replace: '替换原始文件',
@@ -637,11 +675,11 @@ export default function FileManager(props: Props) {
         title={menu.entry ? selected.length > 1 ? '已选择 ' + selected.length + ' 项' : menu.entry.name : '当前目录：' + currentDirectory.name}
         groups={menuGroups} onClose={() => setMenu(null)} />}
       <div className="file-actions directory-actions">
-        <Button variant="secondary" disabled={blocked} onClick={() => open('folder')}><FolderPlus size={16} />新建文件夹</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => open('file')}><FilePlus2 size={16} />新建文件</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => chooseUpload(false)}><Upload size={16} />上传文件</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => chooseUpload(true)}><FolderOpen size={16} />上传文件夹</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => open('trash')}><ArchiveRestore size={16} />回收站</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => open('folder')}><FolderPlus size={16} />新建文件夹</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => open('file')}><FilePlus2 size={16} />新建文件</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => chooseUpload(false)}><Upload size={16} />上传文件</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => chooseUpload(true)}><FolderOpen size={16} />上传文件夹</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => open('trash')}><ArchiveRestore size={16} />回收站</Button>
         <input hidden multiple type="file" aria-label="选择上传文件" ref={fileInput} onChange={(event) => {
           const files = Array.from(event.target.files || []);
           event.target.value = '';
@@ -751,7 +789,7 @@ export default function FileManager(props: Props) {
                       <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : version.source === 'application-diff' ? '应用级增量 Diff' : version.source === 'filesystem-copy' ? '历史文件副本' : '文件系统 CoW'} · 变化 {version.changed_bytes.toLocaleString()} B · 占用约 {version.storage_bytes.toLocaleString()} B</small></span>
                       <div className="file-actions">
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void previewHistory(version)}>预览</Button>
-                        <Button type="button" variant="secondary" disabled={busy} onClick={() => void restoreHistory(version)}>恢复</Button>
+                        <Button type="button" variant="secondary" disabled={busy || readOnly} onClick={() => void restoreHistory(version)}>恢复</Button>
                         {version.source !== 'vss' && <Button type="button" variant="ghost" disabled={busy} onClick={() => void deleteHistory(version)}>删除</Button>}
                       </div>
                     </div>
