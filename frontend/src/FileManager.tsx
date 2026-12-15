@@ -695,7 +695,7 @@ export default function FileManager(props: Props) {
         <label><input ref={selectAllRef} type="checkbox" checked={all} disabled={blocked || !entries.length} onChange={(event) => onSelection(event.target.checked ? entries.map((entry) => entry.path) : [])} />选择已显示的文件（{selected.length}）</label>
         {clipboard && (
           <div className="file-actions">
-            <Button variant="secondary" disabled={blocked || !roots.some((item) => item.id === clipboard.root_id)} onClick={() => void run(async () => {
+            <Button variant="secondary" disabled={blocked || readOnly || !roots.some((item) => item.id === clipboard.root_id)} onClick={() => void run(async () => {
               await finish(await transfer(clipboard, root.id, path));
             })}><ClipboardPaste size={16} />粘贴 {clipboard.paths.length} 项</Button>
             <Button variant="ghost" disabled={blocked} aria-label="清空文件剪贴板" onClick={() => onClipboard(null)}><X size={15} /></Button>
@@ -705,7 +705,7 @@ export default function FileManager(props: Props) {
       {selected.length > 0 && (
         <div className="file-actions selection-actions">
           <Button variant="secondary" disabled={!selected.length || blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={() => download()}><ArrowDownToLine size={15} />下载</Button>
-          <Button variant="secondary" disabled={!selected.length || blocked} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
+          <Button variant="secondary" disabled={!selected.length || blocked || readOnly} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
           <Button variant="secondary" disabled={!selected.length || blocked} aria-haspopup="menu" onClick={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();
             setMenu({ x: rect.left, y: rect.bottom + 4, entry: selected[0] });
