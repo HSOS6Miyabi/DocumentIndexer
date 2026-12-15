@@ -215,7 +215,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     struct DuplicateExtentsData {
-        file_handle: isize,
+        file_handle: *mut std::ffi::c_void,
         source_file_offset: i64,
         target_file_offset: i64,
         byte_count: i64,
@@ -223,7 +223,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
     #[link(name = "Kernel32")]
     unsafe extern "system" {
         fn DeviceIoControl(
-            device: isize,
+            device: *mut std::ffi::c_void,
             control_code: u32,
             input: *mut std::ffi::c_void,
             input_size: u32,
@@ -247,7 +247,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         return Ok(());
     }
     let mut data = DuplicateExtentsData {
-        file_handle: input.as_raw_handle() as isize,
+        file_handle: input.as_raw_handle() as *mut std::ffi::c_void,
         source_file_offset: 0,
         target_file_offset: 0,
         byte_count: i64::try_from(length)?,
@@ -255,7 +255,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
     let mut returned = 0u32;
     let result = unsafe {
         DeviceIoControl(
-            output.as_raw_handle() as isize,
+            output.as_raw_handle() as *mut std::ffi::c_void,
             FSCTL_DUPLICATE_EXTENTS_TO_FILE,
             (&mut data as *mut DuplicateExtentsData).cast(),
             std::mem::size_of::<DuplicateExtentsData>() as u32,
@@ -285,15 +285,21 @@ struct ShadowCopy {
 }
 
 #[cfg(windows)]
+fn vss_volume_path(path: &Path) -> Result<(String, PathBuf)> {
+    let value = path.to_string_lossy();
+    let value = value.strip_prefix(r"\\?\\").unwrap_or(&value);
+    let bytes = value.as_bytes();
+    ensure!(
+        bytes.len() >= 3 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'),
+        "VSS 仅支持本地盘符路径"
+    );
+    Ok((value[..2].to_owned(), PathBuf::from(&value[3..])))
+}
+
+#[cfg(windows)]
 fn vss_copies(path: &Path) -> Result<Vec<ShadowCopy>> {
     use std::process::Command;
-    let drive = path
-        .components()
-        .next()
-        .context("无法确定文件所在卷")?
-        .as_os_str()
-        .to_string_lossy()
-        .to_string();
+    let (drive, _) = vss_volume_path(path)?;
     let script = format!(
         "$d='{}'; $v=Get-CimInstance Win32_Volume | Where-Object {{$_.DriveLetter -eq $d}}; if ($v) {{ @(Get-CimInstance Win32_ShadowCopy | Where-Object {{$_.VolumeName -eq $v.DeviceID}} | Select-Object ID,DeviceObject,InstallDate) | ConvertTo-Json -Compress }}",
         drive.replace("'", "''")
@@ -324,15 +330,8 @@ fn vss_copies(path: &Path) -> Result<Vec<ShadowCopy>> {
 #[cfg(windows)]
 fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
     let requested = uuid::Uuid::parse_str(id)?;
-    let drive = path
-        .components()
-        .next()
-        .context("无法确定文件所在卷")?
-        .as_os_str()
-        .to_string_lossy()
-        .to_string();
-    let root = PathBuf::from(format!("{}\\", drive));
-    let relative = path.strip_prefix(&root).context("文件不在卷根目录下")?;
+    let requested = uuid::Uuid::parse_str(id)?;
+    let (drive, relative) = vss_volume_path(path)?;
     for shadow in vss_copies(path)? {
         let shadow_id = shadow.id.trim_matches(['{', '}']);
         if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
@@ -350,11 +349,8 @@ fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
 #[cfg(windows)]
 fn vss_versions(path: &Path) -> Result<Vec<Version>> {
     let mut versions = Vec::new();
-    let drive = path.components().next().context("无法确定文件所在卷")?.as_os_str().to_string_lossy().to_string();
-    let root = PathBuf::from(format!("{}\\", drive));
-    let Ok(relative) = path.strip_prefix(&root) else {
-        return Ok(versions);
-    };
+    let mut versions = Vec::new();
+    let (_, relative) = vss_volume_path(path)?;
     for shadow in vss_copies(path)? {
         let id = shadow.id.trim_matches(['{', '}']).to_ascii_lowercase();
         let Ok(parsed) = uuid::Uuid::parse_str(&id) else {
