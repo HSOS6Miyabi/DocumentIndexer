@@ -902,3 +902,49 @@ pub(crate) async fn delete_source(
     .await?;
     Ok(Json(removed))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_paths_reject_traversal_components() {
+        assert!(relative_from_key("../outside.txt").is_err());
+        assert!(relative_from_key("folder/../../outside.txt").is_err());
+        assert!(relative_from_key("/absolute.txt").is_err());
+        assert!(relative_from_key("folder\\\\outside.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_file_lookup_refuses_symlinked_parent_directories() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().join("cache");
+        let outside = temporary.path().join("outside");
+        fs::create_dir(&root)?;
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("secret.txt"), "private")?;
+        symlink(&outside, root.join("linked"))?;
+
+        assert!(existing_file_path(&root, FsPath::new("linked/secret.txt")).is_err());
+        assert!(existing_file_path(&root, FsPath::new("missing/secret.txt"))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_file_lookup_accepts_only_regular_files() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        fs::write(root.join("document.txt"), "content")?;
+
+        assert_eq!(
+            existing_file_path(root, FsPath::new("document.txt"))?,
+            Some(root.join("document.txt"))
+        );
+        assert!(existing_file_path(root, FsPath::new("missing.txt"))?.is_none());
+        Ok(())
+    }
+}
+
