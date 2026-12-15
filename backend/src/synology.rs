@@ -566,17 +566,41 @@ fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
 }
 
 fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
+    let case_only_rename = target.exists() && same_file::is_same_file(source, target)?;
     ensure!(
-        !target.exists(),
+        !target.exists() || case_only_rename,
         "Synology 目标路径已存在：{}",
         target.display()
     );
     crate::file_history::relocate(source, target)?;
+    if case_only_rename {
+        let temporary = source.with_file_name(format!(
+            ".document-indexer-synology-{}",
+            Uuid::new_v4()
+        ));
+        if let Err(error) = fs::rename(source, &temporary) {
+            crate::file_history::relocate(target, source)?;
+            return Err(error.into());
+        }
+        if let Err(error) = fs::rename(&temporary, target) {
+            let file_rollback = fs::rename(&temporary, source);
+            let history_rollback = crate::file_history::relocate(target, source);
+            if let Err(rollback) = file_rollback {
+                return Err(anyhow::Error::from(error)
+                    .context(format!("文件回滚失败：{rollback}")));
+            }
+            if let Err(rollback) = history_rollback {
+                return Err(anyhow::Error::from(error)
+                    .context(format!("历史版本目录回滚失败：{rollback:#}")));
+            }
+            return Err(error.into());
+        }
+        return Ok(());
+    }
     if let Err(error) = fs::rename(source, target) {
         if let Err(rollback) = crate::file_history::relocate(target, source) {
-            return Err(
-                anyhow::Error::from(error).context(format!("历史版本目录回滚失败：{rollback:#}"))
-            );
+            return Err(anyhow::Error::from(error)
+                .context(format!("历史版本目录回滚失败：{rollback:#}")));
         }
         return Err(error.into());
     }
@@ -781,14 +805,17 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
     for remote in &files {
         let key = relative_key(&remote.relative_path)?;
         let target = safe_file_path(&root, &remote.relative_path)?;
-        if !target.exists()
-            && let Some(Some(old_key)) = previous_by_id.get(&remote.node.file_id)
+        if let Some(Some(old_key)) = previous_by_id.get(&remote.node.file_id)
             && old_key != &key
             && let Some(old_path) = existing_file_path(&root, &relative_from_key(old_key)?)?
         {
-            move_cached_file(&old_path, &target)?;
-            moved_old_paths.insert(old_key.clone());
-            moved += 1;
+            let target_is_same_file =
+                target.exists() && same_file::is_same_file(&old_path, &target)?;
+            if !target.exists() || target_is_same_file {
+                move_cached_file(&old_path, &target)?;
+                moved_old_paths.insert(old_key.clone());
+                moved += 1;
+            }
         }
     }
 
@@ -929,6 +956,27 @@ mod tests {
             std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified + 2)),
         )?;
         assert!(!cached_file_matches(&path, &entry)?);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn case_only_remote_renames_preserve_cached_file_history() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("Document.txt");
+        let target = temporary.path().join("document.txt");
+        fs::write(&source, "cached version")?;
+        crate::file_history::capture(&source)?;
+        if !target.exists() || !same_file::is_same_file(&source, &target)? {
+            return Ok(());
+        }
+        move_cached_file(&source, &target)?;
+        let names = fs::read_dir(temporary.path())?
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect::<Vec<_>>();
+        assert!(names.iter().any(|name| name == "document.txt"));
+        assert_eq!(crate::file_history::list(&target)?.len(), 1);
         Ok(())
     }
 
