@@ -1269,7 +1269,9 @@ fn replace_file(
     file.sync_all()?;
     expected.verify(path)?;
     if let Err(error) = crate::file_history::capture(path) {
-        report.history_errors.push(format!("{}：{error:#}", path.display()));
+        report
+            .history_errors
+            .push(format!("{}：{error:#}", path.display()));
     }
     let mut original = OpenOptions::new().read(true).write(true).open(path)?;
     ensure!(
@@ -1318,10 +1320,15 @@ pub(crate) async fn history(
     Path(id): Path<String>,
     Query(request): Query<HistoryRequest>,
 ) -> ApiResult<Json<Vec<crate::file_history::Version>>> {
-    Ok(Json(blocking(move || state.engine.with_file_read(|| {
-        let path = selected(&state.engine, &id, &request.path)?;
-        crate::file_history::list(&path)
-    })).await?))
+    Ok(Json(
+        blocking(move || {
+            state.engine.with_file_read(|| {
+                let path = selected(&state.engine, &id, &request.path)?;
+                crate::file_history::list(&path)
+            })
+        })
+        .await?,
+    ))
 }
 
 pub(crate) async fn history_content(
@@ -1329,21 +1336,31 @@ pub(crate) async fn history_content(
     Path(id): Path<String>,
     Query(request): Query<HistoryRestoreRequest>,
 ) -> ApiResult<Json<HistoryContent>> {
-    Ok(Json(blocking(move || state.engine.with_file_read(|| {
-        let path = selected(&state.engine, &id, &request.path)?;
-        let version = crate::file_history::list(&path)?.into_iter()
-            .find(|item| item.id == request.version_id)
-            .context("历史版本不存在")?;
-        let snapshot = crate::file_history::version_path(&path, &version.id)?;
-        let file = File::open(snapshot)?;
-        let mut bytes = Vec::new();
-        file.take((TEXT_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= TEXT_LIMIT, "历史版本超过 2 MiB，无法在线预览");
-        let content = String::from_utf8(bytes).context("该历史版本不是 UTF-8 文本，无法在线预览")?;
-        Ok(HistoryContent { version, content })
-    })).await?))
+    Ok(Json(
+        blocking(move || {
+            state.engine.with_file_read(|| {
+                let path = selected(&state.engine, &id, &request.path)?;
+                let version = crate::file_history::list(&path)?
+                    .into_iter()
+                    .find(|item| item.id == request.version_id)
+                    .context("历史版本不存在")?;
+                let snapshot = crate::file_history::version_path(&path, &version.id)?;
+                let file = File::open(snapshot)?;
+                let mut bytes = Vec::new();
+                file.take((TEXT_LIMIT + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() <= TEXT_LIMIT,
+                    "历史版本超过 2 MiB，无法在线预览"
+                );
+                let content = String::from_utf8(bytes)
+                    .context("该历史版本不是 UTF-8 文本，无法在线预览")?;
+                Ok(HistoryContent { version, content })
+            })
+        })
+        .await?,
+    ))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct HistoryDeleteRequest {
@@ -1356,10 +1373,13 @@ pub(crate) async fn delete_history(
     Path(id): Path<String>,
     Json(request): Json<HistoryDeleteRequest>,
 ) -> ApiResult<StatusCode> {
-    blocking(move || state.engine.with_file_operation(|| {
-        let path = selected(&state.engine, &id, &request.path)?;
-        crate::file_history::delete(&path, &request.version_id)
-    })).await?;
+    blocking(move || {
+        state.engine.with_file_operation(|| {
+            let path = selected(&state.engine, &id, &request.path)?;
+            crate::file_history::delete(&path, &request.version_id)
+        })
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1368,28 +1388,37 @@ pub(crate) async fn restore_history(
     Path(id): Path<String>,
     Json(request): Json<HistoryRestoreRequest>,
 ) -> ApiResult<Json<Report>> {
-    Ok(Json(blocking(move || {
-        let mut report = state.engine.with_file_operation(|| {
-            let mut report = Report::default();
-            let result = (|| -> Result<()> {
-                let path = selected(&state.engine, &id, &request.path)?;
-                let snapshot = crate::file_history::version_path(&path, &request.version_id)?;
-                let expected = ReplacementVersion::capture(&path)?;
-                replace_file(&path, expected, state.engine.data_directory(), &mut report, |output| {
-                    io::copy(&mut File::open(snapshot)?, output)?;
+    Ok(Json(
+        blocking(move || {
+            let mut report = state.engine.with_file_operation(|| {
+                let mut report = Report::default();
+                let result = (|| -> Result<()> {
+                    let path = selected(&state.engine, &id, &request.path)?;
+                    let snapshot = crate::file_history::version_path(&path, &request.version_id)?;
+                    let expected = ReplacementVersion::capture(&path)?;
+                    replace_file(
+                        &path,
+                        expected,
+                        state.engine.data_directory(),
+                        &mut report,
+                        |output| {
+                            io::copy(&mut File::open(snapshot)?, output)?;
+                            Ok(())
+                        },
+                    )?;
+                    report.changed.push(path);
                     Ok(())
-                })?;
-                report.changed.push(path);
-                Ok(())
-            })();
-            report.record(request.path, result);
+                })();
+                report.record(request.path, result);
+                Ok(report)
+            })?;
+            if let Err(error) = update_indexes(&state, &mut report) {
+                report.index_errors.push(format!("{error:#}"));
+            }
             Ok(report)
-        })?;
-        if let Err(error) = update_indexes(&state, &mut report) {
-            report.index_errors.push(format!("{error:#}"));
-        }
-        Ok(report)
-    }).await?))
+        })
+        .await?,
+    ))
 }
 
 pub(crate) async fn write_text(
