@@ -706,8 +706,14 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
     }
 
     let mut current = HashMap::new();
+    let mut current_file_ids = HashSet::new();
     for remote in &files {
         ensure!(!remote.node.file_id.is_empty(), "Synology 文件缺少 file_id");
+        ensure!(
+            current_file_ids.insert(remote.node.file_id.clone()),
+            "Synology 文件列表包含重复 file_id：{}",
+            remote.node.file_id
+        );
         let key = relative_key(&remote.relative_path)?;
         ensure!(
             !current.contains_key(&key),
@@ -922,7 +928,11 @@ pub(crate) async fn add_source(
     let credentials = request.connection.credentials()?;
     let stored_credentials = request.connection.stored()?;
     let requires_otp = matches!(&stored_credentials, StoredCredentials::Password { .. })
-        && request.connection.otp.is_some();
+        && request
+            .connection
+            .otp
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
     let client = connect(
         request.connection.host.clone(),
         request.connection.port,
