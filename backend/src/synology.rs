@@ -765,7 +765,8 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
                 .and_then(|old_key| previous.entries.get(old_key))
         });
         let unchanged = if let Some(entry) = previous_entry {
-            let remote_content_unchanged = if !entry.hash.is_empty() && !remote.node.hash.is_empty() {
+            let remote_content_unchanged = if !entry.hash.is_empty() && !remote.node.hash.is_empty()
+            {
                 entry.hash == remote.node.hash && entry.size == remote.node.file_size
             } else {
                 entry.file_id == remote.node.file_id
@@ -866,7 +867,8 @@ mod tests {
     }
 
     #[test]
-    fn cached_file_validation_detects_content_changes_even_when_size_and_mtime_match() -> Result<()> {
+    fn cached_file_validation_detects_content_changes_even_when_size_and_mtime_match() -> Result<()>
+    {
         let temporary = tempfile::tempdir()?;
         let path = temporary.path().join("document.txt");
         fs::write(&path, "original")?;
