@@ -45,6 +45,12 @@ fn valid_chunk_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn valid_chunk(chunk: &ChunkRef) -> bool {
+    valid_chunk_hash(&chunk.hash)
+        && chunk.length > 0
+        && chunk.length as usize <= DIFF_MAX_CHUNK_SIZE
+}
+
 fn directory(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().context("文件名称无效")?.to_string_lossy();
     let key = blake3::hash(name.as_bytes()).to_hex();
@@ -210,7 +216,7 @@ fn referenced_chunks(dir: &Path) -> Result<std::collections::HashSet<String>> {
         if entry.path().extension().is_some_and(|ext| ext == "json") {
             let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
             for chunk in manifest.chunks {
-                ensure!(valid_chunk_hash(&chunk.hash), "历史版本数据块编号无效");
+                ensure!(valid_chunk(&chunk), "历史版本数据块信息无效");
                 referenced.insert(chunk.hash);
             }
         }
@@ -425,7 +431,7 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
                 let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
                 let content_exists = if manifest.version.source == "application-diff" {
                     manifest.chunks.iter().all(|chunk| {
-                        valid_chunk_hash(&chunk.hash)
+                        valid_chunk(chunk)
                             && dir.join(format!(".chunk-{}", chunk.hash)).is_file()
                     })
                 } else {
