@@ -301,7 +301,8 @@ export default function LibraryExplorer({
               onSelection={setSelection}
               clipboard={clipboard}
               onClipboard={onClipboard}
-              disabled={busy || root.read_only}
+              disabled={busy}
+              readOnly={root.read_only}
               onBusy={(active) => { setManaging(active); onOperationStateChange(active); }}
               onChanged={async () => {
                 setSelection([]);
