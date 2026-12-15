@@ -247,9 +247,9 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
     }
 
     const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
-    let input = File::open(source)?;
+    let mut input = File::open(source)?;
     let length = input.metadata()?.len();
-    let output = OpenOptions::new()
+    let mut output = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
@@ -327,11 +327,9 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         }
 
         if aligned_length < length {
-            let mut input = input;
             input.seek(SeekFrom::Start(aligned_length))?;
-            let mut output = output;
             output.seek(SeekFrom::Start(aligned_length))?;
-            io::copy(&mut input.take(length - aligned_length), &mut output)?;
+            io::copy(&mut (&mut input).take(length - aligned_length), &mut output)?;
             output.sync_all()?;
         } else {
             output.sync_all()?;
