@@ -536,7 +536,26 @@ fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
         return Ok(());
     }
     let modified = UNIX_EPOCH + Duration::from_secs(timestamp);
-    File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+        };
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = File::open(path)?;
+    ensure!(
+        file.metadata()?.is_file() && !file.metadata()?.file_type().is_symlink(),
+        "Synology 缓存文件类型发生变化"
+    );
+    file.set_times(std::fs::FileTimes::new().set_modified(modified))?;
     Ok(())
 }
 
@@ -636,7 +655,7 @@ async fn download_file(
     downloaded.sync_all()?;
 
     if target.exists() {
-        let original = OpenOptions::new().read(true).write(true).open(&target)?;
+        let original = OpenOptions::new().read(true).open(&target)?;
         crate::file_history::capture(&target).context("保存同步前的本地历史版本失败")?;
         file_metadata::prepare_replacement(&original, &downloaded)?;
         drop(original);
