@@ -135,7 +135,7 @@ pub(crate) fn internal_path(path: &FsPath) -> bool {
         .any(|component| internal_name(component.as_os_str()))
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     ensure!(
         !internal_name(name.as_ref()),
         "此文件名保留给程序的临时文件和恢复备份"
