@@ -275,15 +275,27 @@ export default function LibraryView({
           title="资料库"
           description="连接文件夹，让每一份资料都能被找到。"
           action={
-            <Button
-              onClick={() => {
-                setAdding(true);
-                setError('');
-              }}
-            >
-              <Plus size={17} />
-              添加文件夹
-            </Button>
+            <div className="library-header-actions">
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setSynologyAdding(true);
+                  setError('');
+                }}
+              >
+                <HardDrive size={16} />
+                连接 Synology Drive
+              </Button>
+              <Button
+                onClick={() => {
+                  setAdding(true);
+                  setError('');
+                }}
+              >
+                <Plus size={17} />
+                添加文件夹
+              </Button>
+            </div>
           }
         />
         <CloudSyncPanel />
@@ -333,41 +345,73 @@ export default function LibraryView({
                     </div>
                   </div>
                   <div className="root-controls">
-                    <label className="watch-control">
-                      <Switch
-                        checked={root.watch}
-                        label={`监听 ${root.name}`}
-                        disabled={pending.includes(root.id)}
-                        onChange={(watch) =>
-                          void action(root.id, () =>
-                            api(`/roots/${encodeURIComponent(root.id)}`, {
-                              method: 'PATCH',
-                              body: JSON.stringify({ watch }),
-                            }),
-                          )
-                        }
-                      />
-                      <span>监听变更</span>
-                    </label>
-                    <IconButton
-                      label={`扫描 ${root.name}`}
-                      disabled={pending.includes(root.id)}
-                      onClick={() =>
-                        void action(
-                          root.id,
-                          () => post(`/roots/${encodeURIComponent(root.id)}/scan`),
-                          '扫描任务已开始',
-                        )
-                      }
-                    >
-                      <RefreshCw size={17} className={pending.includes(root.id) ? 'spin' : ''} />
-                    </IconButton>
-                    <IconButton label={`移除 ${root.name}`} onClick={() => {
-                      setError('');
-                      setDeleting(root);
-                    }}>
-                      <Trash2 size={16} />
-                    </IconButton>
+                    {root.read_only ? (
+                      <>
+                        <span className="read-only-source-label">Synology Drive · 只读</span>
+                        {synologySources.find((source) => source.root_id === root.id) && (
+                          <>
+                            <IconButton
+                              label={`同步 ${root.name}`}
+                              disabled={pending.includes(synologySources.find((source) => source.root_id === root.id)!.id)}
+                              onClick={() => {
+                                const source = synologySources.find((item) => item.root_id === root.id);
+                                if (source) void syncSynology(source);
+                              }}
+                            >
+                              <RefreshCw size={17} className={pending.includes(synologySources.find((source) => source.root_id === root.id)!.id) ? 'spin' : ''} />
+                            </IconButton>
+                            <IconButton
+                              label={`移除 ${root.name}`}
+                              disabled={pending.includes(synologySources.find((source) => source.root_id === root.id)!.id)}
+                              onClick={() => {
+                                const source = synologySources.find((item) => item.root_id === root.id);
+                                if (source) void removeSynology(source);
+                              }}
+                            >
+                              <Trash2 size={16} />
+                            </IconButton>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <label className="watch-control">
+                          <Switch
+                            checked={root.watch}
+                            label={`监听 ${root.name}`}
+                            disabled={pending.includes(root.id)}
+                            onChange={(watch) =>
+                              void action(root.id, () =>
+                                api(`/roots/${encodeURIComponent(root.id)}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ watch }),
+                                }),
+                              )
+                            }
+                          />
+                          <span>监听变更</span>
+                        </label>
+                        <IconButton
+                          label={`扫描 ${root.name}`}
+                          disabled={pending.includes(root.id)}
+                          onClick={() =>
+                            void action(
+                              root.id,
+                              () => post(`/roots/${encodeURIComponent(root.id)}/scan`),
+                              '扫描任务已开始',
+                            )
+                          }
+                        >
+                          <RefreshCw size={17} className={pending.includes(root.id) ? 'spin' : ''} />
+                        </IconButton>
+                        <IconButton label={`移除 ${root.name}`} onClick={() => {
+                          setError('');
+                          setDeleting(root);
+                        }}>
+                          <Trash2 size={16} />
+                        </IconButton>
+                      </>
+                    )}
                   </div>
                 </div>
                 <div className="root-browse-actions">
