@@ -277,7 +277,13 @@ pub fn capture(path: &Path) -> Result<()> {
         if snapshot.exists() {
             fs::remove_file(&snapshot)?;
         }
-        ("application-diff", store_diff_chunks(path, &dir, &chunks)?)
+        match store_diff_chunks(path, &dir, &chunks) {
+            Ok(bytes) => ("application-diff", bytes),
+            Err(error) => {
+                let _ = collect_orphan_chunks(&dir);
+                return Err(error);
+            }
+        }
     };
     let version = Version {
         id: id.clone(),
