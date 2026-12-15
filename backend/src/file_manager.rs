@@ -621,7 +621,7 @@ fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> 
     validate_tree(engine, source, true)?;
     if moving {
         protect_registered_roots(engine, source)?;
-        move_new(source, target)
+        move_with_history(source, target, false)
     } else {
         copy_tree(source, target)
     }
