@@ -354,26 +354,47 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
     Ok(versions)
 }
 
-pub fn version_path(path: &Path, id: &str) -> Result<PathBuf> {
+pub fn write_version(
+    path: &Path,
+    id: &str,
+    output: &mut impl Write,
+) -> Result<()> {
     ensure!(uuid::Uuid::parse_str(id).is_ok(), "历史版本编号无效");
     let dir = directory(path)?;
     let manifest_path = dir.join(format!("{id}.json"));
-    if !manifest_path.is_file() {
-        #[cfg(windows)]
-        {
-            return vss_path(path, id);
+    if manifest_path.is_file() {
+        let manifest: Manifest = serde_json::from_reader(
+            File::open(&manifest_path).context("历史版本不存在")?,
+        )?;
+        ensure!(manifest.version.id == id, "历史版本信息无效");
+        if manifest.version.source == "application-diff" {
+            for chunk in manifest.chunks {
+                let object = dir.join(format!(".chunk-{}", chunk.hash));
+                let mut input = File::open(object)?;
+                let copied = io::copy(&mut input.by_ref().take(u64::from(chunk.length)), output)?;
+                ensure!(copied == u64::from(chunk.length), "历史版本数据块不完整");
+            }
+        } else {
+            let snapshot = dir.join(format!("{id}.cow"));
+            io::copy(&mut File::open(snapshot)?, output)?;
         }
-        #[cfg(not(windows))]
-        {
-            anyhow::bail!("历史版本不存在");
-        }
+        return Ok(());
     }
-    let manifest: Manifest =
-        serde_json::from_reader(File::open(manifest_path).context("历史版本不存在")?)?;
-    ensure!(manifest.version.id == id, "历史版本信息无效");
-    let snapshot = dir.join(format!("{id}.cow"));
-    ensure!(snapshot.is_file(), "历史版本内容不存在");
-    Ok(snapshot)
+    #[cfg(windows)]
+    {
+        let snapshot = vss_path(path, id)?;
+        io::copy(&mut File::open(snapshot)?, output)?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    anyhow::bail!("历史版本不存在")
+}
+
+pub fn read_version(path: &Path, id: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    write_version(path, id, &mut bytes)?;
+    ensure!(bytes.len() <= limit, "历史版本超过允许的读取大小");
+    Ok(bytes)
 }
 
 pub fn delete(path: &Path, id: &str) -> Result<()> {
@@ -388,6 +409,7 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
         if snapshot.is_file() {
             fs::remove_file(snapshot)?;
         }
+        collect_orphan_chunks(&dir)?;
         return Ok(());
     }
     #[cfg(windows)]
@@ -398,8 +420,9 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn restore(path: &Path, id: &str) -> Result<()> {
-    let snapshot = version_path(path, id)?;
-    let mut input = File::open(snapshot)?;
+    let mut input = Vec::new();
+    write_version(path, id, &mut input)?;
+    let mut input = io::Cursor::new(input);
     let mut output = OpenOptions::new().write(true).truncate(true).open(path)?;
     io::copy(&mut input, &mut output)?;
     output.sync_all()?;
