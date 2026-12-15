@@ -101,6 +101,7 @@ struct ItemResult {
 pub(crate) struct Report {
     items: Vec<ItemResult>,
     index_errors: Vec<String>,
+    history_errors: Vec<String>,
     #[serde(skip)]
     changed: Vec<PathBuf>,
     #[serde(skip)]
@@ -1267,7 +1268,9 @@ fn replace_file(
     write(&mut file)?;
     file.sync_all()?;
     expected.verify(path)?;
-    crate::file_history::capture(path)?;
+    if let Err(error) = crate::file_history::capture(path) {
+        report.history_errors.push(format!("{}：{error:#}", path.display()));
+    }
     let mut original = OpenOptions::new().read(true).write(true).open(path)?;
     ensure!(
         same_file::Handle::from_file(original.try_clone()?)? == expected.identity,
@@ -1335,7 +1338,7 @@ pub(crate) async fn history_content(
         let bytes = fs::read(snapshot)?;
         let content = String::from_utf8(bytes).context("该历史版本不是 UTF-8 文本，无法在线预览")?;
         Ok(HistoryContent { version, content })
-    })).await??))
+    })).await?))
 }
 
 pub(crate) async fn restore_history(
