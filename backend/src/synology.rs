@@ -513,6 +513,28 @@ fn ensure_download_output(path: &FsPath, expected_size: u64) -> Result<()> {
     Ok(())
 }
 
+fn cached_file_matches(path: &FsPath, entry: &SyncEntry) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != entry.size {
+        return Ok(false);
+    }
+    if entry.mtime > 0 {
+        let modified = metadata
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if modified != entry.mtime {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
     if timestamp == 0 {
         return Ok(());
@@ -726,13 +748,15 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
                 .and_then(Option::as_ref)
                 .and_then(|old_key| previous.entries.get(old_key))
         });
-        let unchanged = previous_entry.is_some_and(|entry| {
+        let unchanged = if let Some(entry) = previous_entry {
             entry.file_id == remote.node.file_id
                 && entry.hash == remote.node.hash
                 && entry.size == remote.node.file_size
                 && entry.mtime == remote.node.mtime
-                && target.is_file()
-        });
+                && cached_file_matches(&target, entry)?
+        } else {
+            false
+        };
         if unchanged {
             skipped += 1;
             continue;
@@ -807,6 +831,27 @@ mod tests {
         #[cfg(unix)]
         assert!(existing_file_path(&root, FsPath::new("linked/document.txt")).is_err());
         assert!(existing_file_path(&root, FsPath::new("missing/document.txt"))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_file_validation_detects_local_changes() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("document.txt");
+        fs::write(&path, "original")?;
+        let modified = fs::metadata(&path)?
+            .modified()?
+            .duration_since(UNIX_EPOCH)?
+            .as_secs();
+        let entry = SyncEntry {
+            file_id: "remote-id".into(),
+            hash: "remote-hash".into(),
+            size: 8,
+            mtime: modified,
+        };
+        assert!(cached_file_matches(&path, &entry)?);
+        fs::write(&path, "modified")?;
+        assert!(!cached_file_matches(&path, &entry)?);
         Ok(())
     }
 
