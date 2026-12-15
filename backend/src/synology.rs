@@ -230,7 +230,7 @@ fn manifest_path(engine: &Engine, source_id: &str) -> Result<PathBuf> {
 
 fn read_sources(engine: &Engine) -> Result<Vec<SourceConfig>> {
     let path = source_store_path(engine);
-    let sources = match File::open(path) {
+    let sources: Vec<SourceConfig> = match File::open(path) {
         Ok(file) => serde_json::from_reader(file)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
