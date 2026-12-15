@@ -126,6 +126,10 @@ pub(crate) fn internal_name(name: &std::ffi::OsStr) -> bool {
     })
 }
 
+fn history_storage_directory(name: &std::ffi::OsStr) -> bool {
+    crate::file_history::is_storage_directory(name)
+}
+
 pub(crate) fn internal_path(path: &FsPath) -> bool {
     path.components()
         .any(|component| internal_name(component.as_os_str()))
@@ -287,6 +291,8 @@ fn validate_tree(engine: &Engine, path: &FsPath, allow_links: bool) -> Result<()
     for entry in WalkDir::new(path)
         .follow_links(false)
         .follow_root_links(false)
+        .into_iter()
+        .filter_entry(|entry| !history_storage_directory(entry.file_name()))
     {
         let entry = entry?;
         ensure!(
@@ -449,6 +455,8 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
             .min_depth(1)
             .follow_links(false)
             .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|entry| !history_storage_directory(entry.file_name()))
         {
             let entry = entry?;
             let path = entry.path();
@@ -652,13 +660,20 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                     Err(error) => return Err(error.into()),
                 };
+                let regular_file = fs::symlink_metadata(&source)?.is_file()
+                    && !fs::symlink_metadata(&source)?.file_type().is_symlink();
                 report.changed.extend([source.clone(), target.clone()]);
                 if alias {
-                    fs::rename(source, target)?;
-                    Ok(())
+                    fs::rename(&source, &target)?;
                 } else {
-                    move_new(&source, &target)
+                    move_new(&source, &target)?;
                 }
+                if regular_file
+                    && let Err(error) = crate::file_history::relocate(&source, &target)
+                {
+                    report.history_errors.push(format!("{path}：{error:#}"));
+                }
+                Ok(())
             })();
             report.record(path, result);
         }
@@ -684,8 +699,16 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     };
                     let target = destination(&parent, filename)?;
                     if move_files {
+                        let metadata = fs::symlink_metadata(&source)?;
+                        let regular_file = metadata.is_file() && !metadata.file_type().is_symlink();
                         report.changed.extend([source.clone(), target.clone()]);
-                        transfer(engine, &source, &target, true)
+                        transfer(engine, &source, &target, true)?;
+                        if regular_file
+                            && let Err(error) = crate::file_history::relocate(&source, &target)
+                        {
+                            report.history_errors.push(format!("{path}：{error:#}"));
+                        }
+                        Ok(())
                     } else {
                         transfer(engine, &source, &target, false)?;
                         report.changed.push(target);
@@ -1622,6 +1645,8 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
         for entry in WalkDir::new(path)
             .follow_links(false)
             .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|entry| !history_storage_directory(entry.file_name()))
         {
             let entry = entry?;
             let metadata = fs::symlink_metadata(entry.path())?;
