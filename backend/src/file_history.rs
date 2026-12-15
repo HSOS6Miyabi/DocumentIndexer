@@ -52,7 +52,10 @@ fn valid_chunk(chunk: &ChunkRef) -> bool {
 }
 
 fn directory(path: &Path) -> Result<PathBuf> {
-    let name = path.file_name().context("文件名称无效")?.to_string_lossy();
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("文件名称需要使用有效的 Unicode 字符")?;
     let key = blake3::hash(name.as_bytes()).to_hex();
     let dir = path
         .parent()
@@ -121,13 +124,22 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
     Ok(chunks)
 }
 
+fn manifest_identity_valid(path: &Path, manifest: &Manifest) -> bool {
+    let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    stem == manifest.version.id && uuid::Uuid::parse_str(stem).is_ok()
+}
+
 fn previous_chunks(dir: &Path) -> Option<Vec<ChunkRef>> {
     let entries = fs::read_dir(dir).ok()?;
     let mut manifests = entries
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| {
-            serde_json::from_reader::<_, Manifest>(File::open(entry.path()).ok()?).ok()
+            let path = entry.path();
+            let manifest = serde_json::from_reader::<_, Manifest>(File::open(&path).ok()?).ok()?;
+            manifest_identity_valid(&path, &manifest).then_some(manifest)
         })
         .collect::<Vec<_>>();
     manifests.sort_by_key(|item| std::cmp::Reverse(item.version.created_at));
@@ -225,6 +237,9 @@ fn referenced_chunks(dir: &Path) -> Result<std::collections::HashSet<String>> {
         let entry = entry?;
         if entry.path().extension().is_some_and(|ext| ext == "json") {
             let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
+            if !manifest_identity_valid(&entry.path(), &manifest) {
+                continue;
+            }
             for chunk in manifest.chunks {
                 ensure!(valid_chunk(&chunk), "历史版本数据块信息无效");
                 referenced.insert(chunk.hash);
@@ -275,7 +290,9 @@ fn prune_history(dir: &Path) -> Result<()> {
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| {
-            serde_json::from_reader::<_, Manifest>(File::open(entry.path()).ok()?).ok()
+            let path = entry.path();
+            let manifest = serde_json::from_reader::<_, Manifest>(File::open(&path).ok()?).ok()?;
+            manifest_identity_valid(&path, &manifest).then_some(manifest)
         })
         .collect::<Vec<_>>();
     manifests.sort_by_key(|item| item.version.created_at);
@@ -515,14 +532,26 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
             let entry = entry?;
             if entry.path().extension().is_some_and(|ext| ext == "json") {
                 let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
+                if !manifest_identity_valid(&entry.path(), &manifest) {
+                    continue;
+                }
                 let content_exists = if manifest.version.source == "application-diff" {
                     manifest.chunks.iter().all(|chunk| {
-                        valid_chunk(chunk) && dir.join(format!(".chunk-{}", chunk.hash)).is_file()
+                        valid_chunk(chunk)
+                            && fs::symlink_metadata(dir.join(format!(".chunk-{}", chunk.hash)))
+                                .is_ok_and(|metadata| {
+                                    metadata.is_file() && !metadata.file_type().is_symlink()
+                                })
                     })
+                } else if manifest.version.source == "filesystem-cow" {
+                    fs::symlink_metadata(dir.join(format!("{}.cow", manifest.version.id)))
+                        .is_ok_and(|metadata| {
+                            metadata.is_file() && !metadata.file_type().is_symlink()
+                        })
                 } else {
-                    dir.join(format!("{}.cow", manifest.version.id)).is_file()
+                    false
                 };
-                if uuid::Uuid::parse_str(&manifest.version.id).is_ok() && content_exists {
+                if content_exists {
                     versions.push(manifest.version);
                 }
             }
@@ -541,7 +570,11 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
     if manifest_path.is_file() {
         let manifest: Manifest =
             serde_json::from_reader(File::open(&manifest_path).context("历史版本不存在")?)?;
-        ensure!(manifest.version.id == id, "历史版本信息无效");
+        ensure!(manifest_identity_valid(&manifest_path, &manifest), "历史版本信息无效");
+        ensure!(
+            matches!(manifest.version.source.as_str(), "application-diff" | "filesystem-cow"),
+            "历史版本来源无效"
+        );
         if manifest.version.source == "application-diff" {
             let mut reconstructed_size = 0u64;
             for chunk in manifest.chunks {
@@ -601,7 +634,11 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
     let snapshot = dir.join(format!("{id}.cow"));
     if manifest.is_file() {
         let stored: Manifest = serde_json::from_reader(File::open(&manifest)?)?;
-        ensure!(stored.version.id == id, "历史版本信息无效");
+        ensure!(manifest_identity_valid(&manifest, &stored), "历史版本信息无效");
+        ensure!(
+            matches!(stored.version.source.as_str(), "application-diff" | "filesystem-cow"),
+            "历史版本来源无效"
+        );
         fs::remove_file(&manifest)?;
         if snapshot.is_file() {
             fs::remove_file(snapshot)?;
