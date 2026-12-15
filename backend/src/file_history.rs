@@ -120,7 +120,7 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
         }
     }
     #[cfg(windows)]
-    versions.extend(vss_versions(path)?);
+    versions.extend(vss_versions(path).unwrap_or_default());
     versions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Ok(versions)
 }
