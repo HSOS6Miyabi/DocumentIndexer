@@ -408,6 +408,16 @@ fn safe_directory(root: &FsPath, relative: &FsPath) -> Result<PathBuf> {
     Ok(current)
 }
 
+fn relative_from_key(key: &str) -> Result<PathBuf> {
+    let mut relative = PathBuf::new();
+    for component in key.split('/') {
+        ensure!(!component.is_empty(), "历史同步清单包含无效路径");
+        file_manager::validate_name(component)?;
+        relative.push(component);
+    }
+    Ok(relative)
+}
+
 fn safe_file_path(root: &FsPath, relative: &FsPath) -> Result<PathBuf> {
     let parent = relative.parent().unwrap_or_else(|| FsPath::new(""));
     let directory = safe_directory(root, parent)?;
