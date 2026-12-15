@@ -63,12 +63,17 @@ pub fn capture(path: &Path) -> Result<()> {
     }
     let id = uuid::Uuid::new_v4().to_string();
     let snapshot = dir.join(format!("{id}.cow"));
-    clone_file(path, &snapshot).context("当前文件系统不支持 CoW 克隆，未创建历史版本")?;
+    let cow = clone_file(path, &snapshot)
+        .context("当前文件系统不支持 CoW 克隆，未创建历史版本")?;
     let version = Version {
         id: id.clone(),
         created_at: Utc::now(),
         size: metadata.len(),
-        source: "filesystem-cow".into(),
+        source: if cow {
+            "filesystem-cow".into()
+        } else {
+            "filesystem-copy".into()
+        },
     };
     let manifest = dir.join(format!("{id}.json"));
     let temporary = dir.join(format!(".{id}.tmp"));
@@ -173,7 +178,7 @@ fn restore(path: &Path, id: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn clone_file(source: &Path, target: &Path) -> Result<()> {
+fn clone_file(source: &Path, target: &Path) -> Result<bool> {
     use std::os::fd::AsRawFd;
     let source_file = File::open(source)?;
     let target_file = OpenOptions::new()
@@ -190,11 +195,11 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         return Err(error.into());
     }
     target_file.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
-fn clone_file(source: &Path, target: &Path) -> Result<()> {
+fn clone_file(source: &Path, target: &Path) -> Result<bool> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     unsafe extern "C" {
@@ -206,7 +211,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
     if result != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -259,7 +264,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         output.set_len(length)?;
         if length == 0 {
             output.sync_all()?;
-            return Ok(());
+            return Ok(false);
         }
 
         let (drive, _) = vss_volume_path(source)?;
@@ -334,7 +339,7 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
         } else {
             output.sync_all()?;
         }
-        Ok(())
+        Ok(aligned_length > 0)
     })();
 
     if result.is_err() {
@@ -448,7 +453,7 @@ fn vss_versions(path: &Path) -> Result<Vec<Version>> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn clone_file(_source: &Path, _target: &Path) -> Result<()> {
+fn clone_file(_source: &Path, _target: &Path) -> Result<bool> {
     anyhow::bail!("当前操作系统尚未实现原生 CoW 克隆")
 }
 
