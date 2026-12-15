@@ -146,7 +146,7 @@ impl From<&SourceConfig> for SourceInfo {
             remote_path: source.remote_path.clone(),
             local_path: source.local_path.clone(),
             root_id: source.root_id.clone(),
-            last_sync: source.last_sync.clone(),
+            last_sync: source.last_sync,
             requires_otp: source.requires_otp,
         }
     }
@@ -313,7 +313,7 @@ async fn connect(
         })
         .credentials(credentials)
         .build();
-    Ok(Client::connect(config).await.map_err(anyhow::Error::from)?)
+    Client::connect(config).await.map_err(anyhow::Error::from)
 }
 
 async fn connect_input(input: &ConnectionInput) -> Result<Client> {
@@ -751,12 +751,11 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
         if !target.exists()
             && let Some(Some(old_key)) = previous_by_id.get(&remote.node.file_id)
             && old_key != &key
+            && let Some(old_path) = existing_file_path(&root, &relative_from_key(old_key)?)?
         {
-            if let Some(old_path) = existing_file_path(&root, &relative_from_key(old_key)?)? {
-                move_cached_file(&old_path, &target)?;
-                moved_old_paths.insert(old_key.clone());
-                moved += 1;
-            }
+            move_cached_file(&old_path, &target)?;
+            moved_old_paths.insert(old_key.clone());
+            moved += 1;
         }
     }
 
@@ -1060,7 +1059,7 @@ pub(crate) async fn sync_source(
     let engine = state.engine.clone();
     let source_id = source.id.clone();
     let root_id = source.root_id.clone();
-    let completed_at = report.completed_at.clone();
+    let completed_at = report.completed_at;
     blocking(move || {
         let mut sources = read_sources(&engine)?;
         let stored = sources
