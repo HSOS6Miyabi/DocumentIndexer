@@ -660,8 +660,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                     Err(error) => return Err(error.into()),
                 };
-                let regular_file = fs::symlink_metadata(&source)?.is_file()
-                    && !fs::symlink_metadata(&source)?.file_type().is_symlink();
+                let regular_file = fs::symlink_metadata(&source)?.is_file();
                 report.changed.extend([source.clone(), target.clone()]);
                 if alias {
                     fs::rename(&source, &target)?;
