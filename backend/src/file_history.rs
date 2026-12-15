@@ -430,8 +430,7 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
                 let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
                 let content_exists = if manifest.version.source == "application-diff" {
                     manifest.chunks.iter().all(|chunk| {
-                        valid_chunk(chunk)
-                            && dir.join(format!(".chunk-{}", chunk.hash)).is_file()
+                        valid_chunk(chunk) && dir.join(format!(".chunk-{}", chunk.hash)).is_file()
                     })
                 } else {
                     dir.join(format!("{}.cow", manifest.version.id)).is_file()
