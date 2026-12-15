@@ -165,15 +165,13 @@ fn previous_chunks(dir: &Path) -> Option<Vec<ChunkRef>> {
         let valid_content = if manifest.version.source == "application-diff" {
             manifest.chunks.iter().all(|chunk| {
                 valid_chunk(chunk)
-                    && fs::symlink_metadata(dir.join(format!(".chunk-{}", chunk.hash)))
-                        .is_ok_and(|metadata| {
-                            metadata.is_file() && !metadata.file_type().is_symlink()
-                        })
+                    && fs::symlink_metadata(dir.join(format!(".chunk-{}", chunk.hash))).is_ok_and(
+                        |metadata| metadata.is_file() && !metadata.file_type().is_symlink(),
+                    )
             })
         } else if manifest.version.source == "filesystem-cow" {
-            fs::symlink_metadata(dir.join(format!("{}.cow", manifest.version.id))).is_ok_and(
-                |metadata| metadata.is_file() && !metadata.file_type().is_symlink(),
-            )
+            fs::symlink_metadata(dir.join(format!("{}.cow", manifest.version.id)))
+                .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
         } else {
             false
         };
