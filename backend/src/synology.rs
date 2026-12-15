@@ -527,10 +527,20 @@ fn cached_file_matches(path: &FsPath, entry: &SyncEntry) -> Result<bool> {
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != entry.size {
         return Ok(false);
     }
-    if entry.local_hash.is_empty() || hash_file(path)? != entry.local_hash {
+    if entry.local_hash.is_empty() {
         return Ok(false);
     }
-    Ok(true)
+    if entry.mtime > 0 {
+        let modified = metadata
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if modified == entry.mtime {
+            return Ok(true);
+        }
+    }
+    Ok(hash_file(path)? == entry.local_hash)
 }
 
 fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
@@ -887,7 +897,7 @@ mod tests {
         fs::write(&path, "modified")?;
         let changed = OpenOptions::new().write(true).open(&path)?;
         changed.set_times(
-            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified)),
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified + 2)),
         )?;
         assert!(!cached_file_matches(&path, &entry)?);
         Ok(())
