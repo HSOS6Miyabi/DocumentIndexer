@@ -28,7 +28,7 @@ pub struct Version {
     pub storage_bytes: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ChunkRef {
     hash: String,
     length: u32,
