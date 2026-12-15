@@ -1,5 +1,5 @@
 use crate::{
-    app::{ApiError, ApiResult, AppState, blocking},
+    app::{ApiResult, AppState, blocking},
     core::Engine,
     file_manager,
     file_metadata,
@@ -581,7 +581,10 @@ async fn sync_tree(
             && old_key != &key
         {
             let old_path = root.join(old_key.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if old_path.is_file() {
+            if let Ok(metadata) = fs::symlink_metadata(&old_path)
+                && metadata.is_file()
+                && !metadata.file_type().is_symlink()
+            {
                 move_cached_file(&old_path, &target)?;
                 moved_old_paths.insert(old_key.clone());
                 moved += 1;
@@ -708,6 +711,7 @@ pub(crate) async fn add_source(
     let share_name = share.name;
     let source_name = request.name.trim().to_owned();
     ensure!(!source_name.is_empty(), "请输入资料库名称");
+    let source_name_for_root = source_name.clone();
     let local_path = request.local_path.clone();
     let root = blocking(move || {
         let path = PathBuf::from(&local_path);
@@ -732,7 +736,7 @@ pub(crate) async fn add_source(
         }
         engine.add_read_only_root(
             path.to_str().context("本地缓存路径需要使用有效的 Unicode 字符")?,
-            Some(&source_name),
+            Some(&source_name_for_root),
         )
     })
     .await?;
@@ -787,13 +791,14 @@ pub(crate) async fn sync_source(
     let engine = state.engine.clone();
     let source_id = source.id.clone();
     let root_id = source.root_id.clone();
+    let completed_at = report.completed_at;
     blocking(move || {
         let mut sources = read_sources(&engine)?;
         let stored = sources
             .iter_mut()
             .find(|item| item.id == source_id)
             .context("Synology 资料库配置已被移除")?;
-        stored.last_sync = Some(report.completed_at);
+        stored.last_sync = Some(completed_at);
         write_sources(&engine, &sources)
     })
     .await?;
