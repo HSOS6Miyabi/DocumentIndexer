@@ -873,7 +873,14 @@ mod application_diff_tests {
         let path = temporary_directory.path().join("document.bin");
         let history_dir = directory(&path).unwrap();
         fs::create_dir(&history_dir).unwrap();
-        let original = vec![b'A'; DIFF_MAX_CHUNK_SIZE + 17];
+        let mut original = vec![0u8; DIFF_MAX_CHUNK_SIZE + 17];
+        let mut state = 0x8765_4321u32;
+        for byte in &mut original {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
         fs::write(&path, &original).unwrap();
 
         let chunks = fingerprint_chunks(&path).unwrap();
