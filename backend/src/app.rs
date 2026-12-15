@@ -411,6 +411,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/roots/{id}/properties",
             get(crate::file_manager::properties),
         )
+        .route(
+            "/api/roots/{id}/history",
+            get(crate::file_manager::history),
+        )
+        .route(
+            "/api/roots/{id}/history/content",
+            get(crate::file_manager::history_content),
+        )
+        .route(
+            "/api/roots/{id}/history/restore",
+            post(crate::file_manager::restore_history),
+        )
         .route("/api/jobs", get(jobs))
         .route("/api/browse", get(browse))
         .route("/api/search", post(search))
