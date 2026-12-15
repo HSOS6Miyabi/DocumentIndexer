@@ -578,7 +578,7 @@ fn is_case_only_rename(source: &FsPath, target: &FsPath) -> Result<bool> {
         .zip(target.file_name().and_then(|value| value.to_str()))
         .is_some_and(|(source_name, target_name)| {
             source_name != target_name
-                && source_name.eq_ignore_ascii_case(target_name)
+                && source_name.to_lowercase() == target_name.to_lowercase()
         });
     if !same_parent || !same_name || !target.exists() {
         return Ok(false);
