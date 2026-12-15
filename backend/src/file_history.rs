@@ -769,3 +769,77 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod application_diff_tests {
+    use super::*;
+
+    #[test]
+    fn application_diff_reconstructs_original_bytes_and_deduplicates_chunks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("document.bin");
+        let history_dir = directory(&path).unwrap();
+        fs::create_dir(&history_dir).unwrap();
+        let original = vec![b'A'; DIFF_CHUNK_SIZE + 17];
+        fs::write(&path, &original).unwrap();
+
+        let chunks = fingerprint_chunks(&path).unwrap();
+        let stored = store_diff_chunks(&path, &history_dir, &chunks).unwrap();
+        assert_eq!(stored, original.len() as u64);
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let version = Version {
+            id: id.clone(),
+            created_at: Utc::now(),
+            size: original.len() as u64,
+            source: "application-diff".into(),
+            changed_bytes: original.len() as u64,
+            storage_bytes: stored,
+        };
+        serde_json::to_writer(
+            File::create(history_dir.join(format!("{id}.json"))).unwrap(),
+            &Manifest { version, chunks: chunks.clone() },
+        )
+        .unwrap();
+
+        let mut restored = Vec::new();
+        write_version(&path, &id, &mut restored).unwrap();
+        assert_eq!(restored, original);
+
+        let second_store = store_diff_chunks(&path, &history_dir, &chunks).unwrap();
+        assert_eq!(second_store, 0);
+    }
+
+    #[test]
+    fn retention_keeps_the_newest_and_prefers_larger_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        for index in 0..=HISTORY_MAX_VERSIONS {
+            let id = uuid::Uuid::new_v4().to_string();
+            ids.push(id.clone());
+            let version = Version {
+                id: id.clone(),
+                created_at: Utc::now() + chrono::Duration::milliseconds(index as i64),
+                size: 1,
+                source: "application-diff".into(),
+                changed_bytes: index as u64,
+                storage_bytes: 0,
+            };
+            serde_json::to_writer(
+                File::create(directory.path().join(format!("{id}.json"))).unwrap(),
+                &Manifest { version, chunks: Vec::new() },
+            )
+            .unwrap();
+        }
+
+        prune_history(directory.path()).unwrap();
+        let remaining = fs::read_dir(directory.path()).unwrap().count();
+        assert_eq!(remaining, HISTORY_MAX_VERSIONS);
+        assert!(!directory.path().join(format!("{}.json", ids[0])).exists());
+        assert!(directory
+            .path()
+            .join(format!("{}.json", ids[HISTORY_MAX_VERSIONS]))
+            .exists());
+    }
+}
