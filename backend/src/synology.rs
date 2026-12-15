@@ -117,6 +117,8 @@ struct SourceConfig {
     local_path: String,
     root_id: String,
     last_sync: Option<DateTime<Utc>>,
+    #[serde(default)]
+    requires_otp: bool,
 }
 
 #[derive(Serialize)]
@@ -131,6 +133,7 @@ pub(crate) struct SourceInfo {
     local_path: String,
     root_id: String,
     last_sync: Option<DateTime<Utc>>,
+    requires_otp: bool,
 }
 
 impl From<&SourceConfig> for SourceInfo {
@@ -146,6 +149,7 @@ impl From<&SourceConfig> for SourceInfo {
             local_path: source.local_path.clone(),
             root_id: source.root_id.clone(),
             last_sync: source.last_sync,
+            requires_otp: source.requires_otp,
         }
     }
 }
@@ -754,6 +758,7 @@ pub(crate) async fn add_source(
         local_path: root.path.clone(),
         root_id: root.id,
         last_sync: None,
+        requires_otp: request.connection.otp.is_some(),
     };
     let engine = state.engine.clone();
     let source_for_store = source.clone();
