@@ -127,9 +127,9 @@ export default function LibraryView({
     }
   }
 
-  async function syncSynology(source: SynologySource) {
-    let otp: string | undefined;
-    if (source.requires_otp) {
+  async function syncSynology(source: SynologySource, initialOtp?: string) {
+    let otp: string | undefined = initialOtp;
+    if (source.requires_otp && !otp) {
       const value = window.prompt(`同步“${source.name}”需要新的两步验证代码。`);
       if (value == null) return;
       otp = value.trim();
@@ -194,7 +194,12 @@ export default function LibraryView({
       await refresh();
       await loadSynologySources();
       notify(`已添加 Synology Drive 资料库“${source.name}”，开始首次同步。`);
-      void syncSynology(source);
+      const initialOtp = synologyOtp.trim() || undefined;
+      setSynologyPassword('');
+      setSynologySession('');
+      setSynologyRestoreId('');
+      setSynologyOtp('');
+      void syncSynology(source, initialOtp);
     } catch (error) {
       setError(errorText(error));
     } finally {
