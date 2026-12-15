@@ -29,10 +29,11 @@ fn directory(path: &Path) -> Result<PathBuf> {
         .join(format!("{HISTORY_DIR_PREFIX}{key}")))
 }
 
+#[cfg(windows)]
+pub fn capture(_path: &Path) -> Result<()> { Ok(()) }
+
+#[cfg(not(windows))]
 pub fn capture(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    { let _ = path; return Ok(()); }
-    #[cfg(not(windows))]
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "历史版本仅支持普通文件");
     let dir = directory(path)?;
