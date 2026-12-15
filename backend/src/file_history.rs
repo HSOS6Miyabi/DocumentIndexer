@@ -140,14 +140,6 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
     anyhow::bail!("历史版本不存在")
 }
 
-pub fn restore(path: &Path, id: &str) -> Result<()> {
-    let snapshot = version_path(path, id)?;
-    let mut input = File::open(snapshot)?;
-    let mut output = OpenOptions::new().write(true).truncate(true).open(path)?;
-    io::copy(&mut input, &mut output)?;
-    output.sync_all()?;
-    Ok(())
-}
 
 #[cfg(target_os = "linux")]
 fn clone_file(source: &Path, target: &Path) -> Result<()> {
@@ -300,6 +292,7 @@ fn clone_file(_source: &Path, _target: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn unsupported_clone_does_not_create_a_fake_version() {
         let dir = tempfile::tempdir().unwrap();
