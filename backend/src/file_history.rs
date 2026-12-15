@@ -25,15 +25,26 @@ struct Manifest {
 fn directory(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().context("文件名称无效")?.to_string_lossy();
     let key = blake3::hash(name.as_bytes()).to_hex();
-    Ok(path.parent().context("文件没有上级目录")?
-        .join(format!("{HISTORY_DIR_PREFIX}{key}")))
+    let dir = path.parent().context("文件没有上级目录")?
+        .join(format!("{HISTORY_DIR_PREFIX}{key}"));
+    if let Ok(metadata) = fs::symlink_metadata(&dir) {
+        ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(), "历史版本目录无效");
+    }
+    Ok(dir)
 }
 
 pub fn capture(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "历史版本仅支持普通文件");
     let dir = directory(path)?;
-    fs::create_dir_all(&dir)?;
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&dir)?;
+            ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(), "历史版本目录无效");
+        }
+        Err(error) => return Err(error.into()),
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -81,7 +92,8 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
         let entry = entry?;
         if entry.path().extension().is_some_and(|ext| ext == "json") {
             let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
-            if dir.join(format!("{}.cow", manifest.version.id)).is_file() {
+            if uuid::Uuid::parse_str(&manifest.version.id).is_ok()
+                && dir.join(format!("{}.cow", manifest.version.id)).is_file() {
                 versions.push(manifest.version);
             }
         }
