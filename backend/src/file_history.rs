@@ -97,6 +97,34 @@ pub fn capture(path: &Path) -> Result<()> {
     result
 }
 
+pub(crate) fn is_storage_directory(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|value| {
+        value
+            .get(..HISTORY_DIR_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(HISTORY_DIR_PREFIX))
+    })
+}
+
+pub fn relocate(source: &Path, target: &Path) -> Result<()> {
+    let source_dir = directory(source)?;
+    match fs::symlink_metadata(&source_dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "历史版本目录无效"
+        ),
+    }
+    let target_dir = directory(target)?;
+    match fs::symlink_metadata(&target_dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => anyhow::bail!("目标位置已存在历史版本目录"),
+        Err(error) => return Err(error.into()),
+    }
+    fs::rename(source_dir, target_dir)?;
+    Ok(())
+}
+
 pub fn list(path: &Path) -> Result<Vec<Version>> {
     let dir = directory(path)?;
     let mut versions = Vec::new();
