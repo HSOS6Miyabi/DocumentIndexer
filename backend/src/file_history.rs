@@ -63,8 +63,7 @@ pub fn capture(path: &Path) -> Result<()> {
     }
     let id = uuid::Uuid::new_v4().to_string();
     let snapshot = dir.join(format!("{id}.cow"));
-    let cow = clone_file(path, &snapshot)
-        .context("当前文件系统不支持 CoW 克隆，未创建历史版本")?;
+    let cow = clone_file(path, &snapshot).context("当前文件系统不支持 CoW 克隆，未创建历史版本")?;
     let version = Version {
         id: id.clone(),
         created_at: Utc::now(),
@@ -290,13 +289,12 @@ fn clone_file(source: &Path, target: &Path) -> Result<bool> {
             "无法读取文件系统簇大小：{}",
             io::Error::last_os_error()
         );
-        let cluster_size =
-            u64::from(sectors_per_cluster) * u64::from(bytes_per_sector);
+        let cluster_size = u64::from(sectors_per_cluster) * u64::from(bytes_per_sector);
         ensure!(cluster_size > 0, "文件系统簇大小无效");
 
         let aligned_length = length / cluster_size * cluster_size;
-        let maximum_chunk = ((4 * 1024 * 1024 * 1024u64 - cluster_size) / cluster_size)
-            * cluster_size;
+        let maximum_chunk =
+            ((4 * 1024 * 1024 * 1024u64 - cluster_size) / cluster_size) * cluster_size;
         ensure!(maximum_chunk > 0, "文件系统簇大小超过块克隆限制");
 
         let mut data = DuplicateExtentsData {
@@ -406,7 +404,9 @@ fn vss_path(path: &Path, id: &str) -> Result<PathBuf> {
     let requested = uuid::Uuid::parse_str(id)?;
     let (_drive, relative) = vss_volume_path(path)?;
     for shadow in vss_copies(path)? {
-        let shadow_id = shadow.id.trim_matches(|character| character == '{' || character == '}');
+        let shadow_id = shadow
+            .id
+            .trim_matches(|character| character == '{' || character == '}');
         if uuid::Uuid::parse_str(shadow_id).ok() == Some(requested) {
             let candidate = PathBuf::from(shadow.device_object).join(&relative);
             ensure!(candidate.is_file(), "卷影副本中不存在该文件");
