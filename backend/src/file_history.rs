@@ -82,7 +82,7 @@ pub fn capture(path: &Path) -> Result<()> {
 pub fn list(path: &Path) -> Result<Vec<Version>> {
     let dir = directory(path)?;
     let mut versions = Vec::new();
-    let entries = match fs::read_dir(dir) {
+    let entries = match fs::read_dir(&dir) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
