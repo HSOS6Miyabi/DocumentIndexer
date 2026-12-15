@@ -147,7 +147,7 @@ impl From<&SourceConfig> for SourceInfo {
             remote_path: source.remote_path.clone(),
             local_path: source.local_path.clone(),
             root_id: source.root_id.clone(),
-            last_sync: source.last_sync,
+            last_sync: source.last_sync.clone(),
             requires_otp: source.requires_otp,
         }
     }
@@ -285,7 +285,13 @@ async fn connect(
     credentials: Credentials,
     insecure_tls: bool,
 ) -> Result<Client> {
-    ensure!(!host.trim().is_empty(), "请输入 Synology NAS 地址");
+    ensure!(
+        !host.trim().is_empty()
+            && !host.chars().any(char::is_control)
+            && !host.contains(['/', '\\', '\0'])
+            && port > 0,
+        "Synology NAS 地址或端口无效"
+    );
     let config = Config::builder()
         .host(host)
         .port(port)
@@ -547,8 +553,18 @@ async fn sync_tree(
     source: &SourceConfig,
     client: &Client,
 ) -> Result<SyncReport> {
-    let root = fs::canonicalize(&source.local_path).context("Synology 本地缓存目录不可用")?;
-    ensure!(root.is_dir(), "Synology 本地缓存路径不是目录");
+    let configured_root = PathBuf::from(&source.local_path);
+    let root_metadata = fs::symlink_metadata(&configured_root)
+        .context("Synology 本地缓存目录不可用")?;
+    ensure!(
+        root_metadata.is_dir() && !root_metadata.file_type().is_symlink(),
+        "Synology 本地缓存路径必须是普通目录"
+    );
+    let root = fs::canonicalize(&configured_root)?;
+    ensure!(
+        root == configured_root,
+        "Synology 本地缓存目录的实际路径已发生变化"
+    );
     ensure!(
         engine.root_is_read_only(&source.root_id)?,
         "Synology 资料库已失去只读属性"
@@ -590,7 +606,7 @@ async fn sync_tree(
             && let Some(old_key) = previous_by_id.get(&remote.node.file_id)
             && old_key != &key
         {
-            let old_path = root.join(old_key.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let old_path = root.join(relative_from_key(old_key)?);
             if let Ok(metadata) = fs::symlink_metadata(&old_path)
                 && metadata.is_file()
                 && !metadata.file_type().is_symlink()
@@ -636,7 +652,7 @@ async fn sync_tree(
         if current_paths.contains(old_key) || moved_old_paths.contains(old_key) {
             continue;
         }
-        let old_path = root.join(old_key.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let old_path = root.join(relative_from_key(old_key)?);
         match fs::symlink_metadata(&old_path) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                 fs::remove_file(&old_path)?;
@@ -695,6 +711,8 @@ pub(crate) async fn add_source(
     let remote_path = normalize_remote_path(&request.remote_path)?;
     let credentials = request.connection.credentials()?;
     let stored_credentials = request.connection.stored()?;
+    let requires_otp = matches!(stored_credentials, StoredCredentials::Password { .. })
+        && request.connection.otp.is_some();
     let client = connect(
         request.connection.host.clone(),
         request.connection.port,
@@ -771,7 +789,7 @@ pub(crate) async fn add_source(
         local_path: root.path.clone(),
         root_id: root.id,
         last_sync: None,
-        requires_otp: request.connection.otp.is_some(),
+        requires_otp,
     };
     let engine = state.engine.clone();
     let source_for_store = source.clone();
@@ -839,6 +857,11 @@ pub(crate) async fn delete_source(
         let source = sources.remove(index);
         engine.remove_root(&source.root_id)?;
         write_sources(&engine, &sources)?;
+        match fs::remove_file(manifest_path(&engine, &source.id)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         Ok(SourceInfo::from(&source))
     })
     .await?;
