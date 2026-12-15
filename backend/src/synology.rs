@@ -590,6 +590,29 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
     Ok(())
 }
 
+async fn validate_remote_directory(
+    client: &Client,
+    view_id: u64,
+    remote_root: &str,
+) -> Result<()> {
+    let mut current = "/".to_owned();
+    for component in remote_root.trim_matches('/').split('/').filter(|part| !part.is_empty()) {
+        let nodes = client
+            .list_dir(view_id, &current)
+            .await
+            .map_err(anyhow::Error::from)?;
+        ensure!(
+            nodes.iter().any(|node| {
+                !node.is_removed && node.name == component && node.file_type == FileType::Dir
+            }),
+            "Synology 远程目录不存在或当前账号无权访问：{}",
+            remote_root
+        );
+        current = join_remote(&current, component);
+    }
+    Ok(())
+}
+
 async fn collect_remote_files(
     client: &Client,
     view_id: u64,
@@ -709,6 +732,19 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
         "Synology 本地缓存目录的实际路径已发生变化"
     );
     validate_registered_root(engine, source)?;
+
+    let share = client
+        .list_shares()
+        .await
+        .map_err(anyhow::Error::from)?
+        .into_iter()
+        .find(|share| share.view_id == source.view_id)
+        .context("Synology 共享文件夹不存在或当前账号无权访问")?;
+    ensure!(
+        share.can_download && share.can_sync,
+        "当前账号已失去同步此 Synology 共享文件夹的权限"
+    );
+    validate_remote_directory(client, source.view_id, &source.remote_path).await?;
 
     let previous = read_manifest(engine, &source.id)?;
     let (directories, files, mut warnings) =
@@ -969,10 +1005,7 @@ pub(crate) async fn add_source(
     if !share.can_download || !share.can_sync {
         return Err(anyhow::anyhow!("当前账号没有同步此 Synology 共享文件夹的权限").into());
     }
-    client
-        .list_sync(share.view_id, &remote_path, None)
-        .await
-        .map_err(anyhow::Error::from)?;
+    validate_remote_directory(&client, share.view_id, &remote_path).await?;
 
     let engine = state.engine.clone();
     let host = request.connection.host.trim().to_owned();
