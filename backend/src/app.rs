@@ -671,9 +671,9 @@ async fn delete_root(
 ) -> ApiResult<StatusCode> {
     blocking(move || {
         if state.engine.root_is_read_only(&id)? {
-            return Err(
-                anyhow::anyhow!("请通过 Synology Drive 资料库管理操作移除此只读资料库").into(),
-            );
+            return Err(anyhow::anyhow!(
+                "请通过 Synology Drive 资料库管理操作移除此只读资料库"
+            ));
         }
         state.engine.remove_root(&id)?;
         state.layout_preview.prune_idle();
