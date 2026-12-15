@@ -82,7 +82,17 @@ export default function LibraryView({
   }
 
   useEffect(() => {
-    void loadSynologySources();
+    let active = true;
+    void api<SynologySource[]>('/synology/sources')
+      .then((sources) => {
+        if (active) setSynologySources(sources);
+      })
+      .catch(() => {
+        if (active) setSynologySources([]);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   function synologyConnection() {
@@ -275,7 +285,7 @@ export default function LibraryView({
           title="资料库"
           description="连接文件夹，让每一份资料都能被找到。"
           action={
-            <div className="library-header-actions">
+            <div className="library-header-actions" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <Button
                 variant="secondary"
                 onClick={() => {
