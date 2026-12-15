@@ -935,12 +935,13 @@ mod application_diff_tests {
     fn retention_keeps_the_newest_and_prefers_larger_changes() {
         let directory = tempfile::tempdir().unwrap();
         let mut ids = Vec::new();
+        let base_time = Utc::now();
         for index in 0..=HISTORY_MAX_VERSIONS {
             let id = uuid::Uuid::new_v4().to_string();
             ids.push(id.clone());
             let version = Version {
                 id: id.clone(),
-                created_at: Utc::now() + chrono::Duration::milliseconds(index as i64),
+                created_at: base_time + chrono::Duration::milliseconds(index as i64),
                 size: 1,
                 source: "application-diff".into(),
                 changed_bytes: index as u64,
