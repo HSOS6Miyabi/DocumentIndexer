@@ -670,6 +670,10 @@ async fn delete_root(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     blocking(move || {
+        ensure!(
+            !state.engine.root_is_read_only(&id)?,
+            "请通过 Synology Drive 资料库管理操作移除此只读资料库"
+        );
         state.engine.remove_root(&id)?;
         state.layout_preview.prune_idle();
         Ok(())
