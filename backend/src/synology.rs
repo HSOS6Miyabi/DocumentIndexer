@@ -579,8 +579,8 @@ fn is_case_only_rename(source: &FsPath, target: &FsPath) -> Result<bool> {
     let Some((source_name, target_name)) = names else {
         return Ok(false);
     };
-    let same_name = source_name != target_name
-        && source_name.to_lowercase() == target_name.to_lowercase();
+    let same_name =
+        source_name != target_name && source_name.to_lowercase() == target_name.to_lowercase();
     if !same_parent || !same_name || !target.exists() {
         return Ok(false);
     }
