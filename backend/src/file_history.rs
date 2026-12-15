@@ -148,7 +148,7 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
     }
     #[cfg(windows)]
     versions.extend(vss_versions(path).unwrap_or_default());
-    versions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    versions.sort_by_key(|version| std::cmp::Reverse(version.created_at));
     Ok(versions)
 }
 
