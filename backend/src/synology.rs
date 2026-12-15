@@ -220,20 +220,32 @@ fn source_store_path(engine: &Engine) -> PathBuf {
     engine.data_directory().join("synology-sources.json")
 }
 
-fn manifest_path(engine: &Engine, source_id: &str) -> PathBuf {
-    engine
+fn manifest_path(engine: &Engine, source_id: &str) -> Result<PathBuf> {
+    let source_id = Uuid::parse_str(source_id).context("Synology 资料库编号无效")?;
+    Ok(engine
         .data_directory()
         .join("synology-manifests")
-        .join(format!("{source_id}.json"))
+        .join(format!("{source_id}.json")))
 }
 
 fn read_sources(engine: &Engine) -> Result<Vec<SourceConfig>> {
     let path = source_store_path(engine);
-    match File::open(path) {
-        Ok(file) => Ok(serde_json::from_reader(file)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.into()),
+    let sources = match File::open(path) {
+        Ok(file) => serde_json::from_reader(file)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    for source in &sources {
+        ensure!(
+            Uuid::parse_str(&source.id).is_ok()
+                && Uuid::parse_str(&source.root_id).is_ok()
+                && source.port > 0
+                && !source.name.trim().is_empty()
+                && Path::new(&source.local_path).is_absolute(),
+            "Synology 资料库配置包含无效字段"
+        );
     }
+    Ok(sources)
 }
 
 fn write_json_atomic(path: &FsPath, value: &impl Serialize) -> Result<()> {
@@ -264,7 +276,7 @@ fn write_sources(engine: &Engine, sources: &[SourceConfig]) -> Result<()> {
 }
 
 fn read_manifest(engine: &Engine, source_id: &str) -> Result<SyncManifest> {
-    let path = manifest_path(engine, source_id);
+    let path = manifest_path(engine, source_id)?;
     match File::open(path) {
         Ok(file) => Ok(serde_json::from_reader(file)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SyncManifest::default()),
@@ -273,7 +285,7 @@ fn read_manifest(engine: &Engine, source_id: &str) -> Result<SyncManifest> {
 }
 
 fn write_manifest(engine: &Engine, source_id: &str, manifest: &SyncManifest) -> Result<()> {
-    write_json_atomic(&manifest_path(engine, source_id), manifest)
+    write_json_atomic(&manifest_path(engine, source_id)?, manifest)
 }
 
 async fn connect(
@@ -620,6 +632,19 @@ async fn download_file(
     Ok(())
 }
 
+fn validate_registered_root(engine: &Engine, source: &SourceConfig) -> Result<()> {
+    let root = engine
+        .list_roots()?
+        .into_iter()
+        .find(|root| root.id == source.root_id)
+        .context("Synology 资料库对应的本地目录已被移除")?;
+    ensure!(
+        root.read_only && Path::new(&root.path) == Path::new(&source.local_path),
+        "Synology 资料库配置与只读目录注册信息不一致"
+    );
+    Ok(())
+}
+
 async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> Result<SyncReport> {
     let configured_root = PathBuf::from(&source.local_path);
     let root_metadata =
@@ -633,10 +658,7 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
         root == configured_root,
         "Synology 本地缓存目录的实际路径已发生变化"
     );
-    ensure!(
-        engine.root_is_read_only(&source.root_id)?,
-        "Synology 资料库已失去只读属性"
-    );
+    validate_registered_root(engine, source)?;
 
     let previous = read_manifest(engine, &source.id)?;
     let (directories, files, mut warnings) =
@@ -974,6 +996,7 @@ pub(crate) async fn delete_source(
             .position(|source| source.id == id)
             .context("Synology 资料库不存在")?;
         let source = sources.remove(index);
+        validate_registered_root(&engine, &source)?;
         let original_sources = read_sources(&engine)?;
         write_sources(&engine, &sources)?;
         if let Err(error) = engine.remove_root(&source.root_id) {
@@ -984,7 +1007,7 @@ pub(crate) async fn delete_source(
             }
             return Err(error);
         }
-        let _ = fs::remove_file(manifest_path(&engine, &source.id));
+        let _ = fs::remove_file(manifest_path(&engine, &source.id)?);
         Ok(SourceInfo::from(&source))
     })
     .await?;
