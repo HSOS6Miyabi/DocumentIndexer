@@ -478,10 +478,7 @@ pub fn relocate(source: &Path, target: &Path) -> Result<()> {
                 let _ = fs::remove_dir_all(&temporary);
                 return Err(error.into());
             }
-            if let Err(error) = fs::remove_dir_all(&source_dir) {
-                let _ = fs::remove_dir_all(&target_dir);
-                return Err(error.into());
-            }
+            fs::remove_dir_all(&source_dir)?;
             Ok(())
         }
         Err(error) => Err(error.into()),
