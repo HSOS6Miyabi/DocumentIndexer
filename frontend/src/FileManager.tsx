@@ -314,6 +314,17 @@ export default function FileManager(props: Props) {
       if (report.items.some((item) => !item.error)) setDialog(null);
     });
   }
+  async function deleteHistory(version: HistoryVersion) {
+    if (version.source === 'vss' || !single || !window.confirm('永久删除所选历史版本？')) return;
+    await run(async () => {
+      await api<void>(endpoint(root.id, 'history'), {
+        method: 'DELETE',
+        body: JSON.stringify({ path: single.path, version_id: version.id }),
+      });
+      setHistory((previous) => previous.filter((item) => item.id !== version.id));
+      setMessage('历史版本已删除');
+    });
+  }
   async function previewHistory(version: HistoryVersion) {
     if (!single) return;
     await run(async () => {
@@ -739,8 +750,9 @@ export default function FileManager(props: Props) {
                     <div className="trash-entry" key={version.id}>
                       <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : '文件系统 CoW'}</small></span>
                       <div className="file-actions">
-                        <Button type="button" variant="secondary" disabled={busy || version.source === 'vss'} onClick={() => void previewHistory(version)}>预览</Button>
+                        <Button type="button" variant="secondary" disabled={busy} onClick={() => void previewHistory(version)}>预览</Button>
                         <Button type="button" variant="secondary" disabled={busy} onClick={() => void restoreHistory(version)}>恢复</Button>
+                        {version.source !== 'vss' && <Button type="button" variant="ghost" disabled={busy} onClick={() => void deleteHistory(version)}>删除</Button>}
                       </div>
                     </div>
                   ))}
