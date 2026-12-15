@@ -415,11 +415,7 @@ impl Engine {
         self.add_root_with_access(path, name, watch, false)
     }
 
-    pub(crate) fn add_read_only_root(
-        &self,
-        path: &str,
-        name: Option<&str>,
-    ) -> Result<SourceRoot> {
+    pub(crate) fn add_read_only_root(&self, path: &str, name: Option<&str>) -> Result<SourceRoot> {
         self.add_root_with_access(path, name, false, true)
     }
 
@@ -508,7 +504,9 @@ impl Engine {
 
     pub(crate) fn root_is_read_only(&self, id: &str) -> Result<bool> {
         let value: Option<bool> = lock(&self.db)?
-            .query_row("SELECT read_only FROM roots WHERE id=?1", [id], |row| row.get(0))
+            .query_row("SELECT read_only FROM roots WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
             .optional()?;
         value.context("资料库不存在")
     }

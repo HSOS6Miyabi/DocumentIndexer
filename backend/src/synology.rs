@@ -1,8 +1,7 @@
 use crate::{
     app::{ApiResult, AppState, blocking},
     core::Engine,
-    file_manager,
-    file_metadata,
+    file_manager, file_metadata,
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -10,12 +9,12 @@ use axum::{
     extract::{Path, State},
 };
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sproto::{
     Client, TlsMode,
     actions::list::{FileType, NodeInfo, ShareInfo},
     client::{Config, Credentials},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
@@ -268,9 +267,7 @@ fn read_manifest(engine: &Engine, source_id: &str) -> Result<SyncManifest> {
     let path = manifest_path(engine, source_id);
     match File::open(path) {
         Ok(file) => Ok(serde_json::from_reader(file)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(SyncManifest::default())
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SyncManifest::default()),
         Err(error) => Err(error.into()),
     }
 }
@@ -440,12 +437,17 @@ fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
 }
 
 fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
-    ensure!(!target.exists(), "Synology 目标路径已存在：{}", target.display());
+    ensure!(
+        !target.exists(),
+        "Synology 目标路径已存在：{}",
+        target.display()
+    );
     crate::file_history::relocate(source, target)?;
     if let Err(error) = fs::rename(source, target) {
         if let Err(rollback) = crate::file_history::relocate(target, source) {
-            return Err(anyhow::Error::from(error)
-                .context(format!("历史版本目录回滚失败：{rollback:#}")));
+            return Err(
+                anyhow::Error::from(error).context(format!("历史版本目录回滚失败：{rollback:#}"))
+            );
         }
         return Err(error.into());
     }
@@ -481,19 +483,15 @@ async fn collect_remote_files(
             match node.file_type {
                 FileType::Dir => {
                     directories.push(relative_path.clone());
-                    queue.push_back((
-                        join_remote(&remote_directory, &node.name),
-                        relative_path,
-                    ));
+                    queue.push_back((join_remote(&remote_directory, &node.name), relative_path));
                 }
                 FileType::File => files.push(RemoteFile {
                     relative_path,
                     node,
                 }),
-                FileType::Symlink => warnings.push(format!(
-                    "已跳过符号链接：{}",
-                    relative_key(&relative_path)?
-                )),
+                FileType::Symlink => {
+                    warnings.push(format!("已跳过符号链接：{}", relative_key(&relative_path)?))
+                }
             }
             ensure!(
                 files.len() + directories.len() <= 1_000_000,
@@ -534,8 +532,7 @@ async fn download_file(
 
     if target.exists() {
         let original = OpenOptions::new().read(true).write(true).open(&target)?;
-        crate::file_history::capture(&target)
-            .context("保存同步前的本地历史版本失败")?;
+        crate::file_history::capture(&target).context("保存同步前的本地历史版本失败")?;
         file_metadata::prepare_replacement(&original, &downloaded)?;
         drop(original);
         drop(downloaded);
@@ -548,14 +545,10 @@ async fn download_file(
     Ok(())
 }
 
-async fn sync_tree(
-    engine: &Engine,
-    source: &SourceConfig,
-    client: &Client,
-) -> Result<SyncReport> {
+async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> Result<SyncReport> {
     let configured_root = PathBuf::from(&source.local_path);
-    let root_metadata = fs::symlink_metadata(&configured_root)
-        .context("Synology 本地缓存目录不可用")?;
+    let root_metadata =
+        fs::symlink_metadata(&configured_root).context("Synology 本地缓存目录不可用")?;
     ensure!(
         root_metadata.is_dir() && !root_metadata.file_type().is_symlink(),
         "Synology 本地缓存路径必须是普通目录"
@@ -623,14 +616,11 @@ async fn sync_tree(
     for remote in &files {
         let key = relative_key(&remote.relative_path)?;
         let target = safe_file_path(&root, &remote.relative_path)?;
-        let previous_entry = previous
-            .entries
-            .get(&key)
-            .or_else(|| {
-                previous_by_id
-                    .get(&remote.node.file_id)
-                    .and_then(|old_key| previous.entries.get(old_key))
-            });
+        let previous_entry = previous.entries.get(&key).or_else(|| {
+            previous_by_id
+                .get(&remote.node.file_id)
+                .and_then(|old_key| previous.entries.get(old_key))
+        });
         let unchanged = previous_entry.is_some_and(|entry| {
             entry.file_id == remote.node.file_id
                 && entry.hash == remote.node.hash
@@ -659,7 +649,10 @@ async fn sync_tree(
                 crate::file_history::discard(&old_path)?;
                 removed += 1;
             }
-            Ok(_) => bail!("待移除的 Synology 缓存路径类型发生变化：{}", old_path.display()),
+            Ok(_) => bail!(
+                "待移除的 Synology 缓存路径类型发生变化：{}",
+                old_path.display()
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 crate::file_history::discard(&old_path)?;
             }
@@ -726,10 +719,7 @@ pub(crate) async fn add_source(
         .find(|share| share.view_id == request.view_id)
         .context("Synology 共享文件夹不存在或当前账号无权访问")?;
     if !share.can_download || !share.can_sync {
-        return Err(anyhow::anyhow!(
-            "当前账号没有同步此 Synology 共享文件夹的权限"
-        )
-        .into());
+        return Err(anyhow::anyhow!("当前账号没有同步此 Synology 共享文件夹的权限").into());
     }
     client
         .list_dir(share.view_id, &remote_path)
@@ -754,8 +744,7 @@ pub(crate) async fn add_source(
         fs::create_dir_all(&path)?;
         let path = fs::canonicalize(&path)?;
         ensure!(
-            !path.starts_with(engine.data_directory())
-                && !file_manager::internal_path(&path),
+            !path.starts_with(engine.data_directory()) && !file_manager::internal_path(&path),
             "Synology 缓存目录不能位于应用数据目录或程序临时目录中"
         );
         ensure!(
@@ -770,7 +759,8 @@ pub(crate) async fn add_source(
             );
         }
         engine.add_read_only_root(
-            path.to_str().context("本地缓存路径需要使用有效的 Unicode 字符")?,
+            path.to_str()
+                .context("本地缓存路径需要使用有效的 Unicode 字符")?,
             Some(&source_name_for_root),
         )
     })
@@ -867,4 +857,3 @@ pub(crate) async fn delete_source(
     .await?;
     Ok(Json(removed))
 }
-

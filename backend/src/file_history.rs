@@ -348,7 +348,10 @@ pub fn capture(path: &Path) -> Result<()> {
         "文件在创建历史版本时发生了大小变化"
     );
     let previous = previous_chunks(&dir);
-    if previous.as_ref().is_some_and(|previous| previous == &chunks) {
+    if previous
+        .as_ref()
+        .is_some_and(|previous| previous == &chunks)
+    {
         return Ok(());
     }
     let changed = previous
@@ -469,10 +472,8 @@ pub fn relocate(source: &Path, target: &Path) -> Result<()> {
     match fs::rename(&source_dir, &target_dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-            let temporary = target_dir.with_file_name(format!(
-                "{HISTORY_DIR_PREFIX}move-{}",
-                uuid::Uuid::new_v4()
-            ));
+            let temporary = target_dir
+                .with_file_name(format!("{HISTORY_DIR_PREFIX}move-{}", uuid::Uuid::new_v4()));
             copy_history_directory(&source_dir, &temporary)?;
             if let Err(error) = fs::rename(&temporary, &target_dir) {
                 let _ = fs::remove_dir_all(&temporary);

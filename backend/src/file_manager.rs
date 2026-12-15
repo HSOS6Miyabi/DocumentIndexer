@@ -440,11 +440,7 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
     copy_tree_with_history(source, target, false)
 }
 
-fn copy_tree_with_history(
-    source: &FsPath,
-    target: &FsPath,
-    preserve_history: bool,
-) -> Result<()> {
+fn copy_tree_with_history(source: &FsPath, target: &FsPath, preserve_history: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
         return copy_link(source, target);
@@ -603,9 +599,7 @@ fn move_with_history(source: &FsPath, target: &FsPath, alias: bool) -> Result<()
     };
     if let Err(error) = result {
         if let Err(rollback) = crate::file_history::relocate(target, source) {
-            return Err(error.context(format!(
-                "移动失败，历史版本目录回滚也失败：{rollback:#}"
-            )));
+            return Err(error.context(format!("移动失败，历史版本目录回滚也失败：{rollback:#}")));
         }
         return Err(error);
     }
@@ -951,7 +945,9 @@ fn capture_history_tree(path: &FsPath, report: &mut Report) {
                 }
             }
             Ok(_) => {}
-            Err(error) => report.history_errors.push(format!("无法读取待回收目录：{error}")),
+            Err(error) => report
+                .history_errors
+                .push(format!("无法读取待回收目录：{error}")),
         }
     }
 }
@@ -2150,7 +2146,11 @@ mod tests {
         let ordinary_copy = directory.path().join("ordinary-copy");
         copy_tree(&source, &ordinary_copy)?;
         assert!(ordinary_copy.join("notes.txt").is_file());
-        assert!(!ordinary_copy.join(".document-indexer-history-test").exists());
+        assert!(
+            !ordinary_copy
+                .join(".document-indexer-history-test")
+                .exists()
+        );
 
         let move_copy = directory.path().join("move-copy");
         copy_tree_with_history(&source, &move_copy, true)?;
