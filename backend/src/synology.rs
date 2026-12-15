@@ -238,10 +238,11 @@ fn read_sources(engine: &Engine) -> Result<Vec<SourceConfig>> {
     for source in &sources {
         ensure!(
             Uuid::parse_str(&source.id).is_ok()
-                && Uuid::parse_str(&source.root_id).is_ok()
                 && source.port > 0
                 && !source.name.trim().is_empty()
-                && FsPath::new(&source.local_path).is_absolute(),
+                && FsPath::new(&source.local_path).is_absolute()
+                && blake3::hash(source.local_path.as_bytes()).to_hex().as_str()
+                    == source.root_id,
             "Synology 资料库配置包含无效字段"
         );
     }
