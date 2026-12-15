@@ -337,8 +337,18 @@ export default function LibraryView({
                         <span />
                         {statusLabel(root.status)}
                       </span>
+                      {root.read_only && <span className="source-mode-badge">Synology Drive · 只读</span>}
                     </h3>
                     <p title={root.path}>{root.path}</p>
+                    {root.read_only && synologySources.find((source) => source.root_id === root.id) && (
+                      <p className="source-path">
+                        {synologySources.find((source) => source.root_id === root.id)!.host}
+                        {' · '}
+                        {synologySources.find((source) => source.root_id === root.id)!.share_name}
+                        {' · '}
+                        {synologySources.find((source) => source.root_id === root.id)!.remote_path}
+                      </p>
+                    )}
                     <div>
                       <span>{root.file_count.toLocaleString()} 个文件</span>
                       <span>最近扫描：{formatDate(root.last_scan)}</span>
@@ -421,7 +431,7 @@ export default function LibraryView({
                     onClick={() => onBrowse(root)}
                   >
                     <FolderOpen size={15} />
-                    浏览目录
+                    {root.read_only ? '浏览只读缓存' : '浏览目录'}
                     <ArrowUpRight size={14} />
                   </button>
                 </div>
