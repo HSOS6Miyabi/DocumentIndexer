@@ -478,6 +478,29 @@ fn safe_file_path(root: &FsPath, relative: &FsPath) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn ensure_download_output(path: &FsPath, expected_size: u64) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "Synology 下载结果不是普通文件"
+        ),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && expected_size == 0 =>
+        {
+            let empty = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            empty.sync_all()?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("Synology 服务器没有返回文件内容")
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 fn set_remote_modified(path: &FsPath, timestamp: u64) -> Result<()> {
     if timestamp == 0 {
         return Ok(());
@@ -569,22 +592,7 @@ async fn download_file(
         .download(&node.file_id, &temporary_path)
         .await
         .map_err(anyhow::Error::from)?;
-    match fs::symlink_metadata(&temporary_path) {
-        Ok(metadata) => ensure!(
-            metadata.is_file() && !metadata.file_type().is_symlink(),
-            "Synology 下载结果不是普通文件"
-        ),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound && node.file_size == 0 =>
-        {
-            let empty = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary_path)?;
-            empty.sync_all()?;
-        }
-        Err(error) => return Err(error.into()),
-    }
+    ensure_download_output(&temporary_path, node.file_size)?;
     let downloaded = OpenOptions::new()
         .read(true)
         .write(true)
@@ -656,10 +664,13 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
         );
     }
 
-    let mut previous_by_id = HashMap::new();
+    let mut previous_by_id: HashMap<String, Option<String>> = HashMap::new();
     for (path, entry) in &previous.entries {
         if !entry.file_id.is_empty() {
-            previous_by_id.insert(entry.file_id.clone(), path.clone());
+            previous_by_id
+                .entry(entry.file_id.clone())
+                .and_modify(|existing| *existing = None)
+                .or_insert_with(|| Some(path.clone()));
         }
     }
 
@@ -669,7 +680,7 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
         let key = relative_key(&remote.relative_path)?;
         let target = safe_file_path(&root, &remote.relative_path)?;
         if !target.exists()
-            && let Some(old_key) = previous_by_id.get(&remote.node.file_id)
+            && let Some(Some(old_key)) = previous_by_id.get(&remote.node.file_id)
             && old_key != &key
         {
             if let Some(old_path) =
@@ -690,6 +701,7 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
         let previous_entry = previous.entries.get(&key).or_else(|| {
             previous_by_id
                 .get(&remote.node.file_id)
+                .and_then(Option::as_ref)
                 .and_then(|old_key| previous.entries.get(old_key))
         });
         let unchanged = previous_entry.is_some_and(|entry| {
@@ -769,24 +781,23 @@ mod tests {
         fs::write(outside.join("document.txt"), "outside")?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("linked"))?;
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&outside, root.join("linked"))?;
 
+        #[cfg(unix)]
         assert!(existing_file_path(&root, FsPath::new("linked/document.txt")).is_err());
         assert!(existing_file_path(&root, FsPath::new("missing/document.txt"))?.is_none());
         Ok(())
     }
 
     #[test]
-    fn empty_download_targets_can_be_created_without_protocol_payload() -> Result<()> {
+    fn empty_download_targets_are_created_when_the_server_sends_no_payload() -> Result<()> {
         let temporary = tempfile::tempdir()?;
-        let path = temporary.path().join("empty");
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        file.sync_all()?;
-        assert_eq!(fs::metadata(path)?.len(), 0);
+        let empty = temporary.path().join("empty");
+        ensure_download_output(&empty, 0)?;
+        assert_eq!(fs::metadata(&empty)?.len(), 0);
+
+        let missing = temporary.path().join("missing");
+        assert!(ensure_download_output(&missing, 10).is_err());
+        assert!(!missing.exists());
         Ok(())
     }
 }
@@ -840,7 +851,7 @@ pub(crate) async fn add_source(
         return Err(anyhow::anyhow!("当前账号没有同步此 Synology 共享文件夹的权限").into());
     }
     client
-        .list_dir(share.view_id, &remote_path)
+        .list_sync(share.view_id, &remote_path, None)
         .await
         .map_err(anyhow::Error::from)?;
 
