@@ -1097,6 +1097,10 @@ pub(crate) async fn operate(
         blocking(move || {
             let mut report = state.engine.with_file_operation(|| {
                 ensure!(state.engine.root_exists(&id)?, "资料库不存在");
+                ensure!(
+                    !state.engine.root_is_read_only(&id)?,
+                    "此资料库为只读，不能修改其中的文件"
+                );
                 apply(&state.engine, &id, operation)
             })?;
             if let Err(error) = update_indexes(&state, &mut report) {
@@ -1443,6 +1447,10 @@ pub(crate) async fn restore_history(
     Ok(Json(
         blocking(move || {
             let mut report = state.engine.with_file_operation(|| {
+                ensure!(
+                    !state.engine.root_is_read_only(&id)?,
+                    "此资料库为只读，不能恢复历史版本"
+                );
                 let mut report = Report::default();
                 let result = (|| -> Result<()> {
                     let path = selected(&state.engine, &id, &request.path)?;
@@ -1488,6 +1496,10 @@ pub(crate) async fn write_text(
     Ok(Json(
         blocking(move || {
             let mut report = state.engine.with_file_operation(|| {
+                ensure!(
+                    !state.engine.root_is_read_only(&id)?,
+                    "此资料库为只读，不能修改文件内容"
+                );
                 let mut report = Report::default();
                 let result = (|| -> Result<()> {
                     ensure!(
@@ -1588,6 +1600,10 @@ pub(crate) async fn upload(
     let replace = request.replace;
     let (temporary, file, access, expected) = blocking(move || {
         engine.with_file_operation(|| {
+            ensure!(
+                !engine.root_is_read_only(&check_id)?,
+                "此资料库为只读，不能上传文件"
+            );
             let target = destination(&directory(&engine, &check_id, &check_parent)?, &check_name)?;
             let expected = if replace {
                 let existing =
