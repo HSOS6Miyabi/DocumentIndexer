@@ -1335,10 +1335,32 @@ pub(crate) async fn history_content(
             .find(|item| item.id == request.version_id)
             .context("历史版本不存在")?;
         let snapshot = crate::file_history::version_path(&path, &version.id)?;
-        let bytes = fs::read(snapshot)?;
+        let mut file = File::open(snapshot)?;
+        let mut bytes = Vec::new();
+        file.take((TEXT_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= TEXT_LIMIT, "历史版本超过 2 MiB，无法在线预览");
         let content = String::from_utf8(bytes).context("该历史版本不是 UTF-8 文本，无法在线预览")?;
         Ok(HistoryContent { version, content })
     })).await?))
+}
+
+
+#[derive(Deserialize)]
+pub(crate) struct HistoryDeleteRequest {
+    path: String,
+    version_id: String,
+}
+
+pub(crate) async fn delete_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<HistoryDeleteRequest>,
+) -> ApiResult<StatusCode> {
+    blocking(move || state.engine.with_file_operation(|| {
+        let path = selected(&state.engine, &id, &request.path)?;
+        crate::file_history::delete(&path, &request.version_id)
+    })).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn restore_history(
