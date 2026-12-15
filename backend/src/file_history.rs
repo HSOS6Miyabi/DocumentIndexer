@@ -472,15 +472,21 @@ fn copy_history_directory(source: &Path, target: &Path) -> Result<()> {
 
 pub fn relocate(source: &Path, target: &Path) -> Result<()> {
     let source_dir = directory(source)?;
+    let target_dir = directory(target)?;
     match fs::symlink_metadata(&source_dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(&target_dir) {
+                Err(target_error) if target_error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Ok(_) => anyhow::bail!("目标位置已存在历史版本目录"),
+                Err(target_error) => Err(target_error.into()),
+            };
+        }
         Err(error) => return Err(error.into()),
         Ok(metadata) => ensure!(
             metadata.is_dir() && !metadata.file_type().is_symlink(),
             "历史版本目录无效"
         ),
     }
-    let target_dir = directory(target)?;
     match fs::symlink_metadata(&target_dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Ok(_) => anyhow::bail!("目标位置已存在历史版本目录"),
@@ -993,6 +999,37 @@ mod tests {
 #[cfg(test)]
 mod application_diff_tests {
     use super::*;
+
+    #[test]
+    fn manifest_identity_must_match_its_filename() {
+        let temporary = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let manifest = Manifest {
+            version: Version {
+                id: id.clone(),
+                created_at: Utc::now(),
+                size: 0,
+                source: "application-diff".into(),
+                changed_bytes: 0,
+                storage_bytes: 0,
+            },
+            chunks: Vec::new(),
+        };
+        assert!(manifest_identity_valid(
+            &temporary.path().join(format!("{id}.json")),
+            &manifest
+        ));
+        assert!(!manifest_identity_valid(
+            &temporary.path().join("other.json"),
+            &manifest
+        ));
+        let mut traversal = manifest;
+        traversal.version.id = "../outside".into();
+        assert!(!manifest_identity_valid(
+            &temporary.path().join("outside.json"),
+            &traversal
+        ));
+    }
 
     #[test]
     fn identical_captures_are_deduplicated_and_history_can_be_discarded() {
