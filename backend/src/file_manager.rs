@@ -1297,7 +1297,6 @@ fn replace_file(
     Ok(())
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct HistoryRequest {
     path: String,
@@ -1347,14 +1346,13 @@ pub(crate) async fn history_content(
                 let snapshot = crate::file_history::version_path(&path, &version.id)?;
                 let file = File::open(snapshot)?;
                 let mut bytes = Vec::new();
-                file.take((TEXT_LIMIT + 1) as u64)
-                    .read_to_end(&mut bytes)?;
+                file.take((TEXT_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
                 ensure!(
                     bytes.len() <= TEXT_LIMIT,
                     "历史版本超过 2 MiB，无法在线预览"
                 );
-                let content = String::from_utf8(bytes)
-                    .context("该历史版本不是 UTF-8 文本，无法在线预览")?;
+                let content =
+                    String::from_utf8(bytes).context("该历史版本不是 UTF-8 文本，无法在线预览")?;
                 Ok(HistoryContent { version, content })
             })
         })
