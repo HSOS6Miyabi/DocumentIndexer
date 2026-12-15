@@ -12,7 +12,7 @@ const DIFF_MIN_CHUNK_SIZE: usize = 64 * 1024;
 const DIFF_AVG_CHUNK_BITS: u32 = 18;
 const DIFF_MAX_CHUNK_SIZE: usize = 1024 * 1024;
 const DIFF_READ_BUFFER_SIZE: usize = 64 * 1024;
-const DIFF_GEAR_MULTIPLIER: u64 = 0x9e37_79b1_85eb_ca87;
+const DIFF_ROLLING_WINDOW_SIZE: usize = 64;
 const HISTORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 const HISTORY_MAX_VERSIONS: usize = 200;
 
@@ -66,8 +66,18 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
     let mut chunks = Vec::new();
     let mut read_buffer = vec![0u8; DIFF_READ_BUFFER_SIZE];
     let mut current = Vec::with_capacity(DIFF_MAX_CHUNK_SIZE);
+    let mut window = [0u8; DIFF_ROLLING_WINDOW_SIZE];
+    let mut window_position = 0usize;
+    let mut window_length = 0usize;
     let mut rolling = 0u64;
     let boundary_mask = (1u64 << DIFF_AVG_CHUNK_BITS) - 1;
+    let mut table = [0u64; 256];
+    for (index, value) in table.iter_mut().enumerate() {
+        let mut seed = (index as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        seed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        seed = (seed ^ (seed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        *value = seed ^ (seed >> 31);
+    }
 
     loop {
         let count = file.read(&mut read_buffer)?;
@@ -75,10 +85,18 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
             break;
         }
         for byte in &read_buffer[..count] {
+            let outgoing = if window_length == DIFF_ROLLING_WINDOW_SIZE {
+                window[window_position]
+            } else {
+                0
+            };
+            window[window_position] = *byte;
+            window_position = (window_position + 1) % DIFF_ROLLING_WINDOW_SIZE;
+            window_length = (window_length + 1).min(DIFF_ROLLING_WINDOW_SIZE);
+            rolling = rolling.rotate_left(1)
+                ^ table[usize::from(*byte)]
+                ^ table[usize::from(outgoing)];
             current.push(*byte);
-            rolling = rolling
-                .rotate_left(1)
-                .wrapping_add(u64::from(*byte).wrapping_mul(DIFF_GEAR_MULTIPLIER));
             if current.len() >= DIFF_MIN_CHUNK_SIZE
                 && (rolling & boundary_mask == 0 || current.len() >= DIFF_MAX_CHUNK_SIZE)
             {
@@ -87,7 +105,6 @@ fn fingerprint_chunks(path: &Path) -> Result<Vec<ChunkRef>> {
                     length: current.len() as u32,
                 });
                 current.clear();
-                rolling = 0;
             }
         }
     }
@@ -887,6 +904,31 @@ mod application_diff_tests {
 
         let second_store = store_diff_chunks(&path, &history_dir, &chunks).unwrap();
         assert_eq!(second_store, 0);
+    }
+
+    #[test]
+    fn content_defined_chunks_resynchronize_after_an_insertion() {
+        let temporary_directory = tempfile::tempdir().unwrap();
+        let original_path = temporary_directory.path().join("original.bin");
+        let modified_path = temporary_directory.path().join("modified.bin");
+        let mut original = vec![0u8; 8 * 1024 * 1024];
+        let mut state = 0x1234_5678u32;
+        for byte in &mut original {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let mut modified = b"inserted".to_vec();
+        modified.extend_from_slice(&original);
+        fs::write(&original_path, &original).unwrap();
+        fs::write(&modified_path, &modified).unwrap();
+
+        let old_chunks = fingerprint_chunks(&original_path).unwrap();
+        let new_chunks = fingerprint_chunks(&modified_path).unwrap();
+        let delta = changed_bytes(&old_chunks, &new_chunks);
+        assert!(delta < (2 * DIFF_MAX_CHUNK_SIZE) as u64);
+        assert!(delta < modified.len() as u64 / 2);
     }
 
     #[test]
