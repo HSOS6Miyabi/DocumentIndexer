@@ -702,7 +702,7 @@ pub(crate) async fn add_source(
         request.connection.insecure_tls,
     )
     .await?;
-    let shares = client.list_shares().await?;
+    let shares = client.list_shares().await.map_err(anyhow::Error::from)?;
     let share = shares
         .into_iter()
         .find(|share| share.view_id == request.view_id)
