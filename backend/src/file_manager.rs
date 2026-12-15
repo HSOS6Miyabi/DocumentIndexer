@@ -1335,7 +1335,7 @@ pub(crate) async fn history_content(
             .find(|item| item.id == request.version_id)
             .context("历史版本不存在")?;
         let snapshot = crate::file_history::version_path(&path, &version.id)?;
-        let mut file = File::open(snapshot)?;
+        let file = File::open(snapshot)?;
         let mut bytes = Vec::new();
         file.take((TEXT_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= TEXT_LIMIT, "历史版本超过 2 MiB，无法在线预览");
