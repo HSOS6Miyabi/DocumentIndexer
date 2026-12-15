@@ -147,10 +147,53 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn clone_file(_source: &Path, _target: &Path) -> Result<()> {
-    anyhow::bail!("Windows 本地 CoW 克隆暂不可用；可以读取系统 VSS 历史版本")
+fn clone_file(source: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: isize,
+        source_file_offset: i64,
+        target_file_offset: i64,
+        byte_count: i64,
+    }
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            device: isize, control_code: u32, input: *mut std::ffi::c_void,
+            input_size: u32, output: *mut std::ffi::c_void,
+            output_size: u32, returned: *mut u32, overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+    let input = File::open(source)?;
+    let length = input.metadata()?.len();
+    let output = OpenOptions::new().read(true).write(true).create_new(true).open(target)?;
+    output.set_len(length)?;
+    let mut data = DuplicateExtentsData {
+        file_handle: input.as_raw_handle() as isize,
+        source_file_offset: 0,
+        target_file_offset: 0,
+        byte_count: i64::try_from(length)?,
+    };
+    let mut returned = 0u32;
+    let result = unsafe {
+        DeviceIoControl(
+            output.as_raw_handle() as isize,
+            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+            (&mut data as *mut DuplicateExtentsData).cast(),
+            std::mem::size_of::<DuplicateExtentsData>() as u32,
+            std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        let error = io::Error::last_os_error();
+        drop(output);
+        let _ = fs::remove_file(target);
+        return Err(error.into());
+    }
+    output.sync_all()?;
+    Ok(())
 }
-
 
 #[cfg(windows)]
 #[derive(Deserialize)]
@@ -167,7 +210,7 @@ fn vss_copies(path: &Path) -> Result<Vec<ShadowCopy>> {
     let drive = path.components().next().context("无法确定文件所在卷")?.as_os_str().to_string_lossy().to_string();
     let script = format!(
         "$d='{}'; $v=Get-CimInstance Win32_Volume | Where-Object {{$_.DriveLetter -eq $d}}; if ($v) {{ @(Get-CimInstance Win32_ShadowCopy | Where-Object {{$_.VolumeName -eq $v.DeviceID}} | Select-Object ID,DeviceObject,InstallDate) | ConvertTo-Json -Compress }}",
-        drive.replace('\\', "").replace(''', "''")
+        drive.replace("'", "''")
     );
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
