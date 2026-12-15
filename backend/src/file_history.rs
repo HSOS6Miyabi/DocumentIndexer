@@ -25,23 +25,34 @@ struct Manifest {
 fn directory(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().context("文件名称无效")?.to_string_lossy();
     let key = blake3::hash(name.as_bytes()).to_hex();
-    let dir = path.parent().context("文件没有上级目录")?
+    let dir = path
+        .parent()
+        .context("文件没有上级目录")?
         .join(format!("{HISTORY_DIR_PREFIX}{key}"));
     if let Ok(metadata) = fs::symlink_metadata(&dir) {
-        ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(), "历史版本目录无效");
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "历史版本目录无效"
+        );
     }
     Ok(dir)
 }
 
 pub fn capture(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "历史版本仅支持普通文件");
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "历史版本仅支持普通文件"
+    );
     let dir = directory(path)?;
     match fs::create_dir(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let metadata = fs::symlink_metadata(&dir)?;
-            ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(), "历史版本目录无效");
+            ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "历史版本目录无效"
+            );
         }
         Err(error) => return Err(error.into()),
     }
@@ -62,7 +73,10 @@ pub fn capture(path: &Path) -> Result<()> {
     let manifest = dir.join(format!("{id}.json"));
     let temporary = dir.join(format!(".{id}.tmp"));
     let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         serde_json::to_writer(&mut file, &Manifest { version })?;
         use std::io::Write;
         file.flush()?;
@@ -88,16 +102,17 @@ pub fn list(path: &Path) -> Result<Vec<Version>> {
         Err(error) => return Err(error.into()),
     };
     if let Some(entries) = entries {
-    for entry in entries {
-        let entry = entry?;
-        if entry.path().extension().is_some_and(|ext| ext == "json") {
-            let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
-            if uuid::Uuid::parse_str(&manifest.version.id).is_ok()
-                && dir.join(format!("{}.cow", manifest.version.id)).is_file() {
-                versions.push(manifest.version);
+        for entry in entries {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "json") {
+                let manifest: Manifest = serde_json::from_reader(File::open(entry.path())?)?;
+                if uuid::Uuid::parse_str(&manifest.version.id).is_ok()
+                    && dir.join(format!("{}.cow", manifest.version.id)).is_file()
+                {
+                    versions.push(manifest.version);
+                }
             }
         }
-    }
     }
     #[cfg(windows)]
     versions.extend(vss_versions(path)?);
@@ -111,11 +126,16 @@ pub fn version_path(path: &Path, id: &str) -> Result<PathBuf> {
     let manifest_path = dir.join(format!("{id}.json"));
     if !manifest_path.is_file() {
         #[cfg(windows)]
-        { return vss_path(path, id); }
+        {
+            return vss_path(path, id);
+        }
         #[cfg(not(windows))]
-        { anyhow::bail!("历史版本不存在"); }
+        {
+            anyhow::bail!("历史版本不存在");
+        }
     }
-    let manifest: Manifest = serde_json::from_reader(File::open(manifest_path).context("历史版本不存在")?)?;
+    let manifest: Manifest =
+        serde_json::from_reader(File::open(manifest_path).context("历史版本不存在")?)?;
     ensure!(manifest.version.id == id, "历史版本信息无效");
     let snapshot = dir.join(format!("{id}.cow"));
     ensure!(snapshot.is_file(), "历史版本内容不存在");
@@ -131,7 +151,9 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
         let stored: Manifest = serde_json::from_reader(File::open(&manifest)?)?;
         ensure!(stored.version.id == id, "历史版本信息无效");
         fs::remove_file(&manifest)?;
-        if snapshot.is_file() { fs::remove_file(snapshot)?; }
+        if snapshot.is_file() {
+            fs::remove_file(snapshot)?;
+        }
         return Ok(());
     }
     #[cfg(windows)]
@@ -141,11 +163,24 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
 }
 
 
+#[cfg(test)]
+fn restore(path: &Path, id: &str) -> Result<()> {
+    let snapshot = version_path(path, id)?;
+    let mut input = File::open(snapshot)?;
+    let mut output = OpenOptions::new().write(true).truncate(true).open(path)?;
+    io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn clone_file(source: &Path, target: &Path) -> Result<()> {
     use std::os::fd::AsRawFd;
     let source_file = File::open(source)?;
-    let target_file = OpenOptions::new().write(true).create_new(true).open(target)?;
+    let target_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
     const FICLONE: libc::c_ulong = 0x4004_9409;
     // FICLONE shares extents on filesystems implementing the Linux reflink ioctl.
     let result = unsafe { libc::ioctl(target_file.as_raw_fd(), FICLONE, source_file.as_raw_fd()) };
@@ -161,13 +196,17 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn clone_file(source: &Path, target: &Path) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     use std::ffi::CString;
-    unsafe extern "C" { fn clonefile(src: *const i8, dst: *const i8, flags: u32) -> i32; }
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn clonefile(src: *const i8, dst: *const i8, flags: u32) -> i32;
+    }
     let src = CString::new(source.as_os_str().as_bytes())?;
     let dst = CString::new(target.as_os_str().as_bytes())?;
     let result = unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) };
-    if result != 0 { return Err(io::Error::last_os_error().into()); }
+    if result != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
     Ok(())
 }
 
@@ -184,15 +223,24 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
     #[link(name = "Kernel32")]
     unsafe extern "system" {
         fn DeviceIoControl(
-            device: isize, control_code: u32, input: *mut std::ffi::c_void,
-            input_size: u32, output: *mut std::ffi::c_void,
-            output_size: u32, returned: *mut u32, overlapped: *mut std::ffi::c_void,
+            device: isize,
+            control_code: u32,
+            input: *mut std::ffi::c_void,
+            input_size: u32,
+            output: *mut std::ffi::c_void,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
         ) -> i32;
     }
     const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
     let input = File::open(source)?;
     let length = input.metadata()?.len();
-    let output = OpenOptions::new().read(true).write(true).create_new(true).open(target)?;
+    let output = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(target)?;
     output.set_len(length)?;
     let mut data = DuplicateExtentsData {
         file_handle: input.as_raw_handle() as isize,
@@ -207,7 +255,10 @@ fn clone_file(source: &Path, target: &Path) -> Result<()> {
             FSCTL_DUPLICATE_EXTENTS_TO_FILE,
             (&mut data as *mut DuplicateExtentsData).cast(),
             std::mem::size_of::<DuplicateExtentsData>() as u32,
-            std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
         )
     };
     if result == 0 {
@@ -232,18 +283,37 @@ struct ShadowCopy {
 #[cfg(windows)]
 fn vss_copies(path: &Path) -> Result<Vec<ShadowCopy>> {
     use std::process::Command;
-    let drive = path.components().next().context("无法确定文件所在卷")?.as_os_str().to_string_lossy().to_string();
+    let drive = path
+        .components()
+        .next()
+        .context("无法确定文件所在卷")?
+        .as_os_str()
+        .to_string_lossy()
+        .to_string();
     let script = format!(
         "$d='{}'; $v=Get-CimInstance Win32_Volume | Where-Object {{$_.DriveLetter -eq $d}}; if ($v) {{ @(Get-CimInstance Win32_ShadowCopy | Where-Object {{$_.VolumeName -eq $v.DeviceID}} | Select-Object ID,DeviceObject,InstallDate) | ConvertTo-Json -Compress }}",
         drive.replace("'", "''")
     );
     let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
         .output()?;
     ensure!(output.status.success(), "无法读取 Windows 卷影副本");
-    if output.stdout.iter().all(u8::is_ascii_whitespace) { return Ok(Vec::new()); }
+    if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let values = if value.is_array() { value } else { serde_json::Value::Array(vec![value]) };
+    let values = if value.is_array() {
+        value
+    } else {
+        serde_json::Value::Array(vec![value])
+    };
     Ok(serde_json::from_value(values)?)
 }
 
@@ -269,16 +339,30 @@ fn vss_versions(path: &Path) -> Result<Vec<Version>> {
     let mut versions = Vec::new();
     let drive = path.components().next().context("无法确定文件所在卷")?.as_os_str().to_string_lossy().to_string();
     let root = PathBuf::from(format!("{}\\", drive));
-    let Ok(relative) = path.strip_prefix(&root) else { return Ok(versions); };
+    let Ok(relative) = path.strip_prefix(&root) else {
+        return Ok(versions);
+    };
     for shadow in vss_copies(path)? {
         let id = shadow.id.trim_matches(['{', '}']).to_ascii_lowercase();
-        let Ok(parsed) = uuid::Uuid::parse_str(&id) else { continue; };
+        let Ok(parsed) = uuid::Uuid::parse_str(&id) else {
+            continue;
+        };
         let candidate = PathBuf::from(shadow.device_object).join(relative);
-        let Ok(metadata) = fs::metadata(&candidate) else { continue; };
-        let date = shadow.install_date.get(..14).and_then(|value|
-            chrono::NaiveDateTime::parse_from_str(value, "%Y%m%d%H%M%S").ok()
-        ).map(|value| DateTime::<Utc>::from_naive_utc_and_offset(value, Utc)).unwrap_or_else(Utc::now);
-        versions.push(Version { id: parsed.to_string(), created_at: date, size: metadata.len(), source: "vss".into() });
+        let Ok(metadata) = fs::metadata(&candidate) else {
+            continue;
+        };
+        let date = shadow
+            .install_date
+            .get(..14)
+            .and_then(|value| chrono::NaiveDateTime::parse_from_str(value, "%Y%m%d%H%M%S").ok())
+            .map(|value| DateTime::<Utc>::from_naive_utc_and_offset(value, Utc))
+            .unwrap_or_else(Utc::now);
+        versions.push(Version {
+            id: parsed.to_string(),
+            created_at: date,
+            size: metadata.len(),
+            source: "vss".into(),
+        });
     }
     Ok(versions)
 }
@@ -303,7 +387,10 @@ mod tests {
             if capture(&path).is_ok() {
                 let versions = list(&path).unwrap();
                 assert_eq!(versions.len(), 1);
-                assert_eq!(fs::read(version_path(&path, &versions[0].id).unwrap()).unwrap(), b"original");
+                assert_eq!(
+                    fs::read(version_path(&path, &versions[0].id).unwrap()).unwrap(),
+                    b"original"
+                );
                 fs::write(&path, "changed").unwrap();
                 restore(&path, &versions[0].id).unwrap();
                 assert_eq!(fs::read(&path).unwrap(), b"original");
