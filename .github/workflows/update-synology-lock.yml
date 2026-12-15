@@ -22,11 +22,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Format backend and resolve dependencies
         run: |
-          cargo fmt --manifest-path backend/Cargo.toml
+          cargo fmt --all --manifest-path backend/Cargo.toml
           cargo check --manifest-path backend/Cargo.toml --lib || true
       - name: Commit lockfile
         run: |
-          if git diff --quiet -- Cargo.lock; then
+          if git diff --quiet -- Cargo.lock backend/src; then
             exit 0
           fi
           git config user.name "github-actions[bot]"
