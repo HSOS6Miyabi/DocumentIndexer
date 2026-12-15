@@ -530,9 +530,7 @@ fn cached_file_matches(path: &FsPath, entry: &SyncEntry) -> Result<bool> {
     if entry.local_hash.is_empty() {
         return Ok(false);
     }
-    if entry.mtime > 0
-        && metadata.modified()? == UNIX_EPOCH + Duration::from_secs(entry.mtime)
-    {
+    if entry.mtime > 0 && metadata.modified()? == UNIX_EPOCH + Duration::from_secs(entry.mtime) {
         return Ok(true);
     }
     Ok(hash_file(path)? == entry.local_hash)
@@ -585,13 +583,13 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
     Ok(())
 }
 
-async fn validate_remote_directory(
-    client: &Client,
-    view_id: u64,
-    remote_root: &str,
-) -> Result<()> {
+async fn validate_remote_directory(client: &Client, view_id: u64, remote_root: &str) -> Result<()> {
     let mut current = "/".to_owned();
-    for component in remote_root.trim_matches('/').split('/').filter(|part| !part.is_empty()) {
+    for component in remote_root
+        .trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+    {
         let (nodes, _) = client
             .list_sync(view_id, &current, None)
             .await
