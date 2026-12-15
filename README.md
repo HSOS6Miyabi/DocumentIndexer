@@ -347,6 +347,34 @@ GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，并使�
 
 在 macOS 上部署 LibreOffice 版式转换时，建议安装支持中文的字体，例如 `brew install --cask font-noto-sans-cjk-sc`，以提高中文文档的字体覆盖率。
 
+## Synology Drive Client 兼容支持
+
+DocumentIndexer 可以通过 Synology Drive Client 使用的原生同步协议连接 Synology NAS，并将 NAS 共享文件夹同步到服务器本地缓存目录，再由现有索引引擎处理缓存文件。协议客户端基于已公开的逆向实现 `sproto`。
+
+### 连接 NAS
+
+在「资料库」页面选择「连接 Synology Drive」：
+
+1. 输入 NAS 主机名或 IP 地址。默认协议端口为 `6690`。
+2. 使用 NAS 用户名和密码登录；启用两步验证时填写验证码。也可以提供 Synology Drive Client 会话中的 `session` 和 `restore_id`。
+3. 获取共享文件夹列表，并选择同时具有下载和同步权限的共享文件夹。
+4. 输入共享文件夹内的远程目录。填写 `/` 可同步整个共享文件夹。
+5. 指定运行 DocumentIndexer 的计算机上的本地缓存目录。该目录必须使用绝对路径、初始时为空，并且不能与现有资料库或应用数据目录重叠。
+
+NAS 使用受信任的 TLS 证书时保持默认设置。仅当 NAS 使用自签名证书且系统无法验证时，才启用「接受 NAS 自签名证书」。
+
+### 同步行为
+
+添加资料库后会执行首次同步。之后可以在资料库卡片中手动启动同步。同步过程会：
+
+- 下载新增文件和内容发生变化的文件。
+- 根据 Synology 文件标识识别文件重命名，并尽可能保留原有历史版本。
+- 移除远程目录中已删除的文件。
+- 跳过符号链接，并报告跳过情况。
+- 在替换本地缓存文件前保存现有历史版本，然后更新索引。
+
+Synology 资料库在 DocumentIndexer 中以只读方式显示。文件管理器仍可浏览、预览、下载和检索缓存内容；编辑、上传、删除、移动、权限修改及历史版本恢复操作均不可用。移除 Synology 资料库只会删除本地索引注册和同步配置，保留本地缓存文件。
+
 ## CloudSync 桌面同步与云端索引
 
 使用 CloudSync 原生服务器和客户端，可以将同步目录作为 DocumentIndexer
