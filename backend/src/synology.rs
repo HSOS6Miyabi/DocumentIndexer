@@ -880,7 +880,10 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
             current
                 .get_mut(&key)
                 .context("Synology 同步清单缺少当前文件")?
-                .local_hash = hash_file(&target)?;
+                .local_hash = previous_entry
+                .context("Synology 上一轮同步清单缺少当前文件")?
+                .local_hash
+                .clone();
             skipped += 1;
             continue;
         }
