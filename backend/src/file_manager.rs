@@ -729,7 +729,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
         Operation::Recycle { paths } => {
             ensure!(!paths.is_empty(), "请选择需要删除的文件");
             for path in paths {
-                let result = recycle(engine, id, &path, &mut report.changed);
+                let result = recycle(engine, id, &path, &mut report);
                 report.record(path, result);
             }
         }
@@ -935,11 +935,33 @@ fn trash_record(engine: &Engine, root: &str, id: &str) -> Result<(TrashEntry, Pa
     Ok((record, folder))
 }
 
-fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) -> Result<()> {
+fn capture_history_tree(path: &FsPath, report: &mut Report) {
+    for entry in WalkDir::new(path)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_entry(|entry| !internal_name(entry.file_name()))
+    {
+        match entry {
+            Ok(entry) if entry.file_type().is_file() => {
+                if let Err(error) = crate::file_history::capture(entry.path()) {
+                    report
+                        .history_errors
+                        .push(format!("{}：{error:#}", entry.path().display()));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => report.history_errors.push(format!("无法读取待回收目录：{error}")),
+        }
+    }
+}
+
+fn recycle(engine: &Engine, root: &str, path: &str, report: &mut Report) -> Result<()> {
     let source = selected_entry(engine, root, path)?;
     protect_registered_roots(engine, &source)?;
     validate_tree(engine, &source, true)?;
     let metadata = fs::symlink_metadata(&source)?;
+    capture_history_tree(&source, report);
     let id = uuid::Uuid::new_v4().to_string();
     let folder = trash_directory(engine)?.join(&id);
     fs::create_dir(&folder)?;
@@ -967,7 +989,7 @@ fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) 
         let mut info = File::create_new(folder.join("entry.json"))?;
         serde_json::to_writer(&mut info, &record)?;
         info.sync_all()?;
-        changed.push(source.clone());
+        report.changed.push(source.clone());
         move_with_history(&source, &content, false)
     })();
     if result.is_err() && fs::symlink_metadata(&content).is_err() {
