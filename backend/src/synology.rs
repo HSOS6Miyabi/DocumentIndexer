@@ -167,8 +167,8 @@ fn local_client_database_paths() -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     #[cfg(windows)]
     {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
-            .context("无法读取 Windows LOCALAPPDATA 环境变量")?;
+        let local_app_data =
+            std::env::var_os("LOCALAPPDATA").context("无法读取 Windows LOCALAPPDATA 环境变量")?;
         paths.push(
             PathBuf::from(local_app_data)
                 .join("SynologyDrive")
@@ -211,7 +211,12 @@ fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
         &database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .with_context(|| format!("无法只读打开 Synology Drive Client 数据库：{}", database.display()))?;
+    .with_context(|| {
+        format!(
+            "无法只读打开 Synology Drive Client 数据库：{}",
+            database.display()
+        )
+    })?;
     let mut statement = connection
         .prepare(
             "SELECT rowid, session, restore_id,
