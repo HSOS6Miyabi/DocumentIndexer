@@ -66,6 +66,14 @@ export interface SourceRoot {
   file_count: number;
   error: string | null;
 }
+export interface SynologyLocalConnection {
+  id: string;
+  host: string;
+  port: number;
+  session: string;
+  restore_id: string;
+  insecure_tls: boolean;
+}
 export interface SynologyShare {
   view_id: number;
   name: string;
