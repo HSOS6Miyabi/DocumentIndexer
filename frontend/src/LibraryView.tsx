@@ -182,7 +182,7 @@ export default function LibraryView({
       await refresh();
       await loadSynologySources();
       const warningSummary = report.warnings.length
-        ? `另有 ${report.warnings.length} 个符号链接未同步。`
+        ? `需要处理 ${report.warnings.length} 项：${report.warnings.slice(0, 3).join('；')}${report.warnings.length > 3 ? '；其余项目请查看同步日志' : ''}`
         : '';
       notify(`Synology Drive 同步完成：下载 ${report.downloaded} 个，跳过 ${report.skipped} 个，移动 ${report.moved} 个，删除 ${report.removed} 个。${warningSummary}`);
     } catch (error) {
