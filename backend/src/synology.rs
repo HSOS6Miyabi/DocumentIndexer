@@ -900,7 +900,7 @@ async fn download_file(
     root: &FsPath,
     relative: &FsPath,
     node: &NodeInfo,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let target = safe_file_path(root, relative)?;
     let parent = target.parent().context("本地同步文件没有上级目录")?;
     let temporary_directory = tempfile::Builder::new()
@@ -936,7 +936,10 @@ async fn download_file(
         fs::rename(&temporary_path, &target)?;
     }
     set_remote_modified(&target, node.mtime)?;
-    Ok(())
+    let history_warning = crate::file_history::capture(&target)
+        .err()
+        .map(|error| format!("{}：无法保存同步后的历史版本：{error:#}", relative.display()));
+    Ok(history_warning)
 }
 
 fn validate_registered_root(engine: &Engine, source: &SourceConfig) -> Result<()> {
@@ -1078,7 +1081,11 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
             skipped += 1;
             continue;
         }
-        download_file(client, &root, &remote.relative_path, &remote.node).await?;
+        if let Some(warning) =
+            download_file(client, &root, &remote.relative_path, &remote.node).await?
+        {
+            warnings.push(warning);
+        }
         current
             .get_mut(&key)
             .context("Synology 同步清单缺少当前文件")?
