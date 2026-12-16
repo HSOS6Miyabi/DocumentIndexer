@@ -1022,7 +1022,8 @@ mod tests {
     }
 
     #[test]
-    fn cached_file_validation_detects_content_changes_even_when_size_and_mtime_match() -> Result<()> {
+    fn cached_file_validation_detects_content_changes_even_when_size_and_mtime_match() -> Result<()>
+    {
         let temporary = tempfile::tempdir()?;
         let path = temporary.path().join("document.txt");
         fs::write(&path, "original")?;
