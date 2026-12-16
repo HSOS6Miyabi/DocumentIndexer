@@ -530,9 +530,6 @@ fn cached_file_matches(path: &FsPath, entry: &SyncEntry) -> Result<bool> {
     if entry.local_hash.is_empty() {
         return Ok(false);
     }
-    if entry.mtime > 0 && metadata.modified()? == UNIX_EPOCH + Duration::from_secs(entry.mtime) {
-        return Ok(true);
-    }
     Ok(hash_file(path)? == entry.local_hash)
 }
 
@@ -640,6 +637,41 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
     Ok(())
 }
 
+async fn list_directory_nodes(
+    client: &Client,
+    view_id: u64,
+    remote_path: &str,
+) -> Result<Vec<NodeInfo>> {
+    const MAX_DIRECTORY_ENTRIES: usize = 1_000_000;
+    let mut nodes = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
+
+    loop {
+        let (mut page, next_cursor) = client
+            .list_sync(view_id, remote_path, cursor.as_deref())
+            .await
+            .map_err(anyhow::Error::from)?;
+        nodes.append(&mut page);
+        ensure!(
+            nodes.len() <= MAX_DIRECTORY_ENTRIES,
+            "Synology 单个目录包含超过 100 万个条目"
+        );
+        match next_cursor {
+            Some(next) => {
+                ensure!(!next.is_empty(), "Synology 返回了空分页游标");
+                ensure!(
+                    seen_cursors.insert(next.clone()),
+                    "Synology 分页游标重复，无法继续读取目录"
+                );
+                cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+    Ok(nodes)
+}
+
 async fn validate_remote_directory(client: &Client, view_id: u64, remote_root: &str) -> Result<()> {
     let mut current = "/".to_owned();
     for component in remote_root
@@ -647,10 +679,7 @@ async fn validate_remote_directory(client: &Client, view_id: u64, remote_root: &
         .split('/')
         .filter(|part| !part.is_empty())
     {
-        let (nodes, _) = client
-            .list_sync(view_id, &current, None)
-            .await
-            .map_err(anyhow::Error::from)?;
+        let nodes = list_directory_nodes(client, view_id, &current).await?;
         ensure!(
             nodes.iter().any(|node| {
                 !node.is_removed && node.name == component && node.file_type == FileType::Dir
@@ -679,10 +708,7 @@ async fn collect_remote_files(
             visited.insert(remote_directory.clone()),
             "Synology 目录结构包含循环引用"
         );
-        let (nodes, _) = client
-            .list_sync(view_id, &remote_directory, None)
-            .await
-            .map_err(anyhow::Error::from)?;
+        let nodes = list_directory_nodes(client, view_id, &remote_directory).await?;
         for node in nodes {
             if node.is_removed {
                 continue;
@@ -897,15 +923,21 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
 
     let current_paths = current.keys().cloned().collect::<HashSet<_>>();
     let mut removed = 0usize;
-    for old_key in previous.entries.keys() {
+    for (old_key, old_entry) in &previous.entries {
         if current_paths.contains(old_key) || moved_old_paths.contains(old_key) {
             continue;
         }
         let relative = relative_from_key(old_key)?;
         if let Some(old_path) = existing_file_path(&root, &relative)? {
-            fs::remove_file(&old_path)?;
-            crate::file_history::discard(&old_path)?;
-            removed += 1;
+            if cached_file_matches(&old_path, old_entry)? {
+                fs::remove_file(&old_path)?;
+                crate::file_history::discard(&old_path)?;
+                removed += 1;
+            } else {
+                warnings.push(format!(
+                    "远端文件已删除，但本地文件存在未同步修改，已保留：{old_key}"
+                ));
+            }
         } else {
             crate::file_history::discard(&root.join(relative))?;
         }
