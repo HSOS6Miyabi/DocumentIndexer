@@ -619,9 +619,17 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
             "历史版本来源无效"
         );
         if manifest.version.source == "application-diff" {
-            let mut reconstructed_size = 0u64;
+            let reconstructed_size = manifest.chunks.iter().try_fold(0u64, |total, chunk| {
+                ensure!(valid_chunk(chunk), "历史版本数据块信息无效");
+                total
+                    .checked_add(u64::from(chunk.length))
+                    .context("历史版本数据长度溢出")
+            })?;
+            ensure!(
+                reconstructed_size == manifest.version.size,
+                "历史版本数据长度与清单不一致"
+            );
             for chunk in manifest.chunks {
-                ensure!(valid_chunk(&chunk), "历史版本数据块信息无效");
                 let object = dir.join(format!(".chunk-{}", chunk.hash));
                 let object_metadata = fs::symlink_metadata(&object)?;
                 ensure!(
@@ -629,6 +637,10 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
                     "历史版本数据块必须是普通文件"
                 );
                 let mut input = File::open(object)?;
+                ensure!(
+                    input.metadata()?.len() == u64::from(chunk.length),
+                    "历史版本数据块长度校验失败"
+                );
                 let mut bytes = vec![0u8; chunk.length as usize];
                 input.read_exact(&mut bytes)?;
                 ensure!(
@@ -636,12 +648,7 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
                     "历史版本数据块校验失败"
                 );
                 output.write_all(&bytes)?;
-                reconstructed_size = reconstructed_size.saturating_add(u64::from(chunk.length));
             }
-            ensure!(
-                reconstructed_size == manifest.version.size,
-                "历史版本数据长度与清单不一致"
-            );
         } else {
             let snapshot = dir.join(format!("{id}.cow"));
             let snapshot_metadata = fs::symlink_metadata(&snapshot)?;
@@ -654,14 +661,22 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
                 input.metadata()?.len() == manifest.version.size,
                 "历史版本文件长度与清单不一致"
             );
-            io::copy(&mut input, output)?;
+            ensure!(
+                io::copy(&mut input, output)? == manifest.version.size,
+                "历史版本读取长度不匹配"
+            );
         }
         return Ok(());
     }
     #[cfg(windows)]
     {
         let snapshot = vss_path(path, id)?;
-        io::copy(&mut File::open(snapshot)?, output)?;
+        let mut input = File::open(snapshot)?;
+        let expected_size = fs::metadata(&input)?.len();
+        ensure!(
+            io::copy(&mut input, output)? == expected_size,
+            "VSS 历史版本读取长度不匹配"
+        );
         Ok(())
     }
     #[cfg(not(windows))]
