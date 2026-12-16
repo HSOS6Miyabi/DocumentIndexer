@@ -591,9 +591,7 @@ fn validate_remote_path_collisions<'a>(
             key.clone()
         };
         if let Some(existing) = seen.insert(comparison, key.clone()) {
-            bail!(
-                "本地文件系统无法区分远端路径“{existing}”和“{key}”"
-            );
+            bail!("本地文件系统无法区分远端路径“{existing}”和“{key}”");
         }
     }
     Ok(())
