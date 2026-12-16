@@ -162,7 +162,7 @@ pub(crate) struct LocalClientConnection {
     insecure_tls: bool,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn local_client_database_paths() -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     #[cfg(windows)]
@@ -196,10 +196,21 @@ fn local_client_database_paths() -> Result<Vec<PathBuf>> {
                 .join("sys.sqlite"),
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var_os("HOME").context("无法读取 HOME 环境变量")?;
+        paths.push(
+            PathBuf::from(home)
+                .join(".SynologyDrive")
+                .join("data")
+                .join("db")
+                .join("sys.sqlite"),
+        );
+    }
     Ok(paths)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn read_connections_from_database(database: &FsPath) -> Result<Vec<LocalClientConnection>> {
     use rusqlite::{Connection, OpenFlags};
 
@@ -261,7 +272,7 @@ fn read_connections_from_database(database: &FsPath) -> Result<Vec<LocalClientCo
     Ok(connections)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
     let database = local_client_database_paths()?
         .into_iter()
@@ -270,9 +281,9 @@ fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
     read_connections_from_database(&database)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
-    bail!("自动读取 Synology Drive Client 会话目前支持 Windows 和 macOS")
+    bail!("自动读取 Synology Drive Client 会话目前支持 Windows、macOS 和 Linux")
 }
 
 #[derive(Serialize)]
