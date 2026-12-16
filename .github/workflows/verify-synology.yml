@@ -1,45 +1,53 @@
-name: Verify Synology integration changes
+name: Verify Synology integration
 
 on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - Cargo.lock
+      - backend/Cargo.toml
+      - backend/src/**
+      - .github/workflows/verify-synology.yml
   push:
     branches:
       - feature/file-history-cow
     paths:
+      - Cargo.lock
       - backend/Cargo.toml
       - backend/src/**
       - .github/workflows/verify-synology.yml
 
 concurrency:
-  group: synology-integration-${{ github.ref }}
+  group: synology-integration-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    name: Verify / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: feature/file-history-cow
-          token: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
-      - name: Format Rust sources
-        run: cargo fmt --all --manifest-path backend/Cargo.toml
-      - name: Commit formatting and lockfile updates
-        run: |
-          if git diff --quiet -- Cargo.lock backend/src; then
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.lock backend/src
-          git commit -m "Format and verify Synology integration"
-          git push origin HEAD:feature/file-history-cow
-      - name: Verify formatting
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend -> target
+      - name: Check Rust formatting
         run: cargo fmt --all --manifest-path backend/Cargo.toml -- --check
-      - name: Compile all targets with the committed lockfile
-        run: cargo check --locked --manifest-path backend/Cargo.toml --all-targets
+      - name: Run Clippy
+        run: cargo clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings
       - name: Run backend tests
-        run: cargo test --locked --manifest-path backend/Cargo.toml
+        run: cargo test --locked --manifest-path backend/Cargo.toml --all-targets
