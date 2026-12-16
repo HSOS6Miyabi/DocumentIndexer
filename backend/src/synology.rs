@@ -760,48 +760,21 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
     Ok(())
 }
 
-fn advance_page_cursor(
-    next_cursor: Option<String>,
-    seen_cursors: &mut HashSet<String>,
-) -> Result<Option<String>> {
-    match next_cursor {
-        Some(cursor) => {
-            ensure!(!cursor.is_empty(), "Synology 返回了空分页游标");
-            ensure!(
-                seen_cursors.insert(cursor.clone()),
-                "Synology 分页游标重复，无法继续读取目录"
-            );
-            Ok(Some(cursor))
-        }
-        None => Ok(None),
-    }
-}
-
 async fn list_directory_nodes(
     client: &Client,
     view_id: u64,
     remote_path: &str,
 ) -> Result<Vec<NodeInfo>> {
-    const MAX_DIRECTORY_ENTRIES: usize = 1_000_000;
-    let mut nodes = Vec::new();
-    let mut cursor: Option<String> = None;
-    let mut seen_cursors = HashSet::new();
-
-    loop {
-        let (mut page, next_cursor) = client
-            .list_sync(view_id, remote_path, cursor.as_deref())
-            .await
-            .map_err(anyhow::Error::from)?;
-        nodes.append(&mut page);
-        ensure!(
-            nodes.len() <= MAX_DIRECTORY_ENTRIES,
-            "Synology 单个目录包含超过 100 万个条目"
-        );
-        cursor = advance_page_cursor(next_cursor, &mut seen_cursors)?;
-        if cursor.is_none() {
-            break;
-        }
-    }
+    // list_sync_to_device returns the complete directory on an initial request.
+    // Its cursor is a change-detection token, not a pagination token.
+    let (nodes, _) = client
+        .list_sync(view_id, remote_path, None)
+        .await
+        .map_err(anyhow::Error::from)?;
+    ensure!(
+        nodes.len() <= 1_000_000,
+        "Synology 单个目录包含超过 100 万个条目"
+    );
     Ok(nodes)
 }
 
@@ -1134,18 +1107,6 @@ mod tests {
             })?;
         assert_eq!(count, 2);
         Ok(())
-    }
-
-    #[test]
-    fn pagination_rejects_empty_and_repeated_cursors() {
-        let mut seen = HashSet::new();
-        assert_eq!(
-            advance_page_cursor(Some("page-1".into()), &mut seen).unwrap(),
-            Some("page-1".into())
-        );
-        assert!(advance_page_cursor(Some("page-1".into()), &mut seen).is_err());
-        assert!(advance_page_cursor(Some(String::new()), &mut seen).is_err());
-        assert_eq!(advance_page_cursor(None, &mut seen).unwrap(), None);
     }
 
     #[test]
