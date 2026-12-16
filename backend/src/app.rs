@@ -335,6 +335,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/cloud/status", get(crate::cloud::status))
+        .route(
+            "/api/synology/local-connections",
+            get(crate::synology::local_connections),
+        )
         .route("/api/synology/shares", post(crate::synology::shares))
         .route(
             "/api/synology/sources",
