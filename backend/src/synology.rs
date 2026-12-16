@@ -199,6 +199,7 @@ fn local_client_database_paths() -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 fn read_connections_from_database(database: &FsPath) -> Result<Vec<LocalClientConnection>> {
     use rusqlite::{Connection, OpenFlags};
 
