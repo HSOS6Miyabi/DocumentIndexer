@@ -199,16 +199,11 @@ fn local_client_database_paths() -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
+fn read_connections_from_database(database: &FsPath) -> Result<Vec<LocalClientConnection>> {
     use rusqlite::{Connection, OpenFlags};
 
-    let database = local_client_database_paths()?
-        .into_iter()
-        .find(|path| path.is_file())
-        .context("未找到本机 Synology Drive Client 的 sys.sqlite")?;
     let connection = Connection::open_with_flags(
-        &database,
+        database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| {
@@ -263,6 +258,15 @@ fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
         "Synology Drive Client 数据库中没有可复用的登录会话"
     );
     Ok(connections)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
+    let database = local_client_database_paths()?
+        .into_iter()
+        .find(|path| path.is_file())
+        .context("未找到本机 Synology Drive Client 的 sys.sqlite")?;
+    read_connections_from_database(&database)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -1087,6 +1091,49 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_client_database_imports_all_valid_sessions_without_writing_to_database() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let database = temporary.path().join("sys.sqlite");
+        {
+            let connection = rusqlite::Connection::open(&database)?;
+            connection.execute_batch(
+                "CREATE TABLE connection_table (
+                    session TEXT NOT NULL,
+                    restore_id TEXT NOT NULL,
+                    server_ip TEXT,
+                    host_name TEXT NOT NULL,
+                    server_port INTEGER NOT NULL,
+                    ssl_allow_untrust INTEGER NOT NULL
+                );
+                INSERT INTO connection_table VALUES
+                    ('session-a', 'restore-a', '192.0.2.10', 'nas-a.example', 6690, 0),
+                    ('session-b', 'restore-b', '', 'nas-b.example', 6691, 1);",
+            )?;
+        }
+
+        let connections = read_connections_from_database(&database)?;
+        assert_eq!(connections.len(), 2);
+        assert_eq!(connections[0].host, "192.0.2.10");
+        assert_eq!(connections[0].port, 6690);
+        assert!(!connections[0].insecure_tls);
+        assert_eq!(connections[1].host, "nas-b.example");
+        assert_eq!(connections[1].port, 6691);
+        assert!(connections[1].insecure_tls);
+
+        let connection = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM connection_table",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 2);
+        Ok(())
+    }
 
     #[test]
     fn pagination_rejects_empty_and_repeated_cursors() {
