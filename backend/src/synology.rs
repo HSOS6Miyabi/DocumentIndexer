@@ -1454,10 +1454,18 @@ pub(crate) async fn delete_source(
             .position(|source| source.id == id)
             .context("Synology 资料库不存在")?;
         let source = sources.remove(index);
-        validate_registered_root(&engine, &source)?;
         let original_sources = read_sources(&engine)?;
+        let registered_root = engine
+            .list_roots()?
+            .into_iter()
+            .find(|root| root.id == source.root_id);
+        let remove_registered_root = registered_root.as_ref().is_some_and(|root| {
+            root.read_only && FsPath::new(&root.path) == FsPath::new(&source.local_path)
+        });
         write_sources(&engine, &sources)?;
-        if let Err(error) = engine.remove_root(&source.root_id) {
+        if remove_registered_root
+            && let Err(error) = engine.remove_root(&source.root_id)
+        {
             if let Err(rollback) = write_sources(&engine, &original_sources) {
                 return Err(error.context(format!("恢复 Synology 资料库配置失败：{rollback:#}")));
             }
