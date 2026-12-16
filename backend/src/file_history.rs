@@ -672,7 +672,7 @@ pub fn write_version(path: &Path, id: &str, output: &mut impl Write) -> Result<(
     {
         let snapshot = vss_path(path, id)?;
         let mut input = File::open(snapshot)?;
-        let expected_size = fs::metadata(&input)?.len();
+        let expected_size = input.metadata()?.len();
         ensure!(
             io::copy(&mut input, output)? == expected_size,
             "VSS 历史版本读取长度不匹配"
