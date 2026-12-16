@@ -1093,7 +1093,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_client_database_imports_all_valid_sessions_without_writing_to_database() -> Result<()> {
+    fn local_client_database_imports_all_valid_sessions_without_writing_to_database() -> Result<()>
+    {
         let temporary = tempfile::tempdir()?;
         let database = temporary.path().join("sys.sqlite");
         {
@@ -1126,11 +1127,10 @@ mod tests {
             &database,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM connection_table",
-            [],
-            |row| row.get(0),
-        )?;
+        let count: i64 =
+            connection.query_row("SELECT COUNT(*) FROM connection_table", [], |row| {
+                row.get(0)
+            })?;
         assert_eq!(count, 2);
         Ok(())
     }
