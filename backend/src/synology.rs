@@ -1459,13 +1459,9 @@ pub(crate) async fn delete_source(
             .list_roots()?
             .into_iter()
             .find(|root| root.id == source.root_id);
-        let remove_registered_root = registered_root
-            .as_ref()
-            .is_some_and(|root| root.read_only);
+        let remove_registered_root = registered_root.as_ref().is_some_and(|root| root.read_only);
         write_sources(&engine, &sources)?;
-        if remove_registered_root
-            && let Err(error) = engine.remove_root(&source.root_id)
-        {
+        if remove_registered_root && let Err(error) = engine.remove_root(&source.root_id) {
             if let Err(rollback) = write_sources(&engine, &original_sources) {
                 return Err(error.context(format!("恢复 Synology 资料库配置失败：{rollback:#}")));
             }
