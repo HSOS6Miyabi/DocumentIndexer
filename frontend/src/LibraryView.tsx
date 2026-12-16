@@ -13,7 +13,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import type { IndexJob, SourceRoot, Status, SynologyShare, SynologySource } from './types';
+import type { IndexJob, SourceRoot, Status, SynologyLocalConnection, SynologyShare, SynologySource } from './types';
 import { api, errorText, post } from './api';
 import type { Notify } from './App';
 import DirectoryBrowser from './DirectoryBrowser';
@@ -72,6 +72,8 @@ export default function LibraryView({
   const [synologyLocalPath, setSynologyLocalPath] = useState('');
   const [synologyName, setSynologyName] = useState('');
   const [synologyTesting, setSynologyTesting] = useState(false);
+  const [synologyLocalConnections, setSynologyLocalConnections] = useState<SynologyLocalConnection[]>([]);
+  const [synologyLocalConnectionId, setSynologyLocalConnectionId] = useState('');
 
   async function loadSynologySources() {
     try {
@@ -98,6 +100,32 @@ export default function LibraryView({
   function invalidateSynologyShares() {
     setSynologyShares([]);
     setSynologyViewId('');
+  }
+
+  async function loadSynologyLocalConnections() {
+    setError('');
+    try {
+      const connections = await api<SynologyLocalConnection[]>('/synology/local-connections');
+      setSynologyLocalConnections(connections);
+      setSynologyLocalConnectionId(connections[0]?.id || '');
+      if (connections.length === 0) setError('本机 Synology Drive Client 中没有可复用的登录会话。');
+    } catch (error) {
+      setError(errorText(error));
+    }
+  }
+
+  function useSynologyLocalConnection() {
+    const connection = synologyLocalConnections.find((item) => item.id === synologyLocalConnectionId);
+    if (!connection) return;
+    setSynologyHost(connection.host);
+    setSynologyPort(String(connection.port));
+    setSynologyUsername('');
+    setSynologyPassword('');
+    setSynologySession(connection.session);
+    setSynologyRestoreId(connection.restore_id);
+    setSynologyInsecureTls(connection.insecure_tls);
+    invalidateSynologyShares();
+    notify('已读取 Synology Drive Client 登录会话。');
   }
 
   function synologyConnection() {
@@ -620,6 +648,39 @@ export default function LibraryView({
               </Field>
               <details className="advanced-settings">
                 <summary>使用 Synology Drive Client 会话凭据</summary>
+                <div className="synology-share-actions">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => void loadSynologyLocalConnections()}
+                  >
+                    读取本机客户端登录会话
+                  </Button>
+                </div>
+                {synologyLocalConnections.length > 0 && (
+                  <>
+                    <Field label="本机客户端连接">
+                      <Select
+                        label="Synology Drive Client 连接"
+                        value={synologyLocalConnectionId}
+                        onChange={setSynologyLocalConnectionId}
+                      >
+                        {synologyLocalConnections.map((connection) => (
+                          <option key={connection.id} value={connection.id}>
+                            {connection.host}:{connection.port}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={useSynologyLocalConnection}
+                    >
+                      使用所选登录会话
+                    </Button>
+                  </>
+                )}
                 <Field label="Session">
                   <TextInput
                     aria-label="Synology Session"
