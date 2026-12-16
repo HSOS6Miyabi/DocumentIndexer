@@ -936,9 +936,12 @@ async fn download_file(
         fs::rename(&temporary_path, &target)?;
     }
     set_remote_modified(&target, node.mtime)?;
-    let history_warning = crate::file_history::capture(&target)
-        .err()
-        .map(|error| format!("{}：无法保存同步后的历史版本：{error:#}", relative.display()));
+    let history_warning = crate::file_history::capture(&target).err().map(|error| {
+        format!(
+            "{}：无法保存同步后的历史版本：{error:#}",
+            relative.display()
+        )
+    });
     Ok(history_warning)
 }
 
