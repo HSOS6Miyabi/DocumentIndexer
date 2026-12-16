@@ -637,6 +637,23 @@ fn move_cached_file(source: &FsPath, target: &FsPath) -> Result<()> {
     Ok(())
 }
 
+fn advance_page_cursor(
+    next_cursor: Option<String>,
+    seen_cursors: &mut HashSet<String>,
+) -> Result<Option<String>> {
+    match next_cursor {
+        Some(cursor) => {
+            ensure!(!cursor.is_empty(), "Synology 返回了空分页游标");
+            ensure!(
+                seen_cursors.insert(cursor.clone()),
+                "Synology 分页游标重复，无法继续读取目录"
+            );
+            Ok(Some(cursor))
+        }
+        None => Ok(None),
+    }
+}
+
 async fn list_directory_nodes(
     client: &Client,
     view_id: u64,
@@ -657,16 +674,9 @@ async fn list_directory_nodes(
             nodes.len() <= MAX_DIRECTORY_ENTRIES,
             "Synology 单个目录包含超过 100 万个条目"
         );
-        match next_cursor {
-            Some(next) => {
-                ensure!(!next.is_empty(), "Synology 返回了空分页游标");
-                ensure!(
-                    seen_cursors.insert(next.clone()),
-                    "Synology 分页游标重复，无法继续读取目录"
-                );
-                cursor = Some(next);
-            }
-            None => break,
+        cursor = advance_page_cursor(next_cursor, &mut seen_cursors)?;
+        if cursor.is_none() {
+            break;
         }
     }
     Ok(nodes)
@@ -961,6 +971,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pagination_rejects_empty_and_repeated_cursors() {
+        let mut seen = HashSet::new();
+        assert_eq!(
+            advance_page_cursor(Some("page-1".into()), &mut seen).unwrap(),
+            Some("page-1".into())
+        );
+        assert!(advance_page_cursor(Some("page-1".into()), &mut seen).is_err());
+        assert!(advance_page_cursor(Some(String::new()), &mut seen).is_err());
+        assert_eq!(advance_page_cursor(None, &mut seen).unwrap(), None);
+    }
+
+    #[test]
     fn remote_paths_are_normalized_and_reject_traversal() {
         assert_eq!(
             normalize_remote_path(" //Team//Research/ ").unwrap(),
@@ -1000,28 +1022,22 @@ mod tests {
     }
 
     #[test]
-    fn cached_file_validation_detects_content_changes_even_when_size_and_mtime_match() -> Result<()>
-    {
+    fn cached_file_validation_detects_content_changes_even_when_size_and_mtime_match() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let path = temporary.path().join("document.txt");
         fs::write(&path, "original")?;
-        let modified = fs::metadata(&path)?
-            .modified()?
-            .duration_since(UNIX_EPOCH)?
-            .as_secs();
+        let modified = fs::metadata(&path)?.modified()?;
         let entry = SyncEntry {
             file_id: "remote-id".into(),
             hash: "remote-hash".into(),
             size: 8,
-            mtime: modified,
+            mtime: modified.duration_since(UNIX_EPOCH)?.as_secs(),
             local_hash: hash_file(&path)?,
         };
         assert!(cached_file_matches(&path, &entry)?);
         fs::write(&path, "modified")?;
         let changed = OpenOptions::new().write(true).open(&path)?;
-        changed.set_times(
-            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified + 2)),
-        )?;
+        changed.set_times(std::fs::FileTimes::new().set_modified(modified))?;
         assert!(!cached_file_matches(&path, &entry)?);
         Ok(())
     }
