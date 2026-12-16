@@ -152,6 +152,119 @@ impl From<&SourceConfig> for SourceInfo {
     }
 }
 
+#[derive(Clone, Serialize)]
+pub(crate) struct LocalClientConnection {
+    id: String,
+    host: String,
+    port: u16,
+    session: String,
+    restore_id: String,
+    insecure_tls: bool,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn local_client_database_paths() -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    #[cfg(windows)]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .context("无法读取 Windows LOCALAPPDATA 环境变量")?;
+        paths.push(
+            PathBuf::from(local_app_data)
+                .join("SynologyDrive")
+                .join("data")
+                .join("db")
+                .join("sys.sqlite"),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").context("无法读取 HOME 环境变量")?;
+        let home = PathBuf::from(home);
+        paths.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("SynologyDrive")
+                .join("data")
+                .join("db")
+                .join("sys.sqlite"),
+        );
+        paths.push(
+            home.join(".SynologyDrive")
+                .join("data")
+                .join("db")
+                .join("sys.sqlite"),
+        );
+    }
+    Ok(paths)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let database = local_client_database_paths()?
+        .into_iter()
+        .find(|path| path.is_file())
+        .context("未找到本机 Synology Drive Client 的 sys.sqlite")?;
+    let connection = Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("无法只读打开 Synology Drive Client 数据库：{}", database.display()))?;
+    let mut statement = connection
+        .prepare(
+            "SELECT rowid, session, restore_id,
+                    COALESCE(NULLIF(server_ip,''), host_name),
+                    server_port, ssl_allow_untrust
+             FROM connection_table
+             ORDER BY rowid",
+        )
+        .context("Synology Drive Client 数据库缺少兼容的 connection_table 表")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    let mut connections = Vec::new();
+    for row in rows {
+        let (id, session, restore_id, host, port, insecure_tls) = row?;
+        let Ok(port) = u16::try_from(port) else {
+            continue;
+        };
+        if session.trim().is_empty()
+            || restore_id.trim().is_empty()
+            || host.trim().is_empty()
+            || port == 0
+        {
+            continue;
+        }
+        connections.push(LocalClientConnection {
+            id: id.to_string(),
+            host: host.trim().to_owned(),
+            port,
+            session,
+            restore_id,
+            insecure_tls: insecure_tls != 0,
+        });
+    }
+    ensure!(
+        !connections.is_empty(),
+        "Synology Drive Client 数据库中没有可复用的登录会话"
+    );
+    Ok(connections)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn read_local_client_connections() -> Result<Vec<LocalClientConnection>> {
+    bail!("自动读取 Synology Drive Client 会话目前支持 Windows 和 macOS")
+}
+
 #[derive(Serialize)]
 pub(crate) struct ShareInfoResponse {
     view_id: u64,
@@ -1076,6 +1189,13 @@ mod tests {
         assert!(!missing.exists());
         Ok(())
     }
+}
+
+pub(crate) async fn local_connections(
+    State(_state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<LocalClientConnection>>> {
+    let connections = blocking(read_local_client_connections).await?;
+    Ok(Json(connections))
 }
 
 pub(crate) async fn shares(
