@@ -124,6 +124,8 @@ export default function LibraryView({
     setSynologySession(connection.session);
     setSynologyRestoreId(connection.restore_id);
     setSynologyInsecureTls(connection.insecure_tls);
+    setSynologyLocalConnections([]);
+    setSynologyLocalConnectionId('');
     invalidateSynologyShares();
     notify('已读取 Synology Drive Client 登录会话。');
   }
@@ -235,6 +237,8 @@ export default function LibraryView({
       setSynologySession('');
       setSynologyRestoreId('');
       setSynologyOtp('');
+      setSynologyLocalConnections([]);
+      setSynologyLocalConnectionId('');
       void syncSynology(source, initialOtp);
     } catch (error) {
       setError(errorText(error));
@@ -599,7 +603,15 @@ export default function LibraryView({
           title="连接 Synology Drive"
           description="使用 Synology Drive Client 同步协议读取 NAS 文件，并在本机建立只读索引缓存。"
           onClose={() => {
-            if (!mutationPending.current) setSynologyAdding(false);
+            if (!mutationPending.current) {
+              setSynologyAdding(false);
+              setSynologyPassword('');
+              setSynologySession('');
+              setSynologyRestoreId('');
+              setSynologyOtp('');
+              setSynologyLocalConnections([]);
+              setSynologyLocalConnectionId('');
+            }
           }}
         >
           <form
@@ -648,6 +660,7 @@ export default function LibraryView({
               </Field>
               <details className="advanced-settings">
                 <summary>使用 Synology Drive Client 会话凭据</summary>
+                <p>仅以只读方式读取客户端 sys.sqlite，不会修改 Synology Drive Client 的配置。</p>
                 <div className="synology-share-actions">
                   <Button
                     type="button"
