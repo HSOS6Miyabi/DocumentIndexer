@@ -556,6 +556,49 @@ fn safe_directory(root: &FsPath, relative: &FsPath) -> Result<PathBuf> {
     Ok(current)
 }
 
+fn directory_is_case_insensitive(root: &FsPath) -> Result<bool> {
+    let name = format!(".document-indexer-case-probe-{}", Uuid::new_v4().simple());
+    let original = root.join(&name);
+    let alternate = root.join(name.to_ascii_uppercase());
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&original)?;
+    drop(file);
+    let result = match fs::symlink_metadata(&alternate) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    };
+    let cleanup = fs::remove_file(&original);
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error.into()),
+    }
+}
+
+fn validate_remote_path_collisions<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    case_insensitive: bool,
+) -> Result<()> {
+    let mut seen = HashMap::new();
+    for path in paths {
+        let key = relative_key(path)?;
+        let comparison = if case_insensitive {
+            key.to_lowercase()
+        } else {
+            key.clone()
+        };
+        if let Some(existing) = seen.insert(comparison, key.clone()) {
+            bail!(
+                "本地文件系统无法区分远端路径“{existing}”和“{key}”"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn relative_from_key(key: &str) -> Result<PathBuf> {
     let mut relative = PathBuf::new();
     for component in key.split('/') {
@@ -939,9 +982,16 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
     );
     validate_remote_directory(client, source.view_id, &source.remote_path).await?;
 
+    let case_insensitive = directory_is_case_insensitive(&root)?;
     let previous = read_manifest(engine, &source.id)?;
     let (directories, files, mut warnings) =
         collect_remote_files(client, source.view_id, &source.remote_path).await?;
+    validate_remote_path_collisions(
+        directories
+            .iter()
+            .chain(files.iter().map(|file| &file.relative_path)),
+        case_insensitive,
+    )?;
     for directory in &directories {
         safe_directory(&root, directory)?;
     }
@@ -1129,6 +1179,16 @@ mod tests {
         assert_eq!(normalize_remote_path("/").unwrap(), "/");
         assert!(normalize_remote_path("/Team/../Secrets").is_err());
         assert!(normalize_remote_path("/Team\\Secrets").is_err());
+    }
+
+    #[test]
+    fn remote_path_validation_detects_case_collisions_on_case_insensitive_filesystems() {
+        let paths = [
+            PathBuf::from("Research/Report.txt"),
+            PathBuf::from("research/report.txt"),
+        ];
+        assert!(validate_remote_path_collisions(paths.iter(), true).is_err());
+        assert!(validate_remote_path_collisions(paths.iter(), false).is_ok());
     }
 
     #[test]
