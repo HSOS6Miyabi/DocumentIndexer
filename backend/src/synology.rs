@@ -1039,9 +1039,16 @@ async fn sync_tree(engine: &Engine, source: &SourceConfig, client: &Client) -> R
             && old_key != &key
             && let Some(old_path) = existing_file_path(&root, &relative_from_key(old_key)?)?
         {
-            let target_is_same_file = is_case_only_rename(&old_path, &target)?;
-            if !target.exists() || target_is_same_file {
+            if !target.exists() {
                 move_cached_file(&old_path, &target)?;
+                moved_old_paths.insert(old_key.clone());
+                moved += 1;
+            } else if same_file::is_same_file(&old_path, &target)? {
+                if is_case_only_rename(&old_path, &target)? {
+                    move_cached_file(&old_path, &target)?;
+                } else {
+                    crate::file_history::relocate(&old_path, &target)?;
+                }
                 moved_old_paths.insert(old_key.clone());
                 moved += 1;
             }
