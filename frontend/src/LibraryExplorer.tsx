@@ -166,6 +166,7 @@ export default function LibraryExplorer({
     <div className="page-scroll">
       <div className="page-content explorer-page" tabIndex={0}
         onContextMenu={(event) => {
+          if (root.read_only) return;
           if (event.defaultPrevented || (event.target as Element).closest('input, textarea, [contenteditable="true"]')) return;
           event.preventDefault();
           const row = (event.target as Element).closest<HTMLElement>('[data-file-path]');
@@ -184,19 +185,20 @@ export default function LibraryExplorer({
             const target = event.target as HTMLElement;
             const box = target.getBoundingClientRect();
             manager.current?.showMenu(box.left, box.bottom, entryAt(target));
-          } else manager.current?.shortcut(event);
+          } else if (!root.read_only) manager.current?.shortcut(event);
         }}
         onDragStart={(event) => {
+          if (root.read_only) { event.preventDefault(); return; }
           const entry = entryAt(event.target);
           if (!entry || !manager.current?.startDrag(event.dataTransfer, entry)) event.preventDefault();
         }}
         onDragOver={(event) => {
-          if (!fileDrag(event.dataTransfer)) return;
+          if (root.read_only || !fileDrag(event.dataTransfer)) return;
           event.preventDefault();
           manager.current?.dragOver(event.dataTransfer, directoryAt(event.target));
         }}
         onDrop={(event) => {
-          if (!fileDrag(event.dataTransfer)) return;
+          if (root.read_only || !fileDrag(event.dataTransfer)) return;
           event.preventDefault();
           event.stopPropagation();
           manager.current?.drop(event.dataTransfer, directoryAt(event.target));
@@ -300,6 +302,7 @@ export default function LibraryExplorer({
               clipboard={clipboard}
               onClipboard={onClipboard}
               disabled={busy}
+              readOnly={root.read_only}
               onBusy={(active) => { setManaging(active); onOperationStateChange(active); }}
               onChanged={async () => {
                 setSelection([]);

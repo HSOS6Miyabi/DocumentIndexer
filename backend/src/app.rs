@@ -44,6 +44,7 @@ pub struct AppState {
     pub embedding_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) office_preview_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) archive_slots: tokio::sync::Semaphore,
+    pub(crate) synology_sync_lock: tokio::sync::Mutex<()>,
     pub(crate) layout_preview: crate::layout_preview::LayoutStore,
     pub(crate) downloads: crate::download::DownloadStore,
     embedding_rebuilds: AtomicUsize,
@@ -79,6 +80,7 @@ impl AppState {
             embedding_lock: Arc::new(tokio::sync::Mutex::new(())),
             office_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             archive_slots: tokio::sync::Semaphore::new(2),
+            synology_sync_lock: tokio::sync::Mutex::new(()),
             layout_preview: crate::layout_preview::LayoutStore::new(),
             downloads: crate::download::DownloadStore::default(),
             embedding_rebuilds: AtomicUsize::new(0),
@@ -333,6 +335,23 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/status", get(status))
         .route("/api/cloud/status", get(crate::cloud::status))
+        .route(
+            "/api/synology/local-connections",
+            get(crate::synology::local_connections),
+        )
+        .route("/api/synology/shares", post(crate::synology::shares))
+        .route(
+            "/api/synology/sources",
+            get(crate::synology::list_sources).post(crate::synology::add_source),
+        )
+        .route(
+            "/api/synology/sources/{id}/sync",
+            post(crate::synology::sync_source),
+        )
+        .route(
+            "/api/synology/sources/{id}",
+            axum::routing::delete(crate::synology::delete_source),
+        )
         .route("/api/cloud/sync", post(crate::cloud::sync_now))
         .route("/api/cloud/pause", post(crate::cloud::pause))
         .route(
@@ -410,6 +429,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/roots/{id}/properties",
             get(crate::file_manager::properties),
+        )
+        .route(
+            "/api/roots/{id}/history",
+            get(crate::file_manager::history).delete(crate::file_manager::delete_history),
+        )
+        .route(
+            "/api/roots/{id}/history/content",
+            get(crate::file_manager::history_content),
+        )
+        .route(
+            "/api/roots/{id}/history/restore",
+            post(crate::file_manager::restore_history),
         )
         .route("/api/jobs", get(jobs))
         .route("/api/browse", get(browse))
@@ -643,6 +674,11 @@ async fn delete_root(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     blocking(move || {
+        if state.engine.root_is_read_only(&id)? {
+            return Err(anyhow::anyhow!(
+                "请通过 Synology Drive 资料库管理操作移除此只读资料库"
+            ));
+        }
         state.engine.remove_root(&id)?;
         state.layout_preview.prune_idle();
         Ok(())

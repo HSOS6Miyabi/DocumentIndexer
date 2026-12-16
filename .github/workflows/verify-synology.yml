@@ -1,0 +1,53 @@
+name: Verify Synology integration
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - Cargo.lock
+      - backend/Cargo.toml
+      - backend/src/**
+      - .github/workflows/verify-synology.yml
+  push:
+    branches:
+      - feature/file-history-cow
+    paths:
+      - Cargo.lock
+      - backend/Cargo.toml
+      - backend/src/**
+      - .github/workflows/verify-synology.yml
+
+concurrency:
+  group: synology-integration-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend -> target
+      - name: Check Rust formatting
+        run: cargo fmt --all --manifest-path backend/Cargo.toml -- --check
+      - name: Run Clippy
+        run: cargo clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings
+      - name: Run backend tests
+        run: cargo test --locked --manifest-path backend/Cargo.toml --all-targets

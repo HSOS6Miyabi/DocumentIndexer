@@ -21,8 +21,9 @@ export type FileManagerHandle = {
   shortcut: (event: KeyboardEvent) => void;
 };
 
-type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties' | 'compress' | 'extract' | 'batchRename';
+type Dialog = 'file' | 'folder' | 'rename' | 'duplicate' | 'delete' | 'copy' | 'move' | 'edit' | 'replace' | 'recycle' | 'trash' | 'link' | 'properties' | 'compress' | 'extract' | 'batchRename' | 'history';
 type TextDocument = { content: string; revision: string; encoding?: string };
+type HistoryVersion = { id: string; created_at: string; size: number; source: string; changed_bytes: number; storage_bytes: number };
 type TrashEntry = { id: string; original_path: string; original_name: string; kind: string; deleted_at: string };
 type Properties = {
   kind: string; size: number; readonly: boolean; created_at: string | null; modified_at: string | null;
@@ -43,6 +44,7 @@ type Props = {
   clipboard: FileClipboard | null;
   onClipboard: (clipboard: FileClipboard | null) => void;
   disabled: boolean;
+  readOnly: boolean;
   onBusy: (busy: boolean) => void;
   onChanged: () => Promise<void>;
 };
@@ -66,11 +68,12 @@ function errors(report: FileOperationReport) {
   return [
     ...report.items.filter((item) => item.error).map((item) => item.path + '：' + item.error),
     ...report.index_errors.map((error) => '索引更新：' + error),
+    ...(report.history_errors || []).map((error) => '历史版本：' + error),
   ];
 }
 
 export default function FileManager(props: Props) {
-  const { root, roots, path, entries, selection, onSelection, clipboard, onClipboard, disabled, onBusy, onChanged, onOpenEntry, onDropTarget } = props;
+  const { root, roots, path, entries, selection, onSelection, clipboard, onClipboard, disabled, readOnly, onBusy, onChanged, onOpenEntry, onDropTarget } = props;
   const selectedPaths = new Set(selection);
   const selected = entries.filter((entry) => selectedPaths.has(entry.path));
   const single = selected.length === 1 ? selected[0] : null;
@@ -99,6 +102,8 @@ export default function FileManager(props: Props) {
   const [trashSelection, setTrashSelection] = useState<string[]>([]);
   const selectedTrashIds = new Set(trashSelection);
   const [details, setDetails] = useState<Properties | null>(null);
+  const [history, setHistory] = useState<HistoryVersion[]>([]);
+  const [historyPreview, setHistoryPreview] = useState<{ version: HistoryVersion; content: string } | null>(null);
   const [detailPath, setDetailPath] = useState('');
   const [permissionMode, setPermissionMode] = useState('');
   const [acl, setAcl] = useState('');
@@ -213,8 +218,18 @@ export default function FileManager(props: Props) {
     setDetails(null);
     setTrash(null);
     setTrashSelection([]);
+    setHistory([]);
+    setHistoryPreview(null);
     setLinkTarget(single && single.kind !== 'symlink' ? single.path : '');
     setHardLink(false);
+    if (next === 'history' && single?.kind === 'file') {
+      editorRequest.current?.abort();
+      const request = new AbortController();
+      editorRequest.current = request;
+      api<HistoryVersion[]>(endpoint(root.id, 'history?' + new URLSearchParams({ path: single.path })), { signal: request.signal })
+        .then((value) => { if (!request.signal.aborted) setHistory(value); })
+        .catch((error) => { if (!request.signal.aborted) setDialogError(errorText(error)); });
+    }
     if (next === 'trash' || next === 'properties') {
       editorRequest.current?.abort();
       const request = new AbortController();
@@ -289,6 +304,33 @@ export default function FileManager(props: Props) {
         messages.push('回收站列表刷新失败：' + errorText(error));
       }
       setDialogError(messages.join('\n'));
+    });
+  }
+
+  async function restoreHistory(version: HistoryVersion) {
+    if (!single || !window.confirm('将文件恢复到 ' + new Date(version.created_at).toLocaleString() + ' 的版本？当前内容也会保存为一个历史版本。')) return;
+    await run(async () => {
+      const report = await post<FileOperationReport>(endpoint(root.id, 'history/restore'), { path: single.path, version_id: version.id });
+      await finish(report, '历史版本恢复完成');
+      if (report.items.some((item) => !item.error)) setDialog(null);
+    });
+  }
+  async function deleteHistory(version: HistoryVersion) {
+    if (version.source === 'vss' || !single || !window.confirm('永久删除所选历史版本？')) return;
+    await run(async () => {
+      await api<void>(endpoint(root.id, 'history'), {
+        method: 'DELETE',
+        body: JSON.stringify({ path: single.path, version_id: version.id }),
+      });
+      setHistory((previous) => previous.filter((item) => item.id !== version.id));
+      setMessage('历史版本已删除');
+    });
+  }
+  async function previewHistory(version: HistoryVersion) {
+    if (!single) return;
+    await run(async () => {
+      const value = await api<{ version: HistoryVersion; content: string }>(endpoint(root.id, 'history/content?' + new URLSearchParams({ path: single.path, version_id: version.id })));
+      setHistoryPreview(value);
     });
   }
 
@@ -522,7 +564,7 @@ export default function FileManager(props: Props) {
     absolute_path: root.path + (path ? '/' + path : ''), kind: 'directory',
     document_id: null, extension: '', size: null, modified_at: null,
   };
-  const menuGroups: FileMenuItem[][] = [
+  const editableMenuGroups: FileMenuItem[][] = [
     menu?.entry ? [
       ...(single ? [{ label: single.kind === 'directory' ? '打开文件夹' : '预览文件', icon: <FolderOpen size={16} />,
         disabled: single.kind === 'symlink' || (single.kind === 'file' && !single.document_id && !canPreviewFile(single.extension)),
@@ -554,6 +596,7 @@ export default function FileManager(props: Props) {
         { label: '编辑文本', icon: <FilePenLine size={16} />, action: () => open('edit') },
         { label: '替换文件', icon: <FileUp size={16} />, action: () => open('replace') },
       ] : []),
+      ...(single?.kind === 'file' ? [{ label: '历史版本', icon: <RotateCcw size={16} />, action: () => open('history') }] : []),
       { label: '压缩为 ZIP', icon: <FileArchive size={16} />, disabled: selected.some((entry) => entry.kind === 'symlink'), action: () => open('compress') },
       ...(single?.extension.toLowerCase() === 'zip' && single.kind === 'file'
         ? [{ label: '解压 ZIP', icon: <FolderArchive size={16} />, action: () => open('extract') }] : []),
@@ -579,8 +622,45 @@ export default function FileManager(props: Props) {
       { label: '属性与权限', icon: <Info size={16} />, action: () => open('properties') },
     ] : [],
   ];
+  const menuGroups: FileMenuItem[][] = readOnly
+    ? menu?.entry
+      ? [
+          [
+            ...(single ? [{
+              label: single.kind === 'directory' ? '打开文件夹' : '预览文件',
+              icon: <FolderOpen size={16} />,
+              disabled: single.kind === 'symlink' || (single.kind === 'file' && !single.document_id && !canPreviewFile(single.extension)),
+              action: () => onOpenEntry(single),
+            }] : []),
+            {
+              label: single?.kind === 'directory' ? '下载文件夹（ZIP）' : selected.length > 1 ? '打包下载（ZIP）' : '下载文件',
+              icon: <ArrowDownToLine size={16} />,
+              disabled: selected.some((entry) => entry.kind === 'symlink'),
+              action: () => download(),
+            },
+          ],
+          ...(single?.kind === 'file' ? [[
+            { label: '历史版本', icon: <RotateCcw size={16} />, action: () => open('history') },
+          ]] : []),
+          ...(single ? [[
+            { label: '复制路径', icon: <Copy size={16} />, action: async () => {
+              try {
+                await navigator.clipboard.writeText(single.absolute_path);
+                setMessage('已复制文件路径');
+                setIssues([]);
+              } catch {
+                setIssues(['无法访问系统剪贴板，请在文件属性中复制路径。']);
+              }
+            } },
+          ]] : []),
+        ]
+      : [[
+          { label: '下载当前文件夹（ZIP）', icon: <ArrowDownToLine size={16} />, action: () => download([currentDirectory]) },
+        ]]
+    : editableMenuGroups;
+
   const labels: Record<Dialog, string> = {
-    file: '新建文件', folder: '新建文件夹', rename: '重命名', duplicate: '创建副本', delete: '永久删除',
+    history: '文件历史版本', file: '新建文件', folder: '新建文件夹', rename: '重命名', duplicate: '创建副本', delete: '永久删除',
     copy: '复制到目录', move: '移动到目录', edit: '编辑原始文本', replace: '替换原始文件',
     recycle: '移入回收站', trash: '回收站', link: '创建链接', properties: '文件属性与权限',
     compress: '压缩为 ZIP', extract: '解压 ZIP', batchRename: '批量重命名',
@@ -595,11 +675,11 @@ export default function FileManager(props: Props) {
         title={menu.entry ? selected.length > 1 ? '已选择 ' + selected.length + ' 项' : menu.entry.name : '当前目录：' + currentDirectory.name}
         groups={menuGroups} onClose={() => setMenu(null)} />}
       <div className="file-actions directory-actions">
-        <Button variant="secondary" disabled={blocked} onClick={() => open('folder')}><FolderPlus size={16} />新建文件夹</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => open('file')}><FilePlus2 size={16} />新建文件</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => chooseUpload(false)}><Upload size={16} />上传文件</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => chooseUpload(true)}><FolderOpen size={16} />上传文件夹</Button>
-        <Button variant="secondary" disabled={blocked} onClick={() => open('trash')}><ArchiveRestore size={16} />回收站</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => open('folder')}><FolderPlus size={16} />新建文件夹</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => open('file')}><FilePlus2 size={16} />新建文件</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => chooseUpload(false)}><Upload size={16} />上传文件</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => chooseUpload(true)}><FolderOpen size={16} />上传文件夹</Button>
+        <Button variant="secondary" disabled={blocked || readOnly} onClick={() => open('trash')}><ArchiveRestore size={16} />回收站</Button>
         <input hidden multiple type="file" aria-label="选择上传文件" ref={fileInput} onChange={(event) => {
           const files = Array.from(event.target.files || []);
           event.target.value = '';
@@ -615,7 +695,7 @@ export default function FileManager(props: Props) {
         <label><input ref={selectAllRef} type="checkbox" checked={all} disabled={blocked || !entries.length} onChange={(event) => onSelection(event.target.checked ? entries.map((entry) => entry.path) : [])} />选择已显示的文件（{selected.length}）</label>
         {clipboard && (
           <div className="file-actions">
-            <Button variant="secondary" disabled={blocked || !roots.some((item) => item.id === clipboard.root_id)} onClick={() => void run(async () => {
+            <Button variant="secondary" disabled={blocked || readOnly || !roots.some((item) => item.id === clipboard.root_id)} onClick={() => void run(async () => {
               await finish(await transfer(clipboard, root.id, path));
             })}><ClipboardPaste size={16} />粘贴 {clipboard.paths.length} 项</Button>
             <Button variant="ghost" disabled={blocked} aria-label="清空文件剪贴板" onClick={() => onClipboard(null)}><X size={15} /></Button>
@@ -625,7 +705,7 @@ export default function FileManager(props: Props) {
       {selected.length > 0 && (
         <div className="file-actions selection-actions">
           <Button variant="secondary" disabled={!selected.length || blocked || selected.some((entry) => entry.kind === 'symlink')} onClick={() => download()}><ArrowDownToLine size={15} />下载</Button>
-          <Button variant="secondary" disabled={!selected.length || blocked} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
+          <Button variant="secondary" disabled={!selected.length || blocked || readOnly} onClick={() => open('move')}><ArrowRightLeft size={15} />移动到…</Button>
           <Button variant="secondary" disabled={!selected.length || blocked} aria-haspopup="menu" onClick={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();
             setMenu({ x: rect.left, y: rect.bottom + 4, entry: selected[0] });
@@ -642,7 +722,7 @@ export default function FileManager(props: Props) {
       {!busy && message && <p role="status" className="file-operation-progress">{message}</p>}
       {!dialog && issues.length > 0 && <div className="error-card file-operation-errors" role="alert">{issues.map((issue, index) => <div key={index}>{issue}</div>)}</div>}
       {dialog && (
-        <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || dialog === 'batchRename' || destinationDialog}>
+        <Modal title={labels[dialog]} onClose={close} wide={dialog === 'edit' || dialog === 'trash' || dialog === 'properties' || dialog === 'history' || dialog === 'batchRename' || destinationDialog}>
           <form onSubmit={(event) => { event.preventDefault(); if (!invalid && !busy && dialog !== 'trash' && dialog !== 'properties') void submit(); }}>
             <div className="modal-body">
               {(dialog === 'file' || dialog === 'folder') && <p className="destination-path">创建位置：{root.name} / {operationDirectory}</p>}
@@ -698,6 +778,23 @@ export default function FileManager(props: Props) {
                     </div>
                   </>}
                   {message && <p className="field-hint" role="status">{message}</p>}
+                </div>
+              )}
+              {dialog === 'history' && (
+                <div className="file-advanced-fields">
+                  <p className="field-hint">优先使用文件系统 CoW；不支持时使用 BLAKE3 分块增量 Diff。每个文件默认保留最多 200 个版本，预算为 512 MiB，并优先清理变化较小的旧版本。Windows 同时读取系统已有的 VSS 版本，不会主动创建卷影副本。</p>
+                  {history.length === 0 && !dialogError && <p className="field-hint">当前文件没有可用的历史版本。</p>}
+                  {history.map((version) => (
+                    <div className="trash-entry" key={version.id}>
+                      <span><strong>{new Date(version.created_at).toLocaleString()}</strong><small>{version.size.toLocaleString()} B · {version.source === 'vss' ? 'Windows VSS' : version.source === 'application-diff' ? '应用级增量 Diff' : version.source === 'filesystem-copy' ? '历史文件副本' : '文件系统 CoW'} · 变化 {version.changed_bytes.toLocaleString()} B · 占用约 {version.storage_bytes.toLocaleString()} B</small></span>
+                      <div className="file-actions">
+                        <Button type="button" variant="secondary" disabled={busy} onClick={() => void previewHistory(version)}>预览</Button>
+                        <Button type="button" variant="secondary" disabled={busy || readOnly} onClick={() => void restoreHistory(version)}>恢复</Button>
+                        {version.source !== 'vss' && <Button type="button" variant="ghost" disabled={busy || readOnly} onClick={() => void deleteHistory(version)}>删除</Button>}
+                      </div>
+                    </div>
+                  ))}
+                  {historyPreview && <div className="file-editor"><p className="field-hint">{new Date(historyPreview.version.created_at).toLocaleString()}</p><textarea aria-label="历史版本内容" readOnly value={historyPreview.content} /></div>}
                 </div>
               )}
               {dialog === 'properties' && (
@@ -760,8 +857,8 @@ export default function FileManager(props: Props) {
               {dialogError && <div className="error-card file-operation-errors" role="alert">{dialogError}</div>}
             </div>
             <div className="modal-actions">
-              <Button type="button" variant="secondary" disabled={busy} onClick={close}>{dialog === 'trash' || dialog === 'properties' ? '关闭' : '取消'}</Button>
-              {dialog !== 'trash' && dialog !== 'properties' && <Button type="submit" variant={dialog === 'delete' || dialog === 'replace' ? 'danger' : 'primary'} disabled={!!invalid} busy={busy}>{dialog === 'delete' ? '确认永久删除' : dialog === 'recycle' ? '确认移入回收站' : dialog === 'edit' ? '保存文件' : dialog === 'replace' ? '确认替换' : '确认'}</Button>}
+              <Button type="button" variant="secondary" disabled={busy} onClick={close}>{dialog === 'trash' || dialog === 'properties' || dialog === 'history' ? '关闭' : '取消'}</Button>
+              {dialog !== 'trash' && dialog !== 'properties' && dialog !== 'history' && <Button type="submit" variant={dialog === 'delete' || dialog === 'replace' ? 'danger' : 'primary'} disabled={!!invalid} busy={busy}>{dialog === 'delete' ? '确认永久删除' : dialog === 'recycle' ? '确认移入回收站' : dialog === 'edit' ? '保存文件' : dialog === 'replace' ? '确认替换' : '确认'}</Button>}
             </div>
           </form>
         </Modal>
