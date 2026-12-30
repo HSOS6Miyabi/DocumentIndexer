@@ -101,6 +101,7 @@ struct ItemResult {
 pub(crate) struct Report {
     items: Vec<ItemResult>,
     index_errors: Vec<String>,
+    history_errors: Vec<String>,
     #[serde(skip)]
     changed: Vec<PathBuf>,
     #[serde(skip)]
@@ -125,12 +126,16 @@ pub(crate) fn internal_name(name: &std::ffi::OsStr) -> bool {
     })
 }
 
+fn history_storage_directory(name: &std::ffi::OsStr) -> bool {
+    crate::file_history::is_storage_directory(name)
+}
+
 pub(crate) fn internal_path(path: &FsPath) -> bool {
     path.components()
         .any(|component| internal_name(component.as_os_str()))
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     ensure!(
         !internal_name(name.as_ref()),
         "此文件名保留给程序的临时文件和恢复备份"
@@ -286,6 +291,8 @@ fn validate_tree(engine: &Engine, path: &FsPath, allow_links: bool) -> Result<()
     for entry in WalkDir::new(path)
         .follow_links(false)
         .follow_root_links(false)
+        .into_iter()
+        .filter_entry(|entry| !history_storage_directory(entry.file_name()))
     {
         let entry = entry?;
         ensure!(
@@ -430,6 +437,10 @@ fn copy_link(source: &FsPath, target: &FsPath) -> Result<()> {
 }
 
 fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
+    copy_tree_with_history(source, target, false)
+}
+
+fn copy_tree_with_history(source: &FsPath, target: &FsPath, preserve_history: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
         return copy_link(source, target);
@@ -448,6 +459,8 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
             .min_depth(1)
             .follow_links(false)
             .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|entry| preserve_history || !history_storage_directory(entry.file_name()))
         {
             let entry = entry?;
             let path = entry.path();
@@ -455,7 +468,8 @@ fn copy_tree(source: &FsPath, target: &FsPath) -> Result<()> {
             let metadata = fs::symlink_metadata(path)?;
             ensure!(
                 (ordinary(&metadata) || metadata.file_type().is_symlink())
-                    && !internal_name(entry.file_name()),
+                    && (!internal_name(entry.file_name())
+                        || preserve_history && history_storage_directory(entry.file_name())),
                 "目录包含特殊文件或程序临时文件"
             );
             if metadata.file_type().is_symlink() {
@@ -572,8 +586,24 @@ fn move_new(source: &FsPath, target: &FsPath) -> Result<()> {
             ) => {}
         Err(error) => return Err(error.into()),
     }
-    copy_tree(source, target)?;
+    copy_tree_with_history(source, target, true)?;
     remove(source).context("文件已复制，但未能完全删除源文件")
+}
+
+fn move_with_history(source: &FsPath, target: &FsPath, alias: bool) -> Result<()> {
+    crate::file_history::relocate(source, target)?;
+    let result = if alias {
+        fs::rename(source, target).map_err(anyhow::Error::from)
+    } else {
+        move_new(source, target)
+    };
+    if let Err(error) = result {
+        if let Err(rollback) = crate::file_history::relocate(target, source) {
+            return Err(error.context(format!("移动失败，历史版本目录回滚也失败：{rollback:#}")));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> Result<()> {
@@ -585,7 +615,7 @@ fn transfer(engine: &Engine, source: &FsPath, target: &FsPath, moving: bool) -> 
     validate_tree(engine, source, true)?;
     if moving {
         protect_registered_roots(engine, source)?;
-        move_new(source, target)
+        move_with_history(source, target, false)
     } else {
         copy_tree(source, target)
     }
@@ -652,12 +682,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     Err(error) => return Err(error.into()),
                 };
                 report.changed.extend([source.clone(), target.clone()]);
-                if alias {
-                    fs::rename(source, target)?;
-                    Ok(())
-                } else {
-                    move_new(&source, &target)
-                }
+                move_with_history(&source, &target, alias)
             })();
             report.record(path, result);
         }
@@ -684,7 +709,8 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     let target = destination(&parent, filename)?;
                     if move_files {
                         report.changed.extend([source.clone(), target.clone()]);
-                        transfer(engine, &source, &target, true)
+                        transfer(engine, &source, &target, true)?;
+                        Ok(())
                     } else {
                         transfer(engine, &source, &target, false)?;
                         report.changed.push(target);
@@ -697,7 +723,7 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
         Operation::Recycle { paths } => {
             ensure!(!paths.is_empty(), "请选择需要删除的文件");
             for path in paths {
-                let result = recycle(engine, id, &path, &mut report.changed);
+                let result = recycle(engine, id, &path, &mut report);
                 report.record(path, result);
             }
         }
@@ -844,7 +870,13 @@ fn apply(engine: &Engine, id: &str, operation: Operation) -> Result<Report> {
                     protect_registered_roots(engine, &source)?;
                     validate_tree(engine, &source, true)?;
                     report.changed.push(source.clone());
-                    remove(&source)
+                    remove(&source)?;
+                    if let Err(error) = crate::file_history::discard(&source) {
+                        report
+                            .history_errors
+                            .push(format!("{}：{error:#}", source.display()));
+                    }
+                    Ok(())
                 })();
                 report.record(path, result);
             }
@@ -897,11 +929,35 @@ fn trash_record(engine: &Engine, root: &str, id: &str) -> Result<(TrashEntry, Pa
     Ok((record, folder))
 }
 
-fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) -> Result<()> {
+fn capture_history_tree(path: &FsPath, report: &mut Report) {
+    for entry in WalkDir::new(path)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_entry(|entry| !internal_name(entry.file_name()))
+    {
+        match entry {
+            Ok(entry) if entry.file_type().is_file() => {
+                if let Err(error) = crate::file_history::capture(entry.path()) {
+                    report
+                        .history_errors
+                        .push(format!("{}：{error:#}", entry.path().display()));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => report
+                .history_errors
+                .push(format!("无法读取待回收目录：{error}")),
+        }
+    }
+}
+
+fn recycle(engine: &Engine, root: &str, path: &str, report: &mut Report) -> Result<()> {
     let source = selected_entry(engine, root, path)?;
     protect_registered_roots(engine, &source)?;
     validate_tree(engine, &source, true)?;
     let metadata = fs::symlink_metadata(&source)?;
+    capture_history_tree(&source, report);
     let id = uuid::Uuid::new_v4().to_string();
     let folder = trash_directory(engine)?.join(&id);
     fs::create_dir(&folder)?;
@@ -929,8 +985,8 @@ fn recycle(engine: &Engine, root: &str, path: &str, changed: &mut Vec<PathBuf>) 
         let mut info = File::create_new(folder.join("entry.json"))?;
         serde_json::to_writer(&mut info, &record)?;
         info.sync_all()?;
-        changed.push(source.clone());
-        move_new(&source, &content)
+        report.changed.push(source.clone());
+        move_with_history(&source, &content, false)
     })();
     if result.is_err() && fs::symlink_metadata(&content).is_err() {
         let _ = fs::remove_dir_all(&folder);
@@ -957,7 +1013,7 @@ fn restore(
     )?;
     absent(&target)?;
     changed.push(target.clone());
-    move_new(&content, &target)?;
+    move_with_history(&content, &target, false)?;
     fs::remove_dir_all(folder)?;
     Ok(())
 }
@@ -1037,6 +1093,10 @@ pub(crate) async fn operate(
         blocking(move || {
             let mut report = state.engine.with_file_operation(|| {
                 ensure!(state.engine.root_exists(&id)?, "资料库不存在");
+                ensure!(
+                    !state.engine.root_is_read_only(&id)?,
+                    "此资料库为只读，不能修改其中的文件"
+                );
                 apply(&state.engine, &id, operation)
             })?;
             if let Err(error) = update_indexes(&state, &mut report) {
@@ -1267,6 +1327,12 @@ fn replace_file(
     write(&mut file)?;
     file.sync_all()?;
     expected.verify(path)?;
+    if let Err(error) = crate::file_history::capture(path) {
+        report
+            .history_errors
+            .push(format!("{}：{error:#}", path.display()));
+    }
+    expected.verify(path)?;
     let mut original = OpenOptions::new().read(true).write(true).open(path)?;
     ensure!(
         same_file::Handle::from_file(original.try_clone()?)? == expected.identity,
@@ -1291,6 +1357,137 @@ fn replace_file(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct HistoryRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HistoryRestoreRequest {
+    path: String,
+    version_id: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct HistoryContent {
+    version: crate::file_history::Version,
+    content: String,
+}
+
+pub(crate) async fn history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<HistoryRequest>,
+) -> ApiResult<Json<Vec<crate::file_history::Version>>> {
+    Ok(Json(
+        blocking(move || {
+            state.engine.with_file_read(|| {
+                let path = selected(&state.engine, &id, &request.path)?;
+                crate::file_history::list(&path)
+            })
+        })
+        .await?,
+    ))
+}
+
+pub(crate) async fn history_content(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(request): Query<HistoryRestoreRequest>,
+) -> ApiResult<Json<HistoryContent>> {
+    Ok(Json(
+        blocking(move || {
+            state.engine.with_file_read(|| {
+                let path = selected(&state.engine, &id, &request.path)?;
+                let version = crate::file_history::list(&path)?
+                    .into_iter()
+                    .find(|item| item.id == request.version_id)
+                    .context("历史版本不存在")?;
+                let bytes = crate::file_history::read_version(&path, &version.id, TEXT_LIMIT)
+                    .context("历史版本超过 2 MiB，或无法读取历史版本内容")?;
+                let content =
+                    String::from_utf8(bytes).context("该历史版本不是 UTF-8 文本，无法在线预览")?;
+                Ok(HistoryContent { version, content })
+            })
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HistoryDeleteRequest {
+    path: String,
+    version_id: String,
+}
+
+pub(crate) async fn delete_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<HistoryDeleteRequest>,
+) -> ApiResult<StatusCode> {
+    blocking(move || {
+        state.engine.with_file_operation(|| {
+            ensure!(
+                !state.engine.root_is_read_only(&id)?,
+                "此资料库为只读，不能删除历史版本"
+            );
+            let path = selected(&state.engine, &id, &request.path)?;
+            crate::file_history::delete(&path, &request.version_id)
+        })
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn restore_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<HistoryRestoreRequest>,
+) -> ApiResult<Json<Report>> {
+    Ok(Json(
+        blocking(move || {
+            let mut report = state.engine.with_file_operation(|| {
+                ensure!(
+                    !state.engine.root_is_read_only(&id)?,
+                    "此资料库为只读，不能恢复历史版本"
+                );
+                let mut report = Report::default();
+                let result = (|| -> Result<()> {
+                    let path = selected(&state.engine, &id, &request.path)?;
+                    let (history_copy, mut history_file) =
+                        Temporary::create(state.engine.data_directory())?;
+                    crate::file_history::write_version(
+                        &path,
+                        &request.version_id,
+                        &mut history_file,
+                    )?;
+                    history_file.sync_all()?;
+                    let expected = ReplacementVersion::capture(&path)?;
+                    replace_file(
+                        &path,
+                        expected,
+                        state.engine.data_directory(),
+                        &mut report,
+                        |output| {
+                            io::copy(&mut File::open(&history_copy.0)?, output)?;
+                            Ok(())
+                        },
+                    )?;
+                    report.changed.push(path);
+                    Ok(())
+                })();
+                report.record(request.path, result);
+                Ok(report)
+            })?;
+            if let Err(error) = update_indexes(&state, &mut report) {
+                report.index_errors.push(format!("{error:#}"));
+            }
+            Ok(report)
+        })
+        .await?,
+    ))
+}
+
 pub(crate) async fn write_text(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1299,6 +1496,10 @@ pub(crate) async fn write_text(
     Ok(Json(
         blocking(move || {
             let mut report = state.engine.with_file_operation(|| {
+                ensure!(
+                    !state.engine.root_is_read_only(&id)?,
+                    "此资料库为只读，不能修改文件内容"
+                );
                 let mut report = Report::default();
                 let result = (|| -> Result<()> {
                     ensure!(
@@ -1399,6 +1600,10 @@ pub(crate) async fn upload(
     let replace = request.replace;
     let (temporary, file, access, expected) = blocking(move || {
         engine.with_file_operation(|| {
+            ensure!(
+                !engine.root_is_read_only(&check_id)?,
+                "此资料库为只读，不能上传文件"
+            );
             let target = destination(&directory(&engine, &check_id, &check_parent)?, &check_name)?;
             let expected = if replace {
                 let existing =
@@ -1493,6 +1698,8 @@ fn zip_paths(engine: &Engine, paths: &[PathBuf]) -> Result<(Temporary, File)> {
         for entry in WalkDir::new(path)
             .follow_links(false)
             .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|entry| !history_storage_directory(entry.file_name()))
         {
             let entry = entry?;
             let metadata = fs::symlink_metadata(entry.path())?;
@@ -1910,6 +2117,56 @@ mod tests {
         assert!(holder.join().unwrap()?);
         assert!(released_before_timeout);
         assert!(ticket.await.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn recycle_capture_creates_history_for_files_in_a_directory() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("folder");
+        fs::create_dir(&source)?;
+        let file = source.join("document.txt");
+        fs::write(&file, "last version")?;
+        let mut report = Report::default();
+
+        capture_history_tree(&source, &mut report);
+
+        assert!(report.history_errors.is_empty());
+        assert_eq!(crate::file_history::list(&file)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_volume_copy_mode_preserves_nested_history_storage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("notes.txt"), "content")?;
+        let history = source.join(".document-indexer-history-test");
+        fs::create_dir(&history)?;
+        fs::write(history.join("version.json"), "{}")?;
+        fs::write(history.join("version.cow"), "old")?;
+
+        let ordinary_copy = directory.path().join("ordinary-copy");
+        copy_tree(&source, &ordinary_copy)?;
+        assert!(ordinary_copy.join("notes.txt").is_file());
+        assert!(
+            !ordinary_copy
+                .join(".document-indexer-history-test")
+                .exists()
+        );
+
+        let move_copy = directory.path().join("move-copy");
+        copy_tree_with_history(&source, &move_copy, true)?;
+        assert!(move_copy.join("notes.txt").is_file());
+        assert_eq!(
+            fs::read_to_string(
+                move_copy
+                    .join(".document-indexer-history-test")
+                    .join("version.cow")
+            )?,
+            "old"
+        );
         Ok(())
     }
 

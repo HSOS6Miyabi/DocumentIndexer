@@ -257,6 +257,8 @@ pub struct SourceRoot {
     #[serde(serialize_with = "serialize_display_path")]
     pub path: String,
     pub watch: bool,
+    #[serde(default)]
+    pub read_only: bool,
     pub status: String,
     pub last_scan: Option<String>,
     pub file_count: usize,

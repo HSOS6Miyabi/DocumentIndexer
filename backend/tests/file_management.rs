@@ -120,6 +120,23 @@ fn succeeded(report: &Value) {
 #[tokio::test]
 async fn full_file_lifecycle_and_index_updates_without_watcher() {
     let app = App::new();
+    // Root registration always schedules an initial reconciliation, even with
+    // watch=false. Its jobs must finish before asserting operation-only jobs.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let jobs = app.state.engine.list_jobs().unwrap();
+            if [&app.source, &app.target].into_iter().all(|root| {
+                jobs.iter().any(|job| {
+                    &job.root_id == root && job.status == "completed" && job.finished_at.is_some()
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("initial reconciliation of both roots did not finish");
     succeeded(
         &app.operation(
             &app.source,

@@ -60,10 +60,38 @@ export interface SourceRoot {
   name: string;
   path: string;
   watch: boolean;
+  read_only: boolean;
   status: string;
   last_scan: string | null;
   file_count: number;
   error: string | null;
+}
+export interface SynologyLocalConnection {
+  id: string;
+  host: string;
+  port: number;
+  session: string;
+  restore_id: string;
+  insecure_tls: boolean;
+}
+export interface SynologyShare {
+  view_id: number;
+  name: string;
+  can_download: boolean;
+  can_sync: boolean;
+}
+export interface SynologySource {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  share_name: string;
+  view_id: number;
+  remote_path: string;
+  local_path: string;
+  root_id: string;
+  last_sync: string | null;
+  requires_otp: boolean;
 }
 export interface DirectoryScope {
   root_id: string;
@@ -228,4 +256,5 @@ export interface FileClipboard {
 export interface FileOperationReport {
   items: { path: string; error: string | null }[];
   index_errors: string[];
+  history_errors?: string[];
 }
