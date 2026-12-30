@@ -254,4 +254,4 @@ PDF 原始内容或版式转换结果保存在有限容量的内存缓存中。�
 | POST `/api/synology/sources/{id}/sync` | 同步报告包含 `source_id`、`downloaded`、`skipped`、`moved`、`removed`、`warnings`、`completed_at` |
 | DELETE `/api/synology/sources/{id}` | 撤销资料库注册，保留本地缓存文件 |
 
-历史恢复/删除和所有文件写操作拒绝只读资料库；文件操作报告新增 `history_errors`，它与 `index_errors` 及各 item 的错误独立，不能只检查 HTTP 200。只读资料库的增删应走 Synology 专用入口。缩略图响应不能以文件签名代替完整解码验证，格式/尺寸/解码不合格不得进入持久化缓存。完整的接口字段以同提交的 `backend/src/app.rs`、`file_manager.rs`、`synology.rs` 与 `frontend/src/types.ts` 为准；真实账户测试、原生快照和发布范围不能由路由定义推断。
+历史恢复/删除和所有文件写操作拒绝只读资料库；文件操作报告新增 `history_errors`，它与 `index_errors` 及各 item 的错误独立，不能只检查 HTTP 200。历史捕获为尽力保存；捕获失败会报告 history_errors，但文件替换仍可能成功，因此不能仅凭替换成功推断旧版本已保留。只读资料库的增删应走 Synology 专用入口。缩略图响应不能以文件签名代替完整解码验证，格式/尺寸/解码不合格不得进入持久化缓存。完整的接口字段以同提交的 `backend/src/app.rs`、`file_manager.rs`、`synology.rs` 与 `frontend/src/types.ts` 为准；真实账户测试、原生快照和发布范围不能由路由定义推断。

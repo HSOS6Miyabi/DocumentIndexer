@@ -38,7 +38,7 @@ DocumentIndexer是单用户本地/私人文档服务（Rust后端 + React/TypeSc
 
 ### 3.2 模型、RAG/MRAG、OCR及凭据
 - 端点使用完整操作URL，不自动拼协议路径。LLM OpenAI Chat/Responses、Anthropic Messages、Ollama，Embedding OpenAI/Ollama，Reranker Cohere/Jina，自定义JSON模板+响应JSON Pointer；占位符须占据整个JSON字符串值并保留类型。思考强度、温度、TopP、输出长度及扩展JSON按协议映射；未设置可选参数不发送。Embedding检查数量、顺序/响应index、维度/有限值；重排索引范围/重复/分数。内置协议流式，custom LLM普通JSON字符串链。对话使用同一配置快照，取消上游并保存部分回答；历史范围继续生效。不要把stream中断提示当完整成功。
-- 密钥字段可env:NAME，读取配置时不回显，编辑留空保留，显式清除才删；API/log/UI不得记录原凭据或查询无关私有目录。外部Embedding接收文本、Rerank候选、LLM检索上下文和对话、视觉接口图片；管理员需确认资料可发往授权外部端点。默认可用本机模型；不为测试擅自向外部商用接口购买额度或发送用户源数据。
+- 配置存放在应用数据目录 `config.json`（`config.rs`）；模型故障先查看状态 `last_error` 和已保存模型 `/api/providers/test`（`app.rs`），视觉连接测试使用生成图而非库文件，但仍是实际模型请求。密钥字段可env:NAME，读取配置时不回显，编辑留空保留，显式清除才删；API/log/UI不得记录原凭据或查询无关私有目录。外部Embedding接收文本、Rerank候选、LLM检索上下文和对话、视觉接口图片；管理员需确认资料可发往授权外部端点。默认可用本机模型；不为测试擅自向外部商用接口购买额度或发送用户源数据。
 - OCR (Tesseract+Poppler)默认关闭、无文本页优先，可补含文本层混合页并避免重复；单文档时限120秒、PDF识别页1–100、栅格最长边2400px、单图64MiB，原文件不改。暂时OCR失败保留既有可用内容。DOCUMENT_INDEXER_TESSERACT/PDFTOPPM、TESSDATA_PREFIX是运维配置，目标不是运行真实用户资料测试。
 - MRAG视觉单独配置且默认关闭，与OCR互不替代；支持图片/内嵌位图/PDF页等来源，单张10MiB、每文档默认20图/页、300秒。图片语义与正文来源位置区分；关闭后重新扫描清除视觉描述但保留正文，旧缓存同源适配正常复用。PDF通过pdftoppm栅格化，找对应真实页，不仅文字含“图片”。
 - 真实模型历史方案在 [real-model-verification.md](real-model-verification.md)：BLIP固定revision82a3776…，多语MiniLM e8f8c21…，30个生成文件10格式、60次向量/混合查询，记录SHA、来源页、浏览器截图和重启/清理证据。Ollama折线图2个样本、基础2/4→专用Modelfile4/4是历史具体样本，不能泛化全面准确性。只有需要重新验收实际改动时按对应binary SHA、模型revision、输出目录复验，不能把模拟HTTP成功称真实模型。
@@ -53,7 +53,7 @@ DocumentIndexer是单用户本地/私人文档服务（Rust后端 + React/TypeSc
 已经进入本基线的#23/#24实现：
 - 服务端可由DocumentIndexer托管CloudSync原生Server子进程（匿名继承管道、长度+请求ID、二进制PNG/JPEG缩略图），或两个独立服务用回环HTTP；桌面端托管已有CloudSync原生Client，索引本地同步目录，经典/混合的全文部分可查询云端，云端不可用本地回退。应用数据目录须在同步工作区之外，托管子进程的状态目录独立cloudsync-server/cloudsync；服务停止只停止本服务启动的子进程；独立服务不能误杀。详细环境变量/例子见README，为配置名称而非真实凭据。
 - 默认共享内存32MiB划为4个8MiB区域，小于64KiB直接pipe；大于区域/无空闲/创建失败回退pipe。共享区域在接收方实际读完后才复用，包括取消/超时，不能提早释放内存柄而串响应。旧pipe与共享内存双路径需同一真实binary和跨平台验证。Windows共享内存handle生命周期、独立shutdown是既有修复坑。测试 workflow .github/workflows/cloudsync-integration.yml 实际对接代码与本仓库CI保持分开，无必要不触碰外包的CloudSync仓库或生产。README描述的是本服务缩略图云端优先且验证版本后本地fallback；外部CS Explorer针对下载后的优先本地缩略图需求是另一产品上下文，不能混淆并擅改本服务默认。
-- 缩略图按需生成，SQLite thumbnail-cache/v1.sqlite WAL/8KiB页/mmap读/访问时间淘汰；默认1024MiB，DOCUMENT_INDEXER_THUMBNAIL_CACHE_MIB配置16–8192，0禁磁盘；内存LRU最多128项/16MiB。用户改变小容量应在不破坏旧文件/索引的情况下正确回收数据库页面，不能仅比较逻辑entries或偷改预算绕开测试。SQLite db损坏需独占拥有者锁证实后重建缩略图数据库，不能删全文索引/历史或另一进程占用的缓存。缓存不是正式数据或原文。
+- 缩略图按需生成，SQLite thumbnail-cache/v1.sqlite WAL/8KiB页/mmap读/访问时间淘汰；独占锁文件为 `thumbnail-cache/v1.lock`，单张编码图像上限1MiB（`thumbnail_cache.rs`）；默认1024MiB，DOCUMENT_INDEXER_THUMBNAIL_CACHE_MIB配置16–8192，0禁磁盘；内存LRU最多128项/16MiB。用户改变小容量应在不破坏旧文件/索引的情况下正确回收数据库页面，不能仅比较逻辑entries或偷改预算绕开测试。SQLite db损坏需独占拥有者锁证实后重建缩略图数据库，不能删全文索引/历史或另一进程占用的缓存。缓存不是正式数据或原文。
 - 本地和云端缓存分开且绑定文件身份/size/mtime、同步版本与格式版本；未修改的同FS rename可复用；本地已变化、云不可用或无缩略图可走本地再文件类型图标。读取前应核文件访问权限，旧缓存/远端结果不可绕过权限或伪造为当前文件。离线缓存只复用与当前文件版本匹配的已验证云端缩略图，非自动把所有文件下载/泄露。
 - 可选DOCUMENT_INDEXER_THUMBNAIL_STORAGE=xattr，Linux user.documentindexer.thumbnail/cloud-thumbnail xattr、Windows专用ADS，保留主文件时间。扩展属性通常≤64KiB且视FS，多硬链接、只读、超限/写失败回SQLite；xattr/ADS元数据不计SQLite容量、同步工具可能丢弃，不是默认数据层。memory模式只内存。Windows IThumbnailCache只复用公开Shell缓存，不直接读系统数据库/调用第三方提取程序；DOCUMENT_INDEXER_WINDOWS_THUMBNAILS=0关闭。底层FS和跨平台差异实际验证，不假设ReFS/APFS/Btrfs/xattr都在本机。
 - PNG内置decode、PDF Poppler、Office预内嵌缩略图或LibreOffice/Poppler首页，ImageMagick可选处理JPEG/GIF/WebP；浏览器内置本地图像/PDF.js fallback。主线文档写内嵌JPEG原图保留与最长边256像素；#25候选明确验证/上限，不能仅检查MIME或改扩展名认图像。
@@ -68,14 +68,14 @@ DocumentIndexer是单用户本地/私人文档服务（Rust后端 + React/TypeSc
 已正常合入main 37a4795b，不视作既有0.1.18发布资产的能力。新增backend/src/file_history.rs、synology.rs、相应路由/前端/测试及独立 .github/workflows/verify-synology.yml（Windows/Linux/macOS，fmt/clippy/all-targets backend）。后续确认组合主线CI；不能仅凭单独PR原head的CI或提交存在删除回归。
 
 文件历史设计（README及代码）：
-- 文件管理器历史版本保存编辑器/替换之前的原内容，恢复前也保存当前版本；源文件边上程序隐藏目录。Linux FICLONE（文件系统支持Reflink时）、macOS clonefile APFS、Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE ReFS。VSS枚举系统已创建的快照，不主动生成或用应用删系统快照；访问/能力取决于系统/卷和权限；ReFS簇对齐及尾部小复制必须真实分卷验证，NTFS等可走现有VSS、应用fallback。不要把“支持CoW”理解成所有底层都真块克隆或恢复操作自动无权限。UTF-8历史文本预览2MiB，其他可恢复但不保证全文预览。
+- 文件管理器在编辑器保存/替换之前尝试保存原内容，恢复前也尝试保存当前版本；这不是文件修改的成功前提。`backend/src/file_manager.rs` 的 `replace_file` 在 history capture 失败时记录 `history_errors` 后仍尝试实际替换；必须分别核对 items、index_errors、history_errors，不能以替换成功推断旧版本一定可恢复。历史位于源文件边上的 `.document-indexer-history-*` 程序隐藏目录（`file_history.rs`），不是普通业务文件。Linux FICLONE（文件系统支持Reflink时）、macOS clonefile APFS、Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE ReFS。VSS枚举系统已创建的快照，不主动生成或用应用删系统快照；访问/能力取决于系统/卷和权限；ReFS簇对齐及尾部小复制必须真实分卷验证，NTFS等可走现有VSS、应用fallback。不要把“支持CoW”理解成所有底层都真块克隆或恢复操作自动无权限。UTF-8历史文本预览2MiB，其他可恢复但不保证全文预览。
 - fallback分块Diff为Buzhash 64字节窗口、平均256KiB/min64KiB/max1MiB，BLAKE3共享未改块并按清单顺序恢复；写/读均校验hash、重建尺寸后才写目标。默认单文件历史软预算512MiB/最大200版，变化字节小的旧版本优先淘汰，变化相同先老，永远保最新；软预算可被最新单独超限，不承诺真实CoW物理块占用，GC只回收无版本引用块。历史数据与已存在主线hardlink-recovery-*不同，后者异常恢复副本不能被历史旋转误清除。
 - capture/relocate/discard/list/read_version/write_version/delete 接口要随rename/move/硬链接身份独立验证，跨同名/大小写目录更名、单独硬链接项与case别名不混淆；恢复内容计数/hash/权限及失败保原，新版本历史不破坏旧数据。VSS读取的大小要来自已打开的对应句柄，不基于当前源文件metadata。
 
 Synology Drive设计（README及代码）：
 - NAS原生同步协议基于公开的sproto，**直接地址**而非自动发现/QuickConnect中继/代理。默认6690，下载id:<file_id>依赖Drive Server build12001+。明确只在用户授权的测试账号/设备和隔离cache验证；不自动访问真实账号或检索凭据。
 - 支持用户手工登录/二步验证码或已知session+restore_id，后续同步若要求2FA则新的验证码。TLS证书例外仅明确连接表单单独设置，不默认放宽。本地客户端已有连接导入只读且须用户明确授权，保留原客户端配置。响应含敏感的认证材料，严禁公开、记录或自动访问未授权目录；无需真实账号即可运行生成测试。
-- 后端缓存必须使用绝对路径、初始空目录且与资料库/应用数据不重叠；只读资料库仅浏览、预览、下载/索引，编辑、上传、删除、移动、权限及历史恢复禁止。首次可后台同步但状态必须反映真实任务；移除资料库只撤配置/索引注册，缓存原文件保留（即使本地root已不存在仍安全脱离既有注册）。
+- 资料库注册配置位于应用数据目录 `synology-sources.json`（`synology.rs`），不要导出其中敏感配置。后端缓存必须使用绝对路径、初始空目录且与资料库/应用数据不重叠；只读资料库仅浏览、预览、下载/索引，编辑、上传、删除、移动、权限及历史恢复禁止。首次可后台同步但状态必须反映真实任务；移除资料库只撤配置/索引注册，缓存原文件保留（即使本地root已不存在仍安全脱离既有注册）。
 - 同步以远端file ID及源身份、文件内容hash为准；分页列举游标和变化令牌不同，不能盲循环/重复应用；网络错误/中断或未完整列举不得判远端删除。缓存BLAKE3检测同size/mtime本地改动；远端删除时若本地改动必须保留并警告。大小写敏感性检查、远端路径大小写冲突fail-closed，Unicode case-only rename和独立hardlink不能合并错；符号链接跳过并报告。替换前保存本地现版，下载后保存新远端版；历史需正确随远程重命名保留。正式UI显示真实同步/保留改动/跳过链接警告，清理失效共享选择。
 
 已知CI坑：Windows/macOS backend/tests/file_management.rs生命周期测试观测2个索引jobs而期望1，涉及新root并发背景reconcile。不能删除断言/加无限睡眠或接受不确定完成；以实际 root/identity、稳定索引任务聚合、明确启动/完成与中断重入的证据修复竞态，确保非重复和无漏任务；验证完整原本文件操作 invariants、生命周期重启/脱离/离线还原、历史读回、模拟Synology分页/删除/缓存碰撞用现有fixture。三平台真实VSS/clonefile/reflink及真实NAS服务器登录/2FA/长目录、数据权限是另一个真实环境验证，未验明确HOLD。不要为过CI擅自使用真实账号或改其他生产/CloudSync。
