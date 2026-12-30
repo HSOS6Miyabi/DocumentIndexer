@@ -166,10 +166,24 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
+// Explicitly release the advisory lock even if an inherited/duplicated file
+// descriptor outlives the connection. Only the final owner may release it.
+struct CacheLock(fs::File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        if let Err(error) = fs2::FileExt::unlock(&self.0) {
+            tracing::warn!("无法释放缩略图缓存锁：{error:#}");
+        }
+    }
+}
+
 struct Disk {
+    // Struct fields are dropped in declaration order: finish SQLite before
+    // releasing the exclusive cache lock, including on the error path.
     db: Connection,
     budget: i64,
-    _lock: Arc<fs::File>,
+    _lock: Arc<CacheLock>,
 }
 
 impl Disk {
@@ -181,7 +195,7 @@ impl Disk {
             .truncate(false)
             .open(path.with_extension("lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        let lock = Arc::new(lock);
+        let lock = Arc::new(CacheLock(lock));
         match Self::open_db(path, limit, lock.clone()) {
             Ok(disk) => Ok(disk),
             Err(error) => {
@@ -214,7 +228,7 @@ impl Disk {
         }
     }
 
-    fn open_db(path: &Path, limit: i64, lock: Arc<fs::File>) -> Result<Self> {
+    fn open_db(path: &Path, limit: i64, lock: Arc<CacheLock>) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_millis(200))?;
         db.pragma_update(None, "page_size", PAGE_SIZE)?;
@@ -644,8 +658,20 @@ mod tests {
         let path = directory.path().join("v1.sqlite");
         let first = Disk::open(&path, 16 * 1024 * 1024)?;
         assert!(Disk::open(&path, 16 * 1024 * 1024).is_err());
+        // A duplicated descriptor can outlive the owner (e.g. during fork).
+        // Closing only the original handle is not sufficient on flock systems.
+        let retained_handle = first._lock.0.try_clone()?;
+        let active_owner = first._lock.clone();
+        let pages: i64 = first
+            .db
+            .query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        assert!(pages > 0);
         drop(first);
+        assert!(Disk::open(&path, 16 * 1024 * 1024).is_err());
+        drop(active_owner);
         let second = Disk::open(&path, 16 * 1024 * 1024)?;
+        assert!(Disk::open(&path, 16 * 1024 * 1024).is_err());
+        drop(retained_handle);
         assert!(Disk::open(&path, 16 * 1024 * 1024).is_err());
         drop(second);
         Ok(())
