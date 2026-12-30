@@ -204,3 +204,7 @@ Cohere 和 Jina 协议使用 `query`、`documents`、`model` 和 `top_n`，从�
 ### 自定义视觉模型接口
 
 在多模态语义索引中，可选择使用 `{{messages}}` 占位符的自定义 LLM。视觉分析请求中的 `messages` 为 OpenAI 风格的多模态消息数组，包含文字提示及 `image_url` 对象，其 URL 为 Base64 Data URI。通过响应 JSON Pointer 提取描述字符串。接口必须支持这种消息结构。
+
+## 维护文档索引
+
+模型接口、认证配置和历史响应兼容仍以本页及对应源码测试为准。跨模块运行、索引、发布和验证状态见[详细维护交接](maintainer-handoff.zh-CN.md)；修改模型契约时同步更新本页、API、验证文档和根AGENTS.md。

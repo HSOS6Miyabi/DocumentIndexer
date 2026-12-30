@@ -237,3 +237,21 @@ PDF 原始内容或版式转换结果保存在有限容量的内存缓存中。�
 ### 内嵌图片原始内容
 
 `GET /api/documents/{id}/image?chunk={chunk_id}` 根据指定文档中的图片语义片段读取对应的内嵌图片。`chunk_id` 来自搜索结果的 `chunk_id` 字段。服务端根据片段查找完整资源路径，并检查片段是否属于当前文档；片段失效时返回错误，请重新检索。也可以使用 `asset` 查询参数直接指定图片资源路径。两个参数不得同时使用。独立图片不需要指定资源路径。
+
+## 文件历史与 Synology 只读资料库
+
+下表为 #26 的路由契约（具体合入提交、验收记录与平台边界见[维护交接](maintainer-handoff.zh-CN.md)）。
+
+| 方法与路径 | 输入和结果 |
+| --- | --- |
+| GET `/api/roots/{id}/history` | 查询参数 `path`；返回该文件历史版本列表 |
+| GET `/api/roots/{id}/history/content` | 查询参数 `path`、`version_id`；返回 `version` 与 UTF-8 `content`（最大 2 MiB） |
+| POST `/api/roots/{id}/history/restore` | JSON `path`、`version_id`；返回文件操作报告，真实替换后触发索引更新 |
+| DELETE `/api/roots/{id}/history` | JSON `path`、`version_id`；成功 204 |
+| GET `/api/synology/local-connections` | 本机已配置连接的导入信息；这是敏感响应，需预先获得用户授权，禁止回显、记录或交付实际会话值 |
+| POST `/api/synology/shares` | 通过已授权且受验证的连接取得共享列表 |
+| GET / POST `/api/synology/sources` | 列出或添加只读资料库；新增包含已授权连接、`view_id`、`remote_path`、`local_path`、`name` |
+| POST `/api/synology/sources/{id}/sync` | 同步报告包含 `source_id`、`downloaded`、`skipped`、`moved`、`removed`、`warnings`、`completed_at` |
+| DELETE `/api/synology/sources/{id}` | 撤销资料库注册，保留本地缓存文件 |
+
+历史恢复/删除和所有文件写操作拒绝只读资料库；文件操作报告新增 `history_errors`，它与 `index_errors` 及各 item 的错误独立，不能只检查 HTTP 200。只读资料库的增删应走 Synology 专用入口。缩略图响应不能以文件签名代替完整解码验证，格式/尺寸/解码不合格不得进入持久化缓存。完整的接口字段以同提交的 `backend/src/app.rs`、`file_manager.rs`、`synology.rs` 与 `frontend/src/types.ts` 为准；真实账户测试、原生快照和发布范围不能由路由定义推断。

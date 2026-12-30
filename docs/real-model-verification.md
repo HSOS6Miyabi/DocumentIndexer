@@ -113,3 +113,7 @@ v0.1.14 的实测使用 Ollama 0.40.19、Qwen2.5-VL 3B 和 Qwen3-Embedding 0.6B�
 模型说明见 [BLIP 模型卡](https://huggingface.co/Salesforce/blip-image-captioning-base) 和 [多语言 MiniLM 模型卡](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)。
 
 图片来源与许可见 [scikit-image 数据说明](https://scikit-image.org/docs/0.25.x/api/skimage.data.html)。`chelsea` 由 Stefan van der Walt 以 CC0 提供，`coffee` 由 Rachel Michetti 以 CC0 提供，`rocket` 为 SpaceX 公开领域照片。
+
+## 维护文档索引
+
+真实模型验收与普通生成测试、浏览器/打包CI分开记账。维护者请参见[详细维护交接](maintainer-handoff.zh-CN.md)，保存同提交的真实模型环境、实际命令与报告；未运行不得声明通过。变更后同步维护本页和根AGENTS.md。

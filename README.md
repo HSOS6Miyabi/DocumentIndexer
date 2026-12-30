@@ -335,6 +335,8 @@ GitHub Actions 在 Windows、Linux 和 macOS 上编译并测试后端，并使�
 | `docs/providers.md` | 模型参数与自定义接口示例 |
 | `docs/api.md` | HTTP 接口与流式事件 |
 | `docs/verification.md` | 功能测试范围、测试命令与界面检查 |
+| [维护交接](docs/maintainer-handoff.zh-CN.md) | 结构、关键契约、故障边界、实际验收及下一步 |
+| [AGENTS.md](AGENTS.md) | 维护索引和事项速查；变更后同步更新 |
 
 
 ### 多模态语义索引（MRAG）

@@ -38,3 +38,14 @@ Linux 另执行 `python -m unittest discover -s scripts -p test_verification_bin
 ## 审查要求
 
 每次修改功能后，检查相关 API 的正常响应及错误响应，补充可复现的回归测试。涉及界面时，检查桌面和移动端的控件排列、文字换行、滚动区域、遮挡、焦点、主题、加载及失败状态，并查看浏览器测试生成的截图。发布前核对实际程序的三平台构建测试、两种 Docker 构建配置和真实模型测试结果。测试结果以对应提交的 Actions 运行记录为准。
+
+## 维护新增回归边界
+
+| 范围 | 检查与证据来源 |
+| --- | --- |
+| 缩略图 | `thumbnail_cache::tests`（事务与锁生命周期、并行拒绝、重开、容量、损坏隔离）；`thumbnail::tests`（JPEG/PNG完整解码及边界）；`backend/tests/office_preview.rs`（坏候选后选有效内嵌图的实际HTTP入口） |
+| 文件管理 | `backend/tests/file_management.rs`；新资料库即使 watch=false 仍有启动时的首次后台reconcile，等两个测试根完成后才核对复制操作产生的索引任务，不移除原断言 |
+| 文件历史与Synology | `backend/src/file_history.rs`、`backend/src/synology.rs` 模块生成测试，`.github/workflows/verify-synology.yml` 三平台；真实NAS登录、卷原生CoW/VSS支持与本地生成测试必须分别记账 |
+| 最终合入 | CI必须对应当前head；曾过期的frontend artifact导致旧失败任务重跑无法下载，不得误认为新代码失败或通过。保留原失败与修复后实际结果，不用局部Windows通过替代macOS验收。 |
+
+[维护交接](maintainer-handoff.zh-CN.md)记录每次PR的提交、局部实测和完整CI边界；变更后同步更新本文及根AGENTS.md。
